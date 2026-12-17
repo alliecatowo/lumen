@@ -17,7 +17,7 @@ This module handles user authentication and profile management.
 record User
   id: String
   name: String
-  email: String where email.contains("@")
+  email: String where contains(email, "@")
 end
 
 cell greet(user: User) -> String

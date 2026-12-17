@@ -212,7 +212,7 @@ This limit provides a safety net while being generous enough for normal use case
 ### Full algebraic effects (not just effect tracking)
 
 - **`perform Effect.operation(args)`** — invoke an effect
-- **`handle body with Effect.op(params) -> resume(value) end`** — intercept and handle effects
+- **`handle body with Effect.op(params) => resume(value) end`** — intercept and handle effects
 - **One-shot delimited continuations** — handler can resume or abort
 - **Effect handler stack** with proper scoping
 - **More powerful than Rust's trait-based approach** or Java's checked exceptions

@@ -8,16 +8,17 @@ and string manipulation capabilities.
 ```lumen
 cell count_words(text: string) -> int
     # Count words by counting spaces + 1 (simplified)
-    let count = 1  # At least one word if non-empty
-    let i = 0
-    while i < len(text)
-        let char = text[i]
+    let letters = chars(text)
+    let mut count = 1  # At least one word if non-empty
+    let mut i = 0
+    while i < len(letters)
+        let char = letters[i]
         if char == " "
-            let count = count + 1
+            count = count + 1
         end
-        let i = i + 1
+        i = i + 1
     end
-    if len(text) == 0
+    if len(letters) == 0
         0
     else
         count
@@ -25,26 +26,28 @@ cell count_words(text: string) -> int
 end
 
 cell contains_char(text: string, target: string) -> bool
-    let i = 0
-    while i < len(text)
-        let char = text[i]
+    let letters = chars(text)
+    let mut i = 0
+    while i < len(letters)
+        let char = letters[i]
         if char == target
             return true
         end
-        let i = i + 1
+        i = i + 1
     end
     false
 end
 
 cell count_character(text: string, target: string) -> int
-    let count = 0
-    let i = 0
-    while i < len(text)
-        let char = text[i]
+    let letters = chars(text)
+    let mut count = 0
+    let mut i = 0
+    while i < len(letters)
+        let char = letters[i]
         if char == target
-            let count = count + 1
+            count = count + 1
         end
-        let i = i + 1
+        i = i + 1
     end
     count
 end

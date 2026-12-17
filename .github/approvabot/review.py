@@ -15,7 +15,7 @@ REPO = "alliecatowo/lumen"
 MODEL = "claude-sonnet-5-5"
 DIGEST = "6bdd563327972511be76340173825ee94fcf5b2fc6271f631693235a31f45986"
 UI_DIGESTS = {
-    "present.py": "f39d22d493f4948983f923cba19438a57b2343d2af2ba67ff6df04ef7c738988",
+    "present.py": "2aa54c89fea054b9a7f36b5087c0d47d44ee873558b617bab9fdcac4eaa3f5f9",
     "context.py": "79e48a2c35576bbbae4d9a302fac8fdbd418dc443a504ec33b1b6d72abc892d2",
 }
 OUTPUT_LIMIT = 768
@@ -237,8 +237,11 @@ def history(e):
     pr, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
     reviews = get(f"/pulls/{pr}/reviews?per_page=100")
     require(isinstance(reviews, list) and len(reviews) < 100)
+    receipt = hashlib.sha256(f"{pr}:{base}:{head}".encode()).hexdigest()
     last = ""
     for item in filter(ours, reviews):  # Oldest first.
+        if item["commit_id"] == head and (item["body"] or "").startswith(f"<!-- approvabot:{receipt} -->"):
+            return None
         mark = REVIEW_MARKER.match(item["body"] or "")
         if mark and mark.group(1) == pr and item["commit_id"] == mark.group(3):
             if mark.group(2, 3) == (base, head):
@@ -348,12 +351,6 @@ def review(e, stage=lambda label: None):
     require(snapshot(client, e, number, head, base) == ctx)
     stage("review rendering")
     report = render(result, placement, diff, earlier, scope)
-    # The pinned presenter defaults to comment-only. Lumen retains its own approval policy.
-    for field in ("body", "fallback"):
-        footer = "It cannot approve or merge; human review rules still apply."
-        require(report[field].endswith(footer + "</sub>\n"))
-        report[field] = report[field].removesuffix(footer + "</sub>\n") + (
-            "Automated review by GitHub Actions. Human review rules still apply.</sub>\n")
     return result, report, clean_verdict(result) and not placement.withheld and not report["comments"]
 
 
@@ -374,6 +371,9 @@ if __name__ == "__main__":
             print("Already reviewed this exact pair.")
             sys.exit(0)
         _, checked, clean = checked
+        if not clean and not checked["comments"] and not checked["body"]:
+            print("No new publishable findings.")
+            sys.exit(0)
         encoded = json.dumps(checked, separators=(",", ":")).encode()
         require(len(encoded) <= MAX_PAYLOAD_BYTES)
         Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(checked["fallback"], encoding="utf-8")

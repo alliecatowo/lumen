@@ -104,8 +104,8 @@ class TestReview(unittest.TestCase):
     def test_clean(self):
         _, report, clean = review.review(ENV)
         self.assertTrue(clean)
-        self.assertIn("No issues found", report["body"])
-        self.assertIn("Automated review", report["body"])
+        self.assertEqual(report["body"], "")
+        self.assertEqual(report["fallback"], "")
         self.assert_publishable(report)
         self.assertEqual((self.messages, self.pr), (1, []))
 
@@ -118,10 +118,10 @@ class TestReview(unittest.TestCase):
         self.assertFalse(clean)
         self.assert_publishable(report)
         summary = report["body"]
-        self.assertIn("1 blocking finding", summary)
+        self.assertEqual(summary, "")
         self.assertEqual(report["comments"][0]["line"], 1)
         self.assertIn("Restore the limit", report["fallback"])
-        self.assertIn("example.py:1", summary)
+        self.assertIn("example.py:1", report["fallback"])
         self.assertNotIn("value = 2", summary)
 
     def test_invalid_finding(self):
@@ -187,7 +187,7 @@ class TestReview(unittest.TestCase):
         result, report, clean = review.review(ENV)
         self.assertTrue(clean)
         self.assertTrue(review.clean_verdict(result))
-        self.assertIn("Note", report["body"])
+        self.assertEqual(report["body"], "")
         from dataclasses import replace
         self.assertFalse(review.clean_verdict(replace(result, verdict="FAIL")))
         self.assertFalse(review.clean_verdict(replace(result, findings=[replace(result.findings[0], severity="low")])))
@@ -199,8 +199,8 @@ class TestReview(unittest.TestCase):
         self.diff["files"] = [dict(DIFF["files"][0], filename=f"file{i}.py") for i in range(count)]
         _, report, clean = review.review(ENV)
         self.assertTrue(clean)
-        self.assertIn("No issues found", report["body"])
-        self.assertIn("Automated review", report["body"])
+        self.assertEqual(report["body"], "")
+        self.assertEqual(report["fallback"], "")
         self.assert_publishable(report)
         self.assertEqual(self.messages, 1)
 

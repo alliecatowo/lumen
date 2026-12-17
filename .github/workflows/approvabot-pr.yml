@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: alliecatowo/claude-review-gate-action
-          ref: c4f3943f1da1f9f8f8428cee4d9c0051948626d7
+          ref: c689838bad5c178d1b219d09e469d45d32e5dce1
           path: engine
           sparse-checkout: |
             src/claude_review_gate
@@ -71,6 +71,8 @@ jobs:
         run: python3 -I -B -S .github/approvabot/review.py
   publish:
     needs: report
+    outputs:
+      approval: ${{ steps.publish.outputs.approval }}
     if: >-
       needs.report.result == 'success' && needs.report.outputs.report != '' &&
       github.event_name == 'workflow_run' && github.run_attempt == 1 &&
@@ -88,6 +90,7 @@ jobs:
       contents: read
     steps:
       - name: Publish a verified GitHub Actions review
+        id: publish
         shell: python3 -I -B -S {0}
         env:
           CI_RUN: ${{ github.event.workflow_run.id }}
@@ -99,6 +102,7 @@ jobs:
           PUBLISH_TOKEN: ${{ github.token }}
         run: |
           import base64
+          import hashlib
           import http.client
           import json
           import os
@@ -127,7 +131,7 @@ jobs:
               require(set(review) == {"v", "pr", "head", "base", "body", "fallback", "comments"})
               require([review["v"], str(review["pr"]), review["head"], review["base"]] == [1, pr, head, base])
               for text in (review["body"], review["fallback"]):
-                  require(type(text) is str and len(text.encode()) <= 16000 and head in text and "<!--" not in text)
+                  require(type(text) is str and len(text.encode()) <= 16000 and "<!--" not in text)
               comments = review["comments"]
               require(type(comments) is list and len(comments) <= 10)
               for item in comments:
@@ -204,14 +208,15 @@ jobs:
               require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
               require(e["CLEAN"] in ("true", "false"))
               report = load(e["REPORT"], pr, head, base)
-              require(e["CLEAN"] != "true" or not report["comments"])
-              marker = f"<!-- approvabot:{pr}:{base}:{head} -->"
+              require(e["CLEAN"] != "true" or not (report["comments"] or report["body"] or report["fallback"]))
+              receipt = hashlib.sha256(f"{pr}:{base}:{head}".encode()).hexdigest()
+              marker = f"<!-- approvabot:{receipt} -->"
               path = f"/pulls/{pr}"
               reviews = api(path + "/reviews?per_page=100")
               require(isinstance(reviews, list))
               if any((r["user"] or {}).get("login") == "github-actions[bot]" and r["commit_id"] == head
                      and (r["body"] or "").startswith(marker) for r in reviews):
-                  return "Already reported"
+                  return None
               approve = (e["CLEAN"] == "true"
                          and not any(r["state"] == "CHANGES_REQUESTED" for r in reviews) and green(e, api))
               main = api("/branches/main")
@@ -228,7 +233,10 @@ jobs:
               comments = [{"path": c["path"], "line": c["line"], "side": c["side"],
                            "body": f"{c['body']}\n\n<!-- approvabot-finding:{c['id']} -->"}
                           for c in report["comments"]]
-              data = {"event": event, "commit_id": head, "body": marker + "\n" + report["body"]}
+              if not approve and not comments and not report["body"]:
+                  return None
+              body = "No blocking findings." if approve else report["body"]
+              data = {"event": event, "commit_id": head, "body": marker + "\n" + body}
               try:
                   posted = api(path + "/reviews", dict(data, comments=comments) if comments else data)
               except Unattachable:
@@ -239,11 +247,158 @@ jobs:
                   return publish(dict(e, REPORT=encoded, CLEAN="false"))
               require(posted["commit_id"] == head and posted["user"]["login"] == "github-actions[bot]")
               require(posted["state"] == ("APPROVED" if approve else "COMMENTED"))
-              return "Automated approval recorded" if approve else "Automated comment recorded"
+              if approve:
+                  require(type(posted["id"]) is int and posted["id"] > 0)
+                  return posted["id"]
+              return None
 
 
           if __name__ == "__main__":
               try:
-                  print(publish(os.environ))
+                  approval = publish(os.environ)
+                  if approval:
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                          print(f"approval={approval}", file=stream)
               except BaseException:
                   sys.exit("Publication unconfirmed. Inspect review history before any further action.")
+
+  merge:
+    needs: [report, publish]
+    if: >-
+      needs.publish.result == 'success' && needs.publish.outputs.approval != '' &&
+      needs.report.outputs.clean == 'true' && github.ref_protected &&
+      github.repository == 'alliecatowo/lumen' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' && github.workflow_sha == github.sha &&
+      github.workflow_ref == 'alliecatowo/lumen/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.event_name == 'workflow_run' && github.run_attempt == 1 &&
+      github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.workflow_id == 234056669 &&
+      github.event.workflow_run.actor.login == 'alliecatowo' &&
+      github.event.workflow_run.head_sha == needs.report.outputs.head &&
+      github.sha == needs.report.outputs.base && needs.report.outputs.pr == github.event.workflow_run.pull_requests[0].number
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+      actions: read
+      contents: write
+    steps:
+      - name: Merge eligible owner documentation after verified approval
+        shell: python3 -I -B -S {0}
+        env:
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          PR: ${{ needs.report.outputs.pr }}
+          HEAD_SHA: ${{ needs.report.outputs.head }}
+          BASE_SHA: ${{ needs.report.outputs.base }}
+          APPROVAL_ID: ${{ needs.publish.outputs.approval }}
+          MERGE_TOKEN: ${{ github.token }}
+        run: |
+          """Lumen policy: merge approved owner documentation changes that require no deployment."""
+
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+          import sys
+
+          REPO = "alliecatowo/lumen"
+          # GitHub does not start push workflows after GITHUB_TOKEN writes. Leave deployment
+          # and release inputs to the regular merge path until an App identity is configured.
+          NO_DEPLOY = {"README.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "ROADMAP.md", "tasks.md"}
+
+
+          def require(ok):
+              if not ok:
+                  raise ValueError("Unverified revision or response")
+
+
+          def api(path, payload=None):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  headers = {"Authorization": "Bearer " + os.environ["MERGE_TOKEN"],
+                             "User-Agent": "ApprovaBot", "Content-Type": "application/json"}
+                  conn.request("GET" if payload is None else "PUT", "/repos/" + REPO + path,
+                               body=None if payload is None else json.dumps(payload).encode(), headers=headers)
+                  response = conn.getresponse()
+                  require(response.status == 200 and 'rel="next"' not in (response.getheader("Link") or ""))
+                  raw = response.read(2097153)
+                  require(len(raw) <= 2097152)
+                  return json.loads(raw)
+              finally:
+                  conn.close()
+
+
+          def green(e, api):
+              head = e["HEAD_SHA"]
+              # Any unfamiliar policy or classic branch protection leaves approvals to humans.
+              rules = api("/rules/branches/main")
+              if {r["type"] for r in rules} != {"deletion", "non_fast_forward", "required_status_checks"}:
+                  return False
+              required = {"Formatting", "Clippy", "Check (ubuntu-latest)", "Test (ubuntu-latest)"}
+              checks = [c for r in rules if r["type"] == "required_status_checks"
+                        for c in r["parameters"]["required_status_checks"]]
+              if len(checks) != len(required) or {c["context"] for c in checks} != required:
+                  return False
+              if any(c.get("integration_id") for c in checks):
+                  return False
+              run = api(f"/actions/runs/{int(e['CI_RUN'])}")
+              if (run["workflow_id"] != 234056669 or run["path"] != ".github/workflows/ci.yml"
+                      or run["event"] != "pull_request" or run["status"] != "completed"
+                      or run["conclusion"] != "success" or run["head_sha"] != head
+                      or str(run["id"]) != e["CI_RUN"] or len(run["pull_requests"]) != 1
+                      or run["head_repository"]["full_name"] != "alliecatowo/lumen"
+                      or str(run["head_repository"]["id"]) != e["GITHUB_REPOSITORY_ID"]):
+                  return False
+              pair = run["pull_requests"][0]
+              if str(pair["number"]) != e["PR"] or pair["head"]["sha"] != head or pair["base"]["sha"] != e["BASE_SHA"]:
+                  return False
+              jobs = api(f"/actions/runs/{int(run['id'])}/jobs?per_page=100")["jobs"]
+              scoped = [j for j in jobs if j["name"] in required]
+              return (len(scoped) == len(required) and {j["name"] for j in scoped} == required
+                      and all(j["conclusion"] == "success" and j["head_sha"] == head
+                              and j["run_attempt"] == run["run_attempt"] for j in scoped))
+
+
+          def merge(e):
+              pr, base, head = e["PR"], e["BASE_SHA"], e["HEAD_SHA"]
+              require(re.fullmatch("[1-9][0-9]{0,8}", pr))
+              require(all(re.fullmatch("[0-9a-f]{40}", s) for s in (base, head)) and head != base)
+              require(e["GITHUB_SHA"] == e["GITHUB_WORKFLOW_SHA"] == base)
+              require(e["GITHUB_REPOSITORY_ID"] == "1156831489" and e["GITHUB_REPOSITORY"] == REPO)
+              require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
+              path = f"/pulls/{pr}"
+              files = api(path + "/files?per_page=100")
+              if not files or any(f["filename"] not in NO_DEPLOY or f["status"] != "modified" for f in files):
+                  return "Separate merge required for deployment-sensitive or unclassified changes."
+              repo = api("")
+              if not (repo["allow_auto_merge"] and repo["allow_merge_commit"] and repo["default_branch"] == "main"):
+                  return "Repository auto-merge is disabled."
+              if not green(e, api):
+                  return "CI or branch policy changed."
+              reviews = api(path + "/reviews?per_page=100")
+              receipt = hashlib.sha256(f"{pr}:{base}:{head}".encode()).hexdigest()
+              if any(r["state"] == "CHANGES_REQUESTED" for r in reviews):
+                  return "A reviewer requested changes."
+              if not any(str(r["id"]) == e["APPROVAL_ID"] and r["state"] == "APPROVED"
+                         and r["commit_id"] == head and (r["user"] or {}).get("login") == "github-actions[bot]"
+                         and r["body"].startswith(f"<!-- approvabot:{receipt} -->") for r in reviews):
+                  return "No current matching approval."
+              main, live = api("/branches/main"), api(path)
+              require(main["protected"] and main["commit"]["sha"] == base)
+              if (main["protection"]["enabled"] or live["mergeable_state"] != "clean"
+                      or live["mergeable"] is not True or live["draft"] or live["state"] != "open"
+                      or live["user"]["id"] != 98134425 or live["changed_files"] != len(files)
+                      or live["base"]["ref"] != "main" or live["base"]["sha"] != base
+                      or live["head"]["sha"] != head or any(live[k]["repo"]["id"] != 1156831489 for k in ("head", "base"))):
+                  return "Pull request no longer eligible."
+              result = api(path + "/merge", {"sha": head, "merge_method": "merge"})
+              require(result["merged"] is True and re.fullmatch("[0-9a-f]{40}", result["sha"]))
+              return "Merged " + result["sha"]
+
+
+          if __name__ == "__main__":
+              try:
+                  print(merge(os.environ))
+              except Exception:
+                  sys.exit("Merge unconfirmed. Check the live PR before any further action.")

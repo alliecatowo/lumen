@@ -11,7 +11,8 @@ from unittest.mock import patch
 from test_review import BASE, ENV, HEAD, JOBS, PR, RULES, RUN
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/approvabot-pr.yml"
-SCRIPT = dedent(WORKFLOW.read_text().split("        run: |\n")[-1])
+_, PUBLISH, MERGE = WORKFLOW.read_text().split("        run: |\n")
+SCRIPT = dedent(PUBLISH.split("\n  merge:")[0])
 
 
 class TestPublisher(unittest.TestCase):
@@ -25,15 +26,15 @@ class TestPublisher(unittest.TestCase):
         self.jobs = deepcopy(JOBS)
         self.live = dict(deepcopy(PR), mergeable=True, mergeable_state="clean")
         self.rules = deepcopy(RULES)
-        summary = f"PR #9 report\nHead `{HEAD}` on base `{BASE}`"
         self.report = dict(v=1, pr=9, head=HEAD, base=BASE, comments=[],
-                           body="Automated review " + summary, fallback="Automated review fallback " + summary)
+                           body="", fallback="")
         self.env = dict(ENV, CLEAN="true", REPORT=self.encode())
 
     def encode(self):
         return base64.b64encode(json.dumps(self.report).encode()).decode()
 
     def test_inline_never_approves_and_fallback_rechecks_head(self):
+        self.report["fallback"] = "Check bounds."
         self.report["comments"] = [dict(id="0123456789abcdef", path="test.py", line=1,
                                         side="RIGHT", body="Check bounds.")]
         env = dict(self.env, REPORT=self.encode())
@@ -58,8 +59,8 @@ class TestPublisher(unittest.TestCase):
         if data is not None:
             self.assertEqual(path, "/pulls/9/reviews")
             self.assertEqual(data["commit_id"], HEAD)
-            self.assertIn("Automated review", data["body"])
-            review = dict(data, user={"login": "github-actions[bot]"}, state=data["event"] + "D")
+            self.assertNotIn(HEAD, data["body"])
+            review = dict(data, id=87, user={"login": "github-actions[bot]"}, state=data["event"] + "D")
             if data["event"] == "COMMENT":
                 review["state"] = "COMMENTED"
             self.reviews.append(review)
@@ -84,7 +85,8 @@ class TestPublisher(unittest.TestCase):
             self.assertRaises(ValueError, self.transport, "/pulls/9/reviews", {"event": "APPROVE"})
 
     def test_exact_clean_and_idempotent(self):
-        self.script["publish"](self.env)
+        self.assertEqual(self.script["publish"](self.env), 87)
+        self.assertTrue(self.reviews[0]["body"].endswith("No blocking findings."))
         self.script["publish"](self.env)
         self.assertEqual([r["event"] for r in self.reviews], ["APPROVE"])
 
@@ -100,17 +102,17 @@ class TestPublisher(unittest.TestCase):
         for key, value in (("CLEAN", "false"),):
             self.reviews.clear()
             self.script["publish"](dict(self.env, **{key: value}))
-            self.assertEqual(self.reviews[0]["event"], "COMMENT")
+            self.assertEqual(self.reviews, [])
 
     def test_never_approve_draft(self):
         self.live["draft"] = True
         self.script["publish"](self.env)
-        self.assertEqual(self.reviews[0]["event"], "COMMENT")
+        self.assertEqual(self.reviews, [])
 
     def test_required_human_rule(self):
         self.rules.append({"type": "pull_request"})
         self.script["publish"](self.env)
-        self.assertEqual(self.reviews[0]["event"], "COMMENT")
+        self.assertEqual(self.reviews, [])
 
     def test_missing_stale_failed_and_pending_ci(self):
         for override in ({"name": "other"}, {"head_sha": BASE}, {"conclusion": "failure"},
@@ -118,7 +120,7 @@ class TestPublisher(unittest.TestCase):
             self.reviews.clear()
             self.jobs[0] = dict(dict(name=JOBS[0]["name"], head_sha=HEAD, conclusion="success", run_attempt=1), **override)
             self.script["publish"](self.env)
-            self.assertEqual(self.reviews[0]["event"], "COMMENT")
+            self.assertEqual(self.reviews, [])
 
 
 if __name__ == "__main__":

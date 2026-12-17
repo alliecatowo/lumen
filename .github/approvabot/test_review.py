@@ -61,6 +61,7 @@ class TestReview(unittest.TestCase):
             self.assertEqual(method, "GET")
             route = path.removeprefix("/repos/alliecatowo/lumen")
             metadata = {
+                "/pulls/9/comments?per_page=100&sort=created&direction=desc": [],
                 "/rules/branches/main": RULES,
                 "/actions/runs/10": self.run_info,
                 "/actions/runs/10/jobs?per_page=100": {"jobs": JOBS},
@@ -92,8 +93,20 @@ class TestReview(unittest.TestCase):
                     content=[dict(type="text", text=json.dumps(self.verdict))],
                     usage=dict(input_tokens=800, output_tokens=90))
 
+    def assert_publishable(self, report):
+        import base64
+        from test_publish import SCRIPT
+        script = {"__name__": "test"}
+        exec(compile(SCRIPT, "<publisher>", "exec"), script)
+        encoded = base64.b64encode(json.dumps(report).encode()).decode()
+        self.assertEqual(script["load"](encoded, "9", HEAD, BASE), report)
+
     def test_clean(self):
-        self.assertIn("Clean", review.report(*review.review(ENV)))
+        _, report, clean = review.review(ENV)
+        self.assertTrue(clean)
+        self.assertIn("No issues found", report["body"])
+        self.assertIn("Automated review", report["body"])
+        self.assert_publishable(report)
         self.assertEqual((self.messages, self.pr), (1, []))
 
     def test_finding_requires_changed_line(self):
@@ -101,8 +114,13 @@ class TestReview(unittest.TestCase):
                        severity="high", category="correctness", title="Wrong limit",
                        description="Value is too high", recommendation="Restore the limit")
         self.verdict["findings"] = [finding]
-        summary = review.report(*review.review(ENV))
-        self.assertIn("Needs attention", summary)
+        _, report, clean = review.review(ENV)
+        self.assertFalse(clean)
+        self.assert_publishable(report)
+        summary = report["body"]
+        self.assertIn("1 blocking finding", summary)
+        self.assertEqual(report["comments"][0]["line"], 1)
+        self.assertIn("Restore the limit", report["fallback"])
         self.assertIn("example.py:1", summary)
         self.assertNotIn("value = 2", summary)
 
@@ -166,9 +184,10 @@ class TestReview(unittest.TestCase):
     def test_informational_note_on_pass(self):
         self.verdict["findings"] = [dict(file="example.py", line=1, side="RIGHT", evidence="value = 2",
             severity="info", category="correctness", title="Note", description="Check", recommendation="Verify")]
-        result, n, m = review.review(ENV)
+        result, report, clean = review.review(ENV)
+        self.assertTrue(clean)
         self.assertTrue(review.clean_verdict(result))
-        self.assertIn("Note", review.report(result, n, m))
+        self.assertIn("Note", report["body"])
         from dataclasses import replace
         self.assertFalse(review.clean_verdict(replace(result, verdict="FAIL")))
         self.assertFalse(review.clean_verdict(replace(result, findings=[replace(result.findings[0], severity="low")])))
@@ -178,7 +197,11 @@ class TestReview(unittest.TestCase):
         for pr in self.pr:
             pr.update(changed_files=count, additions=count, deletions=count)
         self.diff["files"] = [dict(DIFF["files"][0], filename=f"file{i}.py") for i in range(count)]
-        self.assertIn("Clean", review.report(*review.review(ENV)))
+        _, report, clean = review.review(ENV)
+        self.assertTrue(clean)
+        self.assertIn("No issues found", report["body"])
+        self.assertIn("Automated review", report["body"])
+        self.assert_publishable(report)
         self.assertEqual(self.messages, 1)
 
     def test_file_limit(self):

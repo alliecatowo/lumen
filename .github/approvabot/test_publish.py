@@ -1,6 +1,7 @@
 """Offline publisher checks. The inline script is tested with every GitHub call replaced."""
 
 import base64
+import json
 from copy import deepcopy
 from pathlib import Path
 from textwrap import dedent
@@ -25,7 +26,33 @@ class TestPublisher(unittest.TestCase):
         self.live = dict(deepcopy(PR), mergeable=True, mergeable_state="clean")
         self.rules = deepcopy(RULES)
         summary = f"PR #9 report\nHead `{HEAD}` on base `{BASE}`"
-        self.env = dict(ENV, CLEAN="true", REPORT=base64.b64encode(summary.encode()).decode())
+        self.report = dict(v=1, pr=9, head=HEAD, base=BASE, comments=[],
+                           body="Automated review " + summary, fallback="Automated review fallback " + summary)
+        self.env = dict(ENV, CLEAN="true", REPORT=self.encode())
+
+    def encode(self):
+        return base64.b64encode(json.dumps(self.report).encode()).decode()
+
+    def test_inline_never_approves_and_fallback_rechecks_head(self):
+        self.report["comments"] = [dict(id="0123456789abcdef", path="test.py", line=1,
+                                        side="RIGHT", body="Check bounds.")]
+        env = dict(self.env, REPORT=self.encode())
+        self.assertRaises(ValueError, self.script["publish"], env)
+        env["CLEAN"] = "false"
+        self.script["publish"](env)
+        self.assertEqual(self.reviews[0]["event"], "COMMENT")
+        self.assertEqual(set(self.reviews[0]["comments"][0]), {"line", "path", "side", "body"})
+        self.reviews.clear()
+
+        def reject(path, data=None):
+            if data and data.get("comments"):
+                self.live["head"]["sha"] = "f" * 40
+                raise self.script["Unattachable"]()
+            return self.api(path, data)
+
+        self.script["api"] = reject
+        self.assertRaises(ValueError, self.script["publish"], env)
+        self.assertEqual(self.reviews, [])
 
     def api(self, path, data=None):
         if data is not None:

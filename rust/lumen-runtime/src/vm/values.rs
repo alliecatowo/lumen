@@ -490,6 +490,98 @@ impl Value {
             _ => self.display_pretty(),
         }
     }
+
+    /// Pretty display for user-facing output, resolving interned strings and
+    /// union tags using the provided `StringTable`.
+    ///
+    /// Matches [`Value::display_pretty`] verbatim on all non-union, non-interned
+    /// values while rendering enum/union variants with resolved names and quoting
+    /// strings inside containers and payloads.
+    pub fn display_pretty_resolved(&self, strings: &StringTable) -> String {
+        match self {
+            Value::String(StringRef::Owned(s)) => s.clone(),
+            Value::String(StringRef::Interned(id)) => {
+                strings.resolve(*id).unwrap_or("").to_string()
+            }
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::BigInt(n) => n.to_string(),
+            Value::Float(f) => format_float(*f),
+            Value::Bytes(b) => format!("<bytes:{}>", b.len()),
+            Value::List(l) => {
+                let items: Vec<String> = l
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
+            Value::Tuple(t) => {
+                let items: Vec<String> = t
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("({})", items.join(", "))
+            }
+            Value::Set(s) => {
+                let items: Vec<String> = s
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("set[{}]", items.join(", "))
+            }
+            Value::Map(m) => {
+                let entries: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| format!("\"{}\": {}", k, v.display_quoted_resolved(strings)))
+                    .collect();
+                format!("{{{}}}", entries.join(", "))
+            }
+            Value::Record(r) => {
+                if r.fields.is_empty() {
+                    format!("{}()", r.type_name)
+                } else {
+                    let fields: Vec<String> = r
+                        .fields
+                        .iter()
+                        .map(|(k, v)| format!("{}: {}", k, v.display_quoted_resolved(strings)))
+                        .collect();
+                    format!("{}({})", r.type_name, fields.join(", "))
+                }
+            }
+            Value::Union(u) => {
+                let resolved_tag = strings.resolve(u.tag);
+                let tag_str = resolved_tag.unwrap_or("<unknown>");
+                match u.payload.as_ref() {
+                    Value::Null => tag_str.to_string(),
+                    // Named-field enum variants lower to `Value::Union` wrapping a synthetic
+                    // `Value::Record` whose `type_name` equals the variant tag. Format the inner
+                    // record directly to avoid double-wrapping (e.g. `Circle(Circle(radius: 5.0))`).
+                    // Known follow-up: positional enum variants whose tag matches a wrapped record's
+                    // `type_name` share this shape until stable payload-kind metadata is added in LIR/VM.
+                    Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                        u.payload.display_pretty_resolved(strings)
+                    }
+                    payload => format!("{}({})", tag_str, payload.display_quoted_resolved(strings)),
+                }
+            }
+            Value::Closure(c) => format!("<closure:cell={}>", c.cell_idx),
+            Value::Future(f) => format!("<future:{}:{}>", f.id, future_status_name(f.state)),
+            Value::TraceRef(t) => format!("<trace:{}:{}>", t.trace_id, t.seq),
+        }
+    }
+
+    /// Display with quotes for strings (used inside containers and union payloads),
+    /// resolving interned strings and union tags using `StringTable`.
+    fn display_quoted_resolved(&self, strings: &StringTable) -> String {
+        match self {
+            Value::String(StringRef::Owned(s)) => format!("\"{}\"", s),
+            Value::String(StringRef::Interned(id)) => {
+                format!("\"{}\"", strings.resolve(*id).unwrap_or(""))
+            }
+            _ => self.display_pretty_resolved(strings),
+        }
+    }
 }
 
 /// Format a float nicely (avoid unnecessary trailing zeros but keep at least one decimal)
@@ -1200,5 +1292,259 @@ mod tests {
         assert!(values_equal(&msg_a, &msg_b, &table));
         assert_eq!(msg_a.as_string_resolved(&table), "Msg(code: 200, text: hi)");
         assert_eq!(msg_b.as_string_resolved(&table), "Msg(code: 200, text: hi)");
+    }
+
+    #[test]
+    fn test_display_pretty_resolved_control_types_and_unions() {
+        let mut table = StringTable::new();
+        let hi_id = table.intern("hi");
+        let hello_id = table.intern("hello");
+        let point_tag = table.intern("Point");
+        let circle_tag = table.intern("Circle");
+        let msg_tag = table.intern("Msg");
+        let cons_tag = table.intern("Cons");
+        let nil_tag = table.intern("Nil");
+        let wrap_tag = table.intern("Wrap");
+        let on_tag = table.intern("On");
+        let ok_tag = table.intern("ok");
+
+        // Control types match display_pretty() verbatim.
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), Value::String(StringRef::Owned("hi".into())));
+        map.insert("b".to_string(), Value::Int(2));
+        let mut rec_fields = BTreeMap::new();
+        rec_fields.insert("x".to_string(), Value::Int(1));
+        rec_fields.insert("label".to_string(), Value::String(StringRef::Owned("hi".into())));
+
+        let controls: Vec<(Value, &str)> = vec![
+            (Value::Null, "null"),
+            (Value::Bool(true), "true"),
+            (Value::Bool(false), "false"),
+            (Value::Int(-42), "-42"),
+            (Value::BigInt(BigInt::from(999_999_999_999_i64)), "999999999999"),
+            (Value::Float(5.0), "5.0"),
+            (Value::Float(1e20), "100000000000000000000"),
+            (Value::String(StringRef::Owned("plain".into())), "plain"),
+            (Value::Bytes(vec![1, 2, 3]), "<bytes:3>"),
+            (
+                Value::new_list(vec![
+                    Value::Int(1),
+                    Value::String(StringRef::Owned("hi".into())),
+                ]),
+                "[1, \"hi\"]",
+            ),
+            (
+                Value::new_tuple(vec![
+                    Value::Bool(true),
+                    Value::String(StringRef::Owned("hi".into())),
+                ]),
+                "(true, \"hi\")",
+            ),
+            (
+                Value::new_set_from_vec(vec![Value::Int(1), Value::Int(2)]),
+                "set[1, 2]",
+            ),
+            (Value::new_map(map), "{\"a\": \"hi\", \"b\": 2}"),
+            (
+                Value::new_record(RecordValue {
+                    type_name: "Empty".into(),
+                    fields: BTreeMap::new(),
+                }),
+                "Empty()",
+            ),
+            (
+                Value::new_record(RecordValue {
+                    type_name: "Pt".into(),
+                    fields: rec_fields,
+                }),
+                "Pt(label: \"hi\", x: 1)",
+            ),
+            (
+                Value::Closure(ClosureValue {
+                    cell_idx: 3,
+                    captures: vec![Value::Int(1)],
+                }),
+                "<closure:cell=3>",
+            ),
+            (
+                Value::Future(FutureValue {
+                    id: 7,
+                    state: FutureStatus::Pending,
+                }),
+                "<future:7:pending>",
+            ),
+            (
+                Value::TraceRef(TraceRefValue {
+                    trace_id: "tr1".into(),
+                    seq: 9,
+                }),
+                "<trace:tr1:9>",
+            ),
+        ];
+
+        for (val, expected) in &controls {
+            assert_eq!(val.display_pretty_resolved(&table), *expected);
+            assert_eq!(val.display_pretty_resolved(&table), val.display_pretty());
+        }
+
+        // Interned strings: unquoted at top level, quoted inside containers.
+        let interned_hi = Value::String(StringRef::Interned(hi_id));
+        assert_eq!(interned_hi.display_pretty_resolved(&table), "hi");
+        assert_eq!(
+            Value::new_list(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "[\"hi\"]"
+        );
+        assert_eq!(
+            Value::new_tuple(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "(\"hi\")"
+        );
+        assert_eq!(
+            Value::new_set_from_vec(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "set[\"hi\"]"
+        );
+        let mut interned_map = BTreeMap::new();
+        interned_map.insert("k".to_string(), interned_hi);
+        assert_eq!(
+            Value::new_map(interned_map).display_pretty_resolved(&table),
+            "{\"k\": \"hi\"}"
+        );
+
+        // Unit variant.
+        let unit = Value::Union(UnionValue {
+            tag: point_tag,
+            payload: Arc::new(Value::Null),
+        });
+        assert_eq!(unit.display_pretty_resolved(&table), "Point");
+
+        // Named-field single & multi-field with quoted strings (owned & interned).
+        let mut circle_fields = BTreeMap::new();
+        circle_fields.insert("radius".to_string(), Value::Float(5.0));
+        let circle = Value::Union(UnionValue {
+            tag: circle_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Circle".into(),
+                fields: circle_fields,
+            })),
+        });
+        assert_eq!(circle.display_pretty_resolved(&table), "Circle(radius: 5.0)");
+
+        let mut msg_fields = BTreeMap::new();
+        msg_fields.insert("code".to_string(), Value::Int(200));
+        msg_fields.insert("text".to_string(), Value::String(StringRef::Interned(hi_id)));
+        let msg = Value::Union(UnionValue {
+            tag: msg_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_fields,
+            })),
+        });
+        assert_eq!(
+            msg.display_pretty_resolved(&table),
+            "Msg(code: 200, text: \"hi\")"
+        );
+
+        let mut msg_owned_fields = BTreeMap::new();
+        msg_owned_fields.insert("code".to_string(), Value::Int(200));
+        msg_owned_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
+        let msg_owned = Value::Union(UnionValue {
+            tag: msg_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_owned_fields,
+            })),
+        });
+        assert_eq!(
+            msg_owned.display_pretty_resolved(&table),
+            "Msg(code: 200, text: \"hi\")"
+        );
+
+        // Recursive named-field union.
+        let nil = Value::Union(UnionValue {
+            tag: nil_tag,
+            payload: Arc::new(Value::Null),
+        });
+        let mut inner_cons_fields = BTreeMap::new();
+        inner_cons_fields.insert("value".to_string(), Value::Int(2));
+        inner_cons_fields.insert("next".to_string(), nil);
+        let inner_cons = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: inner_cons_fields,
+            })),
+        });
+        let mut outer_cons_fields = BTreeMap::new();
+        outer_cons_fields.insert("value".to_string(), Value::Int(1));
+        outer_cons_fields.insert("next".to_string(), inner_cons);
+        let outer_cons = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: outer_cons_fields,
+            })),
+        });
+        assert_eq!(
+            outer_cons.display_pretty_resolved(&table),
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+
+        // Positional variant wrapping a distinct record.
+        let mut pt_fields = BTreeMap::new();
+        pt_fields.insert("x".to_string(), Value::Int(1));
+        pt_fields.insert("y".to_string(), Value::Int(2));
+        let wrap_pt = Value::Union(UnionValue {
+            tag: wrap_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Pt".into(),
+                fields: pt_fields,
+            })),
+        });
+        assert_eq!(
+            wrap_pt.display_pretty_resolved(&table),
+            "Wrap(Pt(x: 1, y: 2))"
+        );
+
+        // Scalar & string positional variants.
+        let on_seven = Value::Union(UnionValue {
+            tag: on_tag,
+            payload: Arc::new(Value::Int(7)),
+        });
+        assert_eq!(on_seven.display_pretty_resolved(&table), "On(7)");
+
+        let ok_owned = Value::Union(UnionValue {
+            tag: ok_tag,
+            payload: Arc::new(Value::String(StringRef::Owned("hello".into()))),
+        });
+        assert_eq!(ok_owned.display_pretty_resolved(&table), "ok(\"hello\")");
+
+        let ok_interned = Value::Union(UnionValue {
+            tag: ok_tag,
+            payload: Arc::new(Value::String(StringRef::Interned(hello_id))),
+        });
+        assert_eq!(ok_interned.display_pretty_resolved(&table), "ok(\"hello\")");
+
+        // Unresolved tag ID wrapping a record literally named "<unknown>" must NOT elide.
+        let mut unknown_fields = BTreeMap::new();
+        unknown_fields.insert("x".to_string(), Value::Int(1));
+        let unresolved_rec = Value::Union(UnionValue {
+            tag: 9999,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "<unknown>".into(),
+                fields: unknown_fields,
+            })),
+        });
+        assert_eq!(
+            unresolved_rec.display_pretty_resolved(&table),
+            "<unknown>(<unknown>(x: 1))"
+        );
+
+        let unresolved_unit = Value::Union(UnionValue {
+            tag: 9999,
+            payload: Arc::new(Value::Null),
+        });
+        assert_eq!(unresolved_unit.display_pretty_resolved(&table), "<unknown>");
     }
 }

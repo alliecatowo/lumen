@@ -1273,7 +1273,7 @@ fn cmd_run(
                     println!("{} {}", gray("trace:"), run_id);
                 }
             }
-            println!("\n{}", result);
+            println!("\n{}", result.display_pretty_resolved(&vm.strings));
             // Show tiered JIT stats if any cells were compiled at runtime
             let jit_stats = vm.jit_stats();
             if jit_stats.cells_compiled > 0 {

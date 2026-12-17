@@ -59,7 +59,7 @@ impl VM {
                 let mut parts = Vec::new();
                 for i in 0..nargs {
                     let val = &self.registers[base + a + 1 + i];
-                    parts.push(val.display_pretty());
+                    parts.push(val.display_pretty_resolved(&self.strings));
                 }
                 let output = parts.join(" ");
                 println!("{}", output);
@@ -90,7 +90,9 @@ impl VM {
             }
             "to_string" | "str" | "string" => {
                 let arg = &self.registers[base + a + 1];
-                Ok(Value::String(StringRef::Owned(arg.display_pretty())))
+                Ok(Value::String(StringRef::Owned(
+                    arg.display_pretty_resolved(&self.strings),
+                )))
             }
             "to_int" | "int" => {
                 let arg = &self.registers[base + a + 1];
@@ -180,12 +182,14 @@ impl VM {
                 if let Value::List(l) = list {
                     let joined = l
                         .iter()
-                        .map(|v| v.display_pretty())
+                        .map(|v| v.display_pretty_resolved(&self.strings))
                         .collect::<Vec<_>>()
                         .join(sep.as_ref());
                     Ok(Value::String(StringRef::Owned(joined)))
                 } else {
-                    Ok(Value::String(StringRef::Owned(list.display_pretty())))
+                    Ok(Value::String(StringRef::Owned(
+                        list.display_pretty_resolved(&self.strings),
+                    )))
                 }
             }
             "split" => {
@@ -725,9 +729,10 @@ impl VM {
                 let tag_err = self.tag_err;
                 match arg {
                     Value::Union(u) if u.tag == tag_ok => Ok((*u.payload).clone()),
-                    Value::Union(u) if u.tag == tag_err => {
-                        Err(VmError::Runtime(format!("unwrap on err: {}", u.payload)))
-                    }
+                    Value::Union(u) if u.tag == tag_err => Err(VmError::Runtime(format!(
+                        "unwrap on err: {}",
+                        u.payload.display_pretty_resolved(&self.strings)
+                    ))),
                     _ => Ok(arg.clone()),
                 }
             }
@@ -947,7 +952,8 @@ impl VM {
                 if lhs != rhs {
                     return Err(VmError::Runtime(format!(
                         "assert_eq failed: {} != {}",
-                        lhs, rhs
+                        lhs.display_pretty_resolved(&self.strings),
+                        rhs.display_pretty_resolved(&self.strings)
                     )));
                 }
                 Ok(Value::Null)
@@ -958,7 +964,8 @@ impl VM {
                 if lhs == rhs {
                     return Err(VmError::Runtime(format!(
                         "assert_ne failed: {} == {}",
-                        lhs, rhs
+                        lhs.display_pretty_resolved(&self.strings),
+                        rhs.display_pretty_resolved(&self.strings)
                     )));
                 }
                 Ok(Value::Null)
@@ -977,14 +984,15 @@ impl VM {
                 if !found {
                     return Err(VmError::Runtime(format!(
                         "assert_contains failed: {} not in {}",
-                        needle, collection
+                        needle.display_pretty_resolved(&self.strings),
+                        collection.display_pretty_resolved(&self.strings)
                     )));
                 }
                 Ok(Value::Null)
             }
             // Emit/debug
             "emit" => {
-                let val = self.registers[base + a + 1].display_pretty();
+                let val = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
                 println!("{}", val);
                 self.output.push(val);
                 Ok(Value::Null)
@@ -1253,8 +1261,10 @@ impl VM {
                     if ch == '{' && chars.peek() == Some(&'}') {
                         chars.next();
                         if arg_idx < nargs - 1 {
-                            result
-                                .push_str(&self.registers[base + a + 2 + arg_idx].display_pretty());
+                            result.push_str(
+                                &self.registers[base + a + 2 + arg_idx]
+                                    .display_pretty_resolved(&self.strings),
+                            );
                             arg_idx += 1;
                         } else {
                             result.push_str("{}");
@@ -1471,7 +1481,7 @@ impl VM {
                         ))
                     }
                 };
-                let result = format_value_with_spec(&value, &fmt_str)?;
+                let result = format_value_with_spec(&value, &fmt_str, &self.strings)?;
                 Ok(Value::String(StringRef::Owned(result)))
             }
 
@@ -1802,12 +1812,12 @@ impl VM {
 
             // ── Stderr output ──
             "eprint" => {
-                let msg = self.registers[base + a + 1].display_pretty();
+                let msg = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
                 eprint!("{}", msg);
                 Ok(Value::Null)
             }
             "eprintln" => {
-                let msg = self.registers[base + a + 1].display_pretty();
+                let msg = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
                 eprintln!("{}", msg);
                 Ok(Value::Null)
             }
@@ -1819,7 +1829,10 @@ impl VM {
             }
             "csv_encode" => {
                 let val = &self.registers[base + a + 1];
-                Ok(Value::String(StringRef::Owned(csv_encode_value(val))))
+                Ok(Value::String(StringRef::Owned(csv_encode_value(
+                    val,
+                    &self.strings,
+                ))))
             }
 
             // ── TOML ──
@@ -1829,7 +1842,11 @@ impl VM {
             }
             "toml_encode" => {
                 let val = &self.registers[base + a + 1];
-                Ok(Value::String(StringRef::Owned(toml_encode_value(val, ""))))
+                Ok(Value::String(StringRef::Owned(toml_encode_value(
+                    val,
+                    "",
+                    &self.strings,
+                ))))
             }
 
             // ── Regex ──
@@ -1898,11 +1915,13 @@ impl VM {
                 if let Value::List(l) = arg {
                     let mut buf = String::new();
                     for item in l.iter() {
-                        buf.push_str(&item.display_pretty());
+                        buf.push_str(&item.display_pretty_resolved(&self.strings));
                     }
                     Ok(Value::String(StringRef::Owned(buf)))
                 } else {
-                    Ok(Value::String(StringRef::Owned(arg.display_pretty())))
+                    Ok(Value::String(StringRef::Owned(
+                        arg.display_pretty_resolved(&self.strings),
+                    )))
                 }
             }
 
@@ -1942,7 +1961,7 @@ impl VM {
                     std::borrow::Cow::Borrowed("")
                 };
                 let headers = if nargs > 3 {
-                    extract_headers_map(&self.registers[base + a + 4])
+                    extract_headers_map(&self.registers[base + a + 4], &self.strings)
                 } else {
                     Vec::new()
                 };
@@ -2349,12 +2368,14 @@ impl VM {
             }
             9 => {
                 // PRINT
-                let output = arg.display_pretty();
+                let output = arg.display_pretty_resolved(&self.strings);
                 println!("{}", output);
                 self.output.push(output);
                 Ok(Value::Null)
             }
-            10 => Ok(Value::String(StringRef::Owned(arg.display_pretty()))), // TOSTRING
+            10 => Ok(Value::String(StringRef::Owned(
+                arg.display_pretty_resolved(&self.strings),
+            ))), // TOSTRING
             11 => {
                 // TOINT
                 Ok(match arg {
@@ -3141,7 +3162,7 @@ impl VM {
                     if ch == '{' && chars.peek() == Some(&'}') {
                         chars.next();
                         let val = &self.registers[base + arg_reg + 1 + placeholder_idx];
-                        result.push_str(&val.display_pretty());
+                        result.push_str(&val.display_pretty_resolved(&self.strings));
                         placeholder_idx += 1;
                     } else {
                         result.push(ch);
@@ -3402,12 +3423,12 @@ impl VM {
             }
             96 => {
                 // EPRINT
-                eprint!("{}", arg.display_pretty());
+                eprint!("{}", arg.display_pretty_resolved(&self.strings));
                 Ok(Value::Null)
             }
             97 => {
                 // EPRINTLN
-                eprintln!("{}", arg.display_pretty());
+                eprintln!("{}", arg.display_pretty_resolved(&self.strings));
                 Ok(Value::Null)
             }
             98 => {
@@ -3418,7 +3439,7 @@ impl VM {
             }
             99 => {
                 // CSV_ENCODE: convert list of lists to CSV string
-                let encoded = csv_encode_value(arg);
+                let encoded = csv_encode_value(arg, &self.strings);
                 Ok(Value::String(StringRef::Owned(encoded)))
             }
             100 => {
@@ -3428,7 +3449,7 @@ impl VM {
             }
             101 => {
                 // TOML_ENCODE: convert map to TOML string
-                let encoded = toml_encode_value(arg, "");
+                let encoded = toml_encode_value(arg, "", &self.strings);
                 Ok(Value::String(StringRef::Owned(encoded)))
             }
             102 => {
@@ -3515,11 +3536,13 @@ impl VM {
                 if let Value::List(l) = arg {
                     let mut buf = String::new();
                     for item in l.iter() {
-                        buf.push_str(&item.display_pretty());
+                        buf.push_str(&item.display_pretty_resolved(&self.strings));
                     }
                     Ok(Value::String(StringRef::Owned(buf)))
                 } else {
-                    Ok(Value::String(StringRef::Owned(arg.display_pretty())))
+                    Ok(Value::String(StringRef::Owned(
+                        arg.display_pretty_resolved(&self.strings),
+                    )))
                 }
             }
             107 => {
@@ -3549,7 +3572,8 @@ impl VM {
                 let method = value_to_str_cow(arg, &self.strings);
                 let url = value_to_str_cow(&self.registers[base + arg_reg + 1], &self.strings);
                 let body = value_to_str_cow(&self.registers[base + arg_reg + 2], &self.strings);
-                let headers = extract_headers_map(&self.registers[base + arg_reg + 3]);
+                let headers =
+                    extract_headers_map(&self.registers[base + arg_reg + 3], &self.strings);
                 Ok(http_builtin_request(&method, &url, &body, &headers))
             }
             112 => {
@@ -3868,9 +3892,13 @@ impl VM {
 /// - `#b`   — binary
 /// - `0N`   — zero-pad to width N
 /// - `+`    — always show sign for numbers
-fn format_value_with_spec(value: &Value, spec: &str) -> Result<String, VmError> {
+fn format_value_with_spec(
+    value: &Value,
+    spec: &str,
+    strings: &StringTable,
+) -> Result<String, VmError> {
     if spec.is_empty() {
-        return Ok(value.display_pretty());
+        return Ok(value.display_pretty_resolved(strings));
     }
 
     // Parse the spec into components
@@ -3988,7 +4016,7 @@ fn format_value_with_spec(value: &Value, spec: &str) -> Result<String, VmError> 
             }
         }
     } else {
-        value.display_pretty()
+        value.display_pretty_resolved(strings)
     };
 
     // Apply sign
@@ -4301,7 +4329,7 @@ fn csv_parse_line(line: &str) -> Vec<String> {
 }
 
 /// Encode a list of lists into a CSV string with proper quoting.
-fn csv_encode_value(val: &Value) -> String {
+fn csv_encode_value(val: &Value, strings: &StringTable) -> String {
     let mut output = String::new();
     if let Value::List(rows) = val {
         for row in rows.iter() {
@@ -4309,7 +4337,7 @@ fn csv_encode_value(val: &Value) -> String {
                 let line: Vec<String> = fields
                     .iter()
                     .map(|f| {
-                        let s = f.display_pretty();
+                        let s = f.display_pretty_resolved(strings);
                         if s.contains(',') || s.contains('"') || s.contains('\n') {
                             format!("\"{}\"", s.replace('"', "\"\""))
                         } else {
@@ -4498,14 +4526,14 @@ fn split_toml_array(s: &str) -> Vec<String> {
 }
 
 /// Encode a Value (typically a map) to TOML string format.
-fn toml_encode_value(val: &Value, prefix: &str) -> String {
+fn toml_encode_value(val: &Value, prefix: &str, strings: &StringTable) -> String {
     let mut output = String::new();
     match val {
         Value::Map(m) => {
             // First pass: simple key-value pairs (non-map values)
             for (k, v) in m.iter() {
                 if !matches!(v, Value::Map(_)) {
-                    output.push_str(&format!("{} = {}\n", k, toml_format_scalar(v)));
+                    output.push_str(&format!("{} = {}\n", k, toml_format_scalar(v, strings)));
                 }
             }
             // Second pass: nested tables
@@ -4517,28 +4545,26 @@ fn toml_encode_value(val: &Value, prefix: &str) -> String {
                         format!("{}.{}", prefix, k)
                     };
                     output.push_str(&format!("\n[{}]\n", section));
-                    output.push_str(&toml_encode_value(v, &section));
+                    output.push_str(&toml_encode_value(v, &section, strings));
                 }
             }
         }
         _ => {
-            output.push_str(&toml_format_scalar(val));
+            output.push_str(&toml_format_scalar(val, strings));
             output.push('\n');
         }
     }
     output
 }
 
-fn toml_format_scalar(val: &Value) -> String {
+fn toml_format_scalar(val: &Value, strings: &StringTable) -> String {
     match val {
         Value::String(StringRef::Owned(s)) => {
             format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
         }
-        Value::String(StringRef::Interned(_)) => {
-            format!(
-                "\"{}\"",
-                val.as_string().replace('\\', "\\\\").replace('"', "\\\"")
-            )
+        Value::String(StringRef::Interned(id)) => {
+            let s = strings.resolve(*id).unwrap_or("");
+            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
         }
         Value::Int(n) => n.to_string(),
         Value::Float(f) => {
@@ -4552,10 +4578,13 @@ fn toml_format_scalar(val: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Null => "\"\"".to_string(),
         Value::List(l) => {
-            let items: Vec<String> = l.iter().map(toml_format_scalar).collect();
+            let items: Vec<String> = l.iter().map(|v| toml_format_scalar(v, strings)).collect();
             format!("[{}]", items.join(", "))
         }
-        _ => format!("\"{}\"", val.display_pretty().replace('"', "\\\"")),
+        _ => format!(
+            "\"{}\"",
+            val.display_pretty_resolved(strings).replace('"', "\\\"")
+        ),
     }
 }
 
@@ -4759,9 +4788,12 @@ fn http_builtin_request(
 }
 
 /// Extract headers from a Value::Map into a Vec of (name, value) pairs.
-fn extract_headers_map(val: &Value) -> Vec<(String, String)> {
+fn extract_headers_map(val: &Value, strings: &StringTable) -> Vec<(String, String)> {
     match val {
-        Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), v.as_string())).collect(),
+        Value::Map(m) => m
+            .iter()
+            .map(|(k, v)| (k.clone(), value_to_str_cow(v, strings).into_owned()))
+            .collect(),
         _ => Vec::new(),
     }
 }

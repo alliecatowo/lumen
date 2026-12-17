@@ -106,7 +106,12 @@ fn bigint_op(op: BinaryOp, x: &BigInt, y: &BigInt) -> Result<BigInt, VmError> {
 /// Separated out so the compiler doesn't pollute the hot path's code layout.
 #[cold]
 #[inline(never)]
-fn arith_op_slow(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, VmError> {
+fn arith_op_slow(
+    op: BinaryOp,
+    lhs: &Value,
+    rhs: &Value,
+    strings: &StringTable,
+) -> Result<Value, VmError> {
     match (lhs, rhs) {
         (Value::BigInt(x), Value::BigInt(y)) => Ok(Value::BigInt(bigint_op(op, x, y)?)),
         (Value::Int(x), Value::BigInt(y)) => {
@@ -125,9 +130,9 @@ fn arith_op_slow(op: BinaryOp, lhs: &Value, rhs: &Value) -> Result<Value, VmErro
         }
         _ => Err(VmError::TypeError(format!(
             "arithmetic on non-numeric types: {} ({}) and {} ({})",
-            lhs.display_pretty(),
+            lhs.display_pretty_resolved(strings),
             lhs.type_name(),
-            rhs.display_pretty(),
+            rhs.display_pretty_resolved(strings),
             rhs.type_name()
         ))),
     }
@@ -271,8 +276,14 @@ impl VM {
     /// Redact specified fields from a value (set to null).
     pub(crate) fn redact_value(&self, val: &Value, field_list: &Value) -> Value {
         let fields_to_redact: Vec<String> = match field_list {
-            Value::List(l) => l.iter().map(|v| v.as_string()).collect(),
+            Value::List(l) => l
+                .iter()
+                .map(|v| v.as_string_resolved(&self.strings))
+                .collect(),
             Value::String(StringRef::Owned(s)) => vec![s.clone()],
+            Value::String(StringRef::Interned(id)) => {
+                vec![self.strings.resolve(*id).unwrap_or("").to_string()]
+            }
             _ => return val.clone(),
         };
         match val {
@@ -345,7 +356,7 @@ impl VM {
 
         // COLD PATH: BigInt and error cases — delegated to a separate non-inlined function
         // so the compiler doesn't bloat the hot path's instruction cache footprint.
-        self.registers[base + a] = arith_op_slow(op, lhs_ref, rhs_ref)?;
+        self.registers[base + a] = arith_op_slow(op, lhs_ref, rhs_ref, &self.strings)?;
         Ok(())
     }
 }

@@ -98,7 +98,10 @@ impl VM {
             }
             "eval" if method == "run" => {
                 let config = self.process_configs.get(owner);
-                if let Some(source) = config.and_then(|c| c.get("source")).map(|v| v.as_string()) {
+                if let Some(source) = config
+                    .and_then(|c| c.get("source"))
+                    .map(|v| v.as_string_resolved(&self.strings))
+                {
                     // Source-based eval: compile and execute
                     let cell_name = format!("__eval_{}", uuid::Uuid::new_v4().simple());
                     let wrapped_src =
@@ -124,7 +127,7 @@ impl VM {
                 } else {
                     // Argument-based eval: run specific cell by name
                     let cell_name_val = self.registers[base + a + 2].clone();
-                    let cell_name = cell_name_val.as_string();
+                    let cell_name = cell_name_val.as_string_resolved(&self.strings);
                     if cell_name.is_empty() {
                         return Some(Err(VmError::Runtime(
                             "eval requires a cell name argument or 'source' config".to_string(),
@@ -144,8 +147,9 @@ impl VM {
             "guardrail" if method == "run" => {
                 let value = self.registers[base + a + 2].clone();
                 let config = self.process_configs.get(owner);
-                if let Some(schema_name) =
-                    config.and_then(|c| c.get("schema")).map(|v| v.as_string())
+                if let Some(schema_name) = config
+                    .and_then(|c| c.get("schema"))
+                    .map(|v| v.as_string_resolved(&self.strings))
                 {
                     // Perform schema validation
                     if self.validate_schema(&value, &schema_name) {
@@ -162,10 +166,11 @@ impl VM {
                 }
             }
             "pattern" if method == "run" => {
-                let value = self.registers[base + a + 2].as_string();
+                let value = self.registers[base + a + 2].as_string_resolved(&self.strings);
                 let config = self.process_configs.get(owner);
-                if let Some(pattern_def) =
-                    config.and_then(|c| c.get("pattern")).map(|v| v.as_string())
+                if let Some(pattern_def) = config
+                    .and_then(|c| c.get("pattern"))
+                    .map(|v| v.as_string_resolved(&self.strings))
                 {
                     // Extract captures if pattern matches
                     if let Some(captures) = self.extract_pattern_captures(&pattern_def, &value) {
@@ -666,9 +671,10 @@ impl VM {
             "resume_from" => {
                 state.started = true;
                 state.steps = 0;
+                let strings = &self.strings;
                 let target = args
                     .get(1)
-                    .map(|v| v.as_string())
+                    .map(|v| v.as_string_resolved(strings))
                     .filter(|s| !s.is_empty())
                     .or_else(|| graph.as_ref().map(|g| g.initial.clone()))
                     .unwrap_or_else(|| "resumed".to_string());

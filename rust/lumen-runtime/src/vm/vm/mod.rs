@@ -2180,7 +2180,7 @@ impl VM {
                                         Value::String(StringRef::Interned(id)) => {
                                             self.strings.resolve(*id).unwrap_or("").to_string()
                                         }
-                                        _ => other.as_string(),
+                                        _ => other.display_pretty_resolved(&self.strings),
                                     };
                                     let mut s =
                                         String::with_capacity(left_str.len() + rhs_str.len());
@@ -2261,7 +2261,12 @@ impl VM {
                             .map(Value::Int)
                             .ok_or(VmError::ArithmeticOverflow("negation".to_string()))?,
                         Value::Float(f) => Value::Float(-f),
-                        _ => return Err(VmError::TypeError(format!("cannot negate {}", val))),
+                        _ => {
+                            return Err(VmError::TypeError(format!(
+                                "cannot negate {}",
+                                val.display_pretty_resolved(&self.strings)
+                            )))
+                        }
                     };
                 }
                 OpCode::Concat => {
@@ -2293,7 +2298,7 @@ impl VM {
                                             Value::String(StringRef::Interned(id)) => {
                                                 self.strings.resolve(*id).unwrap_or("").to_string()
                                             }
-                                            _ => other.as_string(),
+                                            _ => other.display_pretty_resolved(&self.strings),
                                         };
                                         let mut s =
                                             String::with_capacity(left_str.len() + rhs_str.len());
@@ -2934,12 +2939,13 @@ impl VM {
                     if !valid {
                         return Err(VmError::Runtime(format!(
                             "value {} does not match schema {}",
-                            val, type_name
+                            val.display_pretty_resolved(&self.strings),
+                            type_name
                         )));
                     }
                 }
                 OpCode::Emit => {
-                    let val = self.registers[base + a].display_pretty();
+                    let val = self.registers[base + a].display_pretty_resolved(&self.strings);
                     println!("{}", val);
                     self.output.push(val);
                 }
@@ -3436,7 +3442,10 @@ impl VM {
                         }
                     }
                 }
-                return Err(VmError::TypeError(format!("cannot call {}", callee)));
+                return Err(VmError::TypeError(format!(
+                    "cannot call {}",
+                    callee.display_pretty_resolved(&self.strings)
+                )));
             }
         }
         Ok(())
@@ -3549,7 +3558,10 @@ impl VM {
                 }
             }
             _ => {
-                return Err(VmError::TypeError(format!("cannot tail-call {}", callee)));
+                return Err(VmError::TypeError(format!(
+                    "cannot tail-call {}",
+                    callee.display_pretty_resolved(&self.strings)
+                )));
             }
         }
         Ok(())

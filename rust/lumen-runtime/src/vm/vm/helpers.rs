@@ -229,7 +229,9 @@ pub(crate) fn value_to_json(
         Value::Int(n) => serde_json::json!(*n),
         Value::Float(f) => serde_json::json!(*f),
         Value::String(StringRef::Owned(s)) => serde_json::Value::String(s.clone()),
-        Value::String(StringRef::Interned(_)) => serde_json::Value::String(val.as_string()),
+        Value::String(StringRef::Interned(id)) => {
+            serde_json::Value::String(strings.resolve(*id).unwrap_or("").to_string())
+        }
         Value::List(l) => {
             serde_json::Value::Array(l.iter().map(|v| value_to_json(v, strings)).collect())
         }
@@ -371,7 +373,7 @@ pub(crate) fn simple_base64_decode(s: &str) -> Option<Vec<u8>> {
 /// Borrow a `&str` from a `Value` when possible, or produce an owned
 /// conversion via `Cow`. For `StringRef::Owned` this is zero-copy; for
 /// `StringRef::Interned` it resolves via `StringTable`; for non-string
-/// types it falls back to `as_string()`.
+/// types it falls back to `display_pretty_resolved()`.
 pub(crate) fn value_to_str_cow<'a>(
     val: &'a Value,
     strings: &'a crate::vm::strings::StringTable,
@@ -381,6 +383,6 @@ pub(crate) fn value_to_str_cow<'a>(
         Value::String(StringRef::Interned(id)) => {
             std::borrow::Cow::Borrowed(strings.resolve(*id).unwrap_or(""))
         }
-        _ => std::borrow::Cow::Owned(val.as_string()),
+        _ => std::borrow::Cow::Owned(val.display_pretty_resolved(strings)),
     }
 }

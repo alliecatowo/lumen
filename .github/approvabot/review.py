@@ -1,5 +1,6 @@
-"""Manual, report-only review. Run only from the trusted base with the pinned engine."""
+"""Trusted post-CI review. Run only from the trusted base with the pinned engine."""
 
+import base64
 import hashlib
 import http.client
 import json
@@ -57,24 +58,23 @@ def call(host, method, path, headers, body=None, limit=65536):
 
 
 def target(e):
-    """Bind dispatch, actor, workflow, base, PR and head before any I/O."""
-    require(e["GITHUB_EVENT_NAME"] == "workflow_dispatch" and e["GITHUB_RUN_ATTEMPT"] == "1")
-    require(e["GITHUB_ACTOR"] == e["GITHUB_TRIGGERING_ACTOR"] == "alliecatowo")
+    """Bind run, repository, workflow, base, PR and head before any I/O."""
+    require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
     require(e["GITHUB_REPOSITORY"] == REPO and e["GITHUB_REPOSITORY_ID"] == e["TRUSTED_ID"])
     require(e["GITHUB_REF"] == "refs/heads/main" and e["GITHUB_REF_PROTECTED"] == "true")
     require(e["GITHUB_WORKFLOW_REF"] == REPO + "/.github/workflows/approvabot-pr.yml@refs/heads/main")
     number, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
     require(re.fullmatch(r"[1-9][0-9]{0,8}", number))
     require(head != base and all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (base, head)))
-    require(e["GITHUB_WORKFLOW_SHA"] == e["GITHUB_SHA"] == e["TRUSTED_SHA"] == base)
-    require(e["APPROVAL"] == f"{base}:{number}:{head}")
+    require(e["GITHUB_WORKFLOW_SHA"] == e["GITHUB_SHA"] == base)
+    require(re.fullmatch(r"[1-9][0-9]{0,18}", e["CI_RUN"]))
     require(e["READ_TOKEN"] and re.fullmatch(r"[0-9]+", e["TRUSTED_ID"]))
     return int(number), head, base
 
 
 def exchange(e):
     """Use the same GitHub OIDC exchange as the isolated manual smoke. No key fallback."""
-    for key, pattern in (("TRUSTED_ID", r"[0-9]+"), ("TRUSTED_SHA", r"[a-f0-9]{40}"),
+    for key, pattern in (("TRUSTED_ID", r"[0-9]+"), ("BASE_SHA", r"[a-f0-9]{40}"),
                          ("ORG", r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"),
                          ("RULE", r"fdrl_[a-zA-Z0-9_-]+"), ("ACCOUNT", r"svac_[a-zA-Z0-9_-]+"),
                          ("WORKSPACE", r"wrkspc_[a-zA-Z0-9_-]+")):
@@ -134,8 +134,62 @@ def snapshot(client, e, number, head, base):
     require(0 < data["changed_files"] <= MAX_FILES)
     # Minimize data sent to the reviewer. Ignore title, body, labels and comments.
     return context_from_github_event(
-        "workflow_dispatch", REPO, {"pull_request": dict(data, title="", body="")}
+        "workflow_run", REPO, {"pull_request": dict(data, title="", body="")}
     )
+
+
+def green(e, api):
+    head = e["HEAD_SHA"]
+    # Any unfamiliar policy or classic branch protection leaves approvals to humans.
+    rules = api("/rules/branches/main")
+    if {r["type"] for r in rules} != {"deletion", "non_fast_forward", "required_status_checks"}:
+        return False
+    required = {"Formatting", "Clippy", "Check (ubuntu-latest)", "Test (ubuntu-latest)"}
+    checks = [c for r in rules if r["type"] == "required_status_checks"
+              for c in r["parameters"]["required_status_checks"]]
+    if len(checks) != len(required) or {c["context"] for c in checks} != required:
+        return False
+    if any(c.get("integration_id") for c in checks):
+        return False
+    run = api(f"/actions/runs/{int(e['CI_RUN'])}")
+    if (run["workflow_id"] != 234056669 or run["path"] != ".github/workflows/ci.yml"
+            or run["event"] != "pull_request" or run["status"] != "completed"
+            or run["conclusion"] != "success" or run["head_sha"] != head
+            or str(run["id"]) != e["CI_RUN"] or len(run["pull_requests"]) != 1
+            or run["head_repository"]["full_name"] != "alliecatowo/lumen"
+            or str(run["head_repository"]["id"]) != e["GITHUB_REPOSITORY_ID"]):
+        return False
+    pair = run["pull_requests"][0]
+    if str(pair["number"]) != e["PR"] or pair["head"]["sha"] != head or pair["base"]["sha"] != e["BASE_SHA"]:
+        return False
+    jobs = api(f"/actions/runs/{int(run['id'])}/jobs?per_page=100")["jobs"]
+    scoped = [j for j in jobs if j["name"] in required]
+    return (len(scoped) == len(required) and {j["name"] for j in scoped} == required
+            and all(j["conclusion"] == "success" and j["head_sha"] == head
+                    and j["run_attempt"] == run["run_attempt"] for j in scoped))
+
+
+def eligible(e):
+    """Independently verify the CI run and required checks before acquiring any provider token."""
+    def get(path):
+        return call("api.github.com", "GET", "/repos/" + REPO + path,
+                    {"Authorization": "Bearer " + e["READ_TOKEN"], "User-Agent": "ApprovaBot"},
+                    limit=2097152)
+
+    require(green(e, get))
+    main = get("/branches/main")
+    require(main["protected"] is True and main["commit"]["sha"] == e["BASE_SHA"])
+    # A proposed workflow replacement cannot certify itself.
+    def workflow_sha(sha):
+        return get("/contents/.github/workflows/ci.yml?ref=" + sha)["sha"]
+
+    require(workflow_sha(e["BASE_SHA"]) == workflow_sha(e["HEAD_SHA"]))
+    pr, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
+    reviews = get(f"/pulls/{pr}/reviews?per_page=100")
+    require(isinstance(reviews, list) and len(reviews) < 100)
+    marker = f"<!-- approvabot:{pr}:{base}:{head} -->"
+    return not any(r["user"]["login"] == "github-actions[bot]" and r["commit_id"] == head
+                   and (r["body"] or "").startswith(marker) for r in reviews)
 
 
 def review(e):
@@ -144,6 +198,8 @@ def review(e):
     from claude_review_gate.verdict import parse_and_validate_verdict
 
     number, head, base = target(e)
+    if not eligible(e):
+        return None
     client = github(e, number, head, base)
     ctx = snapshot(client, e, number, head, base)
     diff, _, _ = client.get_compare_diff(
@@ -207,15 +263,21 @@ if __name__ == "__main__":
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         verify_engine(Path("engine/src/claude_review_gate"))
-        result, inputs, outputs = review(os.environ)
+        checked = review(os.environ)
+        if checked is None:
+            print("Already reviewed this exact pair.")
+            sys.exit(0)
+        result, inputs, outputs = checked
         summary = report(result, inputs, outputs)
+        require(len(summary.encode()) <= 12000)
         Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
-        # Only typed, verified values may cross the job boundary. Never pass model text.
+        # Encode the bounded summary as data for the separate publisher.
         clean = result.verdict == "PASS" and not result.findings and not result.blocking_count
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            print("report=" + base64.b64encode(summary.encode()).decode(), file=stream)
             print(f"pr={result.pr_number}", file=stream)
             print(f"head={result.reviewed_head_sha}", file=stream)
             print(f"base={result.base_sha}", file=stream)
             print(f"clean={'true' if clean else 'false'}", file=stream)
-    except BaseException:
+    except Exception:
         sys.exit("No verified report. Check approvals, revisions, diff limits and provider status.")

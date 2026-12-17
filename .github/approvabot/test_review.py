@@ -18,15 +18,26 @@ PR = {"number": 9, "state": "open", "merged": False, "draft": False,
 DIFF = {"base_commit": {"sha": BASE}, "commits": [{"sha": HEAD}], "total_commits": 1, "files": [
     {"filename": "example.py", "status": "modified", "additions": 1, "deletions": 1,
      "changes": 2, "patch": "@@ -1 +1 @@\n-value = 1\n+value = 2"}]}
-ENV = dict(PR="9", BASE_SHA=BASE, HEAD_SHA=HEAD, APPROVAL=f"{BASE}:9:{HEAD}",
-           GITHUB_REPOSITORY=review.REPO, GITHUB_EVENT_NAME="workflow_dispatch",
-           GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="alliecatowo", GITHUB_TRIGGERING_ACTOR="alliecatowo",
+ENV = dict(PR="9", BASE_SHA=BASE, HEAD_SHA=HEAD, CI_RUN="10",
+           GITHUB_REPOSITORY=review.REPO, GITHUB_EVENT_NAME="workflow_run",
+           GITHUB_RUN_ATTEMPT="1",
            GITHUB_REPOSITORY_ID="123", TRUSTED_ID="123", GITHUB_REF="refs/heads/main",
-           GITHUB_REF_PROTECTED="true", GITHUB_WORKFLOW_SHA=BASE, GITHUB_SHA=BASE, TRUSTED_SHA=BASE,
+           GITHUB_REF_PROTECTED="true", GITHUB_WORKFLOW_SHA=BASE, GITHUB_SHA=BASE,
            GITHUB_WORKFLOW_REF=review.REPO + "/.github/workflows/approvabot-pr.yml@refs/heads/main",
            READ_TOKEN="example-only", RULE="fdrl_test", ACCOUNT="svac_test", WORKSPACE="wrkspc_test",
            ORG="00000000-0000-0000-0000-000000000000", ACTIONS_ID_TOKEN_REQUEST_TOKEN="example",
            ACTIONS_ID_TOKEN_REQUEST_URL="https://test.actions.githubusercontent.com/oidc?id=1")
+
+
+NAMES = ("Formatting", "Clippy", "Check (ubuntu-latest)", "Test (ubuntu-latest)")
+RULES = [{"type": "deletion"}, {"type": "non_fast_forward"}, {
+    "type": "required_status_checks",
+    "parameters": {"required_status_checks": [{"context": n} for n in NAMES]},
+}]
+RUN = dict(id=10, workflow_id=234056669, path=".github/workflows/ci.yml", event="pull_request",
+           status="completed", conclusion="success", head_sha=HEAD, head_repository=REPO,
+           run_attempt=1, pull_requests=[PR])
+JOBS = [dict(name=n, conclusion="success", head_sha=HEAD, run_attempt=1) for n in NAMES]
 
 
 class TestReview(unittest.TestCase):
@@ -39,6 +50,8 @@ class TestReview(unittest.TestCase):
         self.enterContext(patch.object(review, "call", side_effect=self.transport))
         self.pr = [deepcopy(PR) for _ in range(3)]
         self.diff = deepcopy(DIFF)
+        self.run_info = deepcopy(RUN)
+        self.bot_reviews = []
         self.messages = 0
         self.verdict = dict(schema_version="1.0", defensive_review_only=True, reviewed_head_sha=HEAD,
                             reviewed_base_sha=BASE, verdict="PASS", summary="Looks fine", findings=[])
@@ -46,6 +59,18 @@ class TestReview(unittest.TestCase):
     def transport(self, host, method, path, headers, body=None, **kwargs):
         if host == "api.github.com":
             self.assertEqual(method, "GET")
+            route = path.removeprefix("/repos/alliecatowo/lumen")
+            metadata = {
+                "/rules/branches/main": RULES,
+                "/actions/runs/10": self.run_info,
+                "/actions/runs/10/jobs?per_page=100": {"jobs": JOBS},
+                "/branches/main": {"protected": True, "commit": {"sha": BASE}},
+                "/pulls/9/reviews?per_page=100": self.bot_reviews,
+                "/contents/.github/workflows/ci.yml?ref=" + HEAD: {"sha": "c" * 40},
+                "/contents/.github/workflows/ci.yml?ref=" + BASE: {"sha": "c" * 40},
+            }
+            if route in metadata:
+                return metadata[route]
             if path.endswith("/pulls/9"):
                 return self.pr.pop(0)
             self.assertEqual(path, f"/repos/{review.REPO}/compare/{BASE}...{HEAD}")
@@ -89,11 +114,25 @@ class TestReview(unittest.TestCase):
 
     def test_guards_precede_network(self):
         for key in ("PR", "HEAD_SHA", "BASE_SHA", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF",
-                    "GITHUB_REF_PROTECTED", "GITHUB_RUN_ATTEMPT", "GITHUB_TRIGGERING_ACTOR",
-                    "GITHUB_ACTOR", "APPROVAL", "GITHUB_REPOSITORY_ID", "GITHUB_SHA"):
+                    "GITHUB_REF_PROTECTED", "GITHUB_RUN_ATTEMPT",
+                    "CI_RUN", "GITHUB_REPOSITORY_ID", "GITHUB_SHA"):
             with self.subTest(key=key):
                 self.assertRaises(ValueError, review.review, dict(ENV, **{key: "wrong"}))
         review.call.assert_not_called()
+
+    def test_untrusted_or_unsuccessful_run(self):
+        for key, value in (("workflow_id", 0), ("path", "another.yml"), ("event", "push"),
+                           ("conclusion", "failure"), ("pull_requests", []),
+                           ("pull_requests", [PR, PR]), ("head_sha", BASE)):
+            self.run_info = dict(RUN, **{key: value})
+            self.assertRaises(ValueError, review.review, ENV)
+        self.assertEqual(self.messages, 0)
+
+    def test_previously_published_pair_skips_provider(self):
+        self.bot_reviews.append(dict(user={"login": "github-actions[bot]"}, commit_id=HEAD,
+                                     body=f"<!-- approvabot:9:{BASE}:{HEAD} -->"))
+        self.assertIsNone(review.review(ENV))
+        self.assertEqual(self.messages, 0)
 
     def test_no_forks(self):
         self.pr[0]["head"]["repo"] = dict(REPO, fork=True)

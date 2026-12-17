@@ -1460,6 +1460,10 @@ mod tests {
             ),
             EvalOutcome::Defined
         );
+        assert_eq!(
+            eval_input_outcome("enum SameWrap\n  Pt(Pt)\nend", &mut state),
+            EvalOutcome::Defined
+        );
 
         let cases = [
             ("Circle(radius: 5.0)", "Circle(radius: 5.0)", "Union"),
@@ -1470,6 +1474,7 @@ mod tests {
             ),
             ("Point", "Point", "Union"),
             ("Wrap(Pt(x: 1, y: 2))", "Wrap(Pt(x: 1, y: 2))", "Union"),
+            ("SameWrap.Pt(Pt(x: 1, y: 2))", "Pt(Pt(x: 1, y: 2))", "Union"),
             (
                 "Cons(value: 1, next: Cons(value: 2, next: Nil))",
                 "Cons(next: Cons(next: Nil, value: 2), value: 1)",

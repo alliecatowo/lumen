@@ -7,6 +7,8 @@
 //! Values are stored as [`SerializedValue`], a fully-owned mirror of the VM's
 //! `Value` enum with no `Arc` or other shared-ownership wrappers.
 
+use crate::vm::strings::StringTable;
+use crate::vm::values::{RecordValue, StringRef, UnionValue, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -64,6 +66,147 @@ pub enum SerializedValue {
         tag: String,
         payload: Box<SerializedValue>,
     },
+    /// Named-field enum variant whose `Record` payload holds the variant's own
+    /// fields (`UnionValue.is_named_fields == true`).
+    ///
+    /// Appended as the last variant (index 12) so legacy v1 `bincode` snapshots
+    /// encoding `Union` at index 11 continue to decode without breaking.
+    NamedUnion {
+        tag: String,
+        payload: Box<SerializedValue>,
+    },
+}
+
+impl SerializedValue {
+    /// Convert a live VM [`Value`] into a fully-owned [`SerializedValue`],
+    /// resolving interned strings and union tags via `strings`.
+    ///
+    /// Returns [`SnapshotError::UnsupportedValue`] for runtime-only values that
+    /// cannot cross a process boundary (`BigInt`, `Closure`, `TraceRef`, `Future`).
+    pub fn from_value(value: &Value, strings: &StringTable) -> Result<Self, SnapshotError> {
+        match value {
+            Value::Null => Ok(SerializedValue::Null),
+            Value::Bool(b) => Ok(SerializedValue::Bool(*b)),
+            Value::Int(n) => Ok(SerializedValue::Int(*n)),
+            Value::BigInt(_) => Err(SnapshotError::UnsupportedValue("BigInt".to_string())),
+            Value::Float(f) => Ok(SerializedValue::Float(*f)),
+            Value::String(StringRef::Owned(s)) => Ok(SerializedValue::String(s.clone())),
+            Value::String(StringRef::Interned(id)) => {
+                let s = strings
+                    .resolve(*id)
+                    .ok_or_else(|| {
+                        SnapshotError::Serialize(format!("unresolved interned string id {}", id))
+                    })?
+                    .to_string();
+                Ok(SerializedValue::String(s))
+            }
+            Value::Bytes(b) => Ok(SerializedValue::Bytes(b.clone())),
+            Value::List(items) => {
+                let serialized = items
+                    .iter()
+                    .map(|v| Self::from_value(v, strings))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SerializedValue::List(serialized))
+            }
+            Value::Tuple(items) => {
+                let serialized = items
+                    .iter()
+                    .map(|v| Self::from_value(v, strings))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SerializedValue::Tuple(serialized))
+            }
+            Value::Set(items) => {
+                let serialized = items
+                    .iter()
+                    .map(|v| Self::from_value(v, strings))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SerializedValue::Set(serialized))
+            }
+            Value::Map(entries) => {
+                let mut serialized = BTreeMap::new();
+                for (k, v) in entries.iter() {
+                    serialized.insert(k.clone(), Self::from_value(v, strings)?);
+                }
+                Ok(SerializedValue::Map(serialized))
+            }
+            Value::Record(r) => {
+                let mut fields = BTreeMap::new();
+                for (k, v) in &r.fields {
+                    fields.insert(k.clone(), Self::from_value(v, strings)?);
+                }
+                Ok(SerializedValue::Record {
+                    type_name: r.type_name.clone(),
+                    fields,
+                })
+            }
+            Value::Union(u) => {
+                let tag = strings
+                    .resolve(u.tag)
+                    .ok_or_else(|| {
+                        SnapshotError::Serialize(format!("unresolved union tag id {}", u.tag))
+                    })?
+                    .to_string();
+                let payload = Box::new(Self::from_value(&u.payload, strings)?);
+                if u.is_named_fields {
+                    Ok(SerializedValue::NamedUnion { tag, payload })
+                } else {
+                    Ok(SerializedValue::Union { tag, payload })
+                }
+            }
+            Value::Closure(_) => Err(SnapshotError::UnsupportedValue("Closure".to_string())),
+            Value::TraceRef(_) => Err(SnapshotError::UnsupportedValue("TraceRef".to_string())),
+            Value::Future(_) => Err(SnapshotError::UnsupportedValue("Future".to_string())),
+        }
+    }
+
+    /// Reconstruct a live VM [`Value`] from this [`SerializedValue`], interning
+    /// union tags into `strings`.
+    pub fn to_value(&self, strings: &mut StringTable) -> Value {
+        match self {
+            SerializedValue::Null => Value::Null,
+            SerializedValue::Bool(b) => Value::Bool(*b),
+            SerializedValue::Int(n) => Value::Int(*n),
+            SerializedValue::Float(f) => Value::Float(*f),
+            SerializedValue::String(s) => Value::String(StringRef::Owned(s.clone())),
+            SerializedValue::Bytes(b) => Value::Bytes(b.clone()),
+            SerializedValue::List(items) => {
+                Value::new_list(items.iter().map(|v| v.to_value(strings)).collect())
+            }
+            SerializedValue::Tuple(items) => {
+                Value::new_tuple(items.iter().map(|v| v.to_value(strings)).collect())
+            }
+            SerializedValue::Set(items) => {
+                Value::new_set_from_vec(items.iter().map(|v| v.to_value(strings)).collect())
+            }
+            SerializedValue::Map(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in entries {
+                    map.insert(k.clone(), v.to_value(strings));
+                }
+                Value::new_map(map)
+            }
+            SerializedValue::Record { type_name, fields } => {
+                let mut rec_fields = BTreeMap::new();
+                for (k, v) in fields {
+                    rec_fields.insert(k.clone(), v.to_value(strings));
+                }
+                Value::new_record(RecordValue {
+                    type_name: type_name.clone(),
+                    fields: rec_fields,
+                })
+            }
+            SerializedValue::Union { tag, payload } => {
+                let tag_id = strings.intern(tag);
+                let val = payload.to_value(strings);
+                Value::Union(UnionValue::positional(tag_id, val))
+            }
+            SerializedValue::NamedUnion { tag, payload } => {
+                let tag_id = strings.intern(tag);
+                let val = payload.to_value(strings);
+                Value::Union(UnionValue::named(tag_id, val))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +616,147 @@ mod tests {
                 .map(|(v, _)| v)
                 .unwrap();
         assert_eq!(val, restored);
+    }
+
+    #[test]
+    fn serialized_value_named_and_positional_union_round_trip() {
+        let mut src_strings = StringTable::new();
+        let circle_tag = src_strings.intern("Circle");
+        let pt_tag = src_strings.intern("Pt");
+
+        let mut circle_fields = BTreeMap::new();
+        circle_fields.insert("radius".to_string(), Value::Float(5.0));
+        let circle_val = Value::Union(UnionValue::named(
+            circle_tag,
+            Value::new_record(RecordValue {
+                type_name: "Circle".into(),
+                fields: circle_fields,
+            }),
+        ));
+
+        let mut pt_fields = BTreeMap::new();
+        pt_fields.insert("x".to_string(), Value::Int(1));
+        pt_fields.insert("y".to_string(), Value::Int(2));
+        let same_tag_pos_val = Value::Union(UnionValue::positional(
+            pt_tag,
+            Value::new_record(RecordValue {
+                type_name: "Pt".into(),
+                fields: pt_fields,
+            }),
+        ));
+
+        let ser_circle = SerializedValue::from_value(&circle_val, &src_strings).unwrap();
+        let ser_pos = SerializedValue::from_value(&same_tag_pos_val, &src_strings).unwrap();
+        assert!(matches!(ser_circle, SerializedValue::NamedUnion { .. }));
+        assert!(matches!(ser_pos, SerializedValue::Union { .. }));
+
+        let circle_bytes =
+            bincode::serde::encode_to_vec(&ser_circle, bincode::config::legacy()).unwrap();
+        let pos_bytes = bincode::serde::encode_to_vec(&ser_pos, bincode::config::legacy()).unwrap();
+
+        // Verify stable wire discriminants: Union = 11, NamedUnion = 12.
+        assert_eq!(&circle_bytes[..4], &12u32.to_le_bytes());
+        assert_eq!(&pos_bytes[..4], &11u32.to_le_bytes());
+
+        let (dec_circle, _): (SerializedValue, usize) =
+            bincode::serde::decode_from_slice(&circle_bytes, bincode::config::legacy()).unwrap();
+        let (dec_pos, _): (SerializedValue, usize) =
+            bincode::serde::decode_from_slice(&pos_bytes, bincode::config::legacy()).unwrap();
+        assert_eq!(dec_circle, ser_circle);
+        assert_eq!(dec_pos, ser_pos);
+
+        let mut dst_strings = StringTable::new();
+        let restored_circle = dec_circle.to_value(&mut dst_strings);
+        let restored_pos = dec_pos.to_value(&mut dst_strings);
+
+        match &restored_circle {
+            Value::Union(u) => assert!(u.is_named_fields),
+            other => panic!("expected Value::Union, got {other:?}"),
+        }
+        match &restored_pos {
+            Value::Union(u) => assert!(!u.is_named_fields),
+            other => panic!("expected Value::Union, got {other:?}"),
+        }
+
+        assert_eq!(
+            restored_circle.display_pretty_resolved(&dst_strings),
+            "Circle(radius: 5.0)"
+        );
+        assert_eq!(
+            restored_circle.as_string_resolved(&dst_strings),
+            "Circle(radius: 5.0)"
+        );
+        assert_eq!(
+            restored_pos.display_pretty_resolved(&dst_strings),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+        assert_eq!(
+            restored_pos.as_string_resolved(&dst_strings),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+    }
+
+    #[test]
+    fn serialized_value_legacy_v1_union_bincode_compatibility() {
+        use crate::vm::values::values_equal;
+
+        // Raw legacy v1 bincode::config::legacy() payload for:
+        //   SerializedValue::Union {
+        //       tag: "Pt",
+        //       payload: Record { type_name: "Pt", fields: { "x": Int(1), "y": Int(2) } },
+        //   }
+        // Explicitly encodes variant discriminant 11u32 for Union.
+        let mut legacy_bytes = Vec::new();
+        legacy_bytes.extend_from_slice(&11u32.to_le_bytes()); // SerializedValue::Union
+        legacy_bytes.extend_from_slice(&2u64.to_le_bytes());
+        legacy_bytes.extend_from_slice(b"Pt");
+        legacy_bytes.extend_from_slice(&10u32.to_le_bytes()); // SerializedValue::Record
+        legacy_bytes.extend_from_slice(&2u64.to_le_bytes());
+        legacy_bytes.extend_from_slice(b"Pt");
+        legacy_bytes.extend_from_slice(&2u64.to_le_bytes()); // 2 fields
+        legacy_bytes.extend_from_slice(&1u64.to_le_bytes());
+        legacy_bytes.extend_from_slice(b"x");
+        legacy_bytes.extend_from_slice(&2u32.to_le_bytes()); // SerializedValue::Int
+        legacy_bytes.extend_from_slice(&1i64.to_le_bytes());
+        legacy_bytes.extend_from_slice(&1u64.to_le_bytes());
+        legacy_bytes.extend_from_slice(b"y");
+        legacy_bytes.extend_from_slice(&2u32.to_le_bytes()); // SerializedValue::Int
+        legacy_bytes.extend_from_slice(&2i64.to_le_bytes());
+
+        let (decoded, consumed): (SerializedValue, usize) =
+            bincode::serde::decode_from_slice(&legacy_bytes, bincode::config::legacy())
+                .expect("legacy v1 Union bytes must decode cleanly");
+        assert_eq!(consumed, legacy_bytes.len());
+        assert!(matches!(decoded, SerializedValue::Union { ref tag, .. } if tag == "Pt"));
+
+        let mut strings = StringTable::new();
+        let restored = decoded.to_value(&mut strings);
+        match &restored {
+            Value::Union(u) => assert!(!u.is_named_fields),
+            other => panic!("expected Value::Union, got {other:?}"),
+        }
+        assert_eq!(
+            restored.display_pretty_resolved(&strings),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+        assert_eq!(restored.as_string_resolved(&strings), "Pt(Pt(x: 1, y: 2))");
+
+        // Legacy v1 decoded UnionValue compares equal to both live positional and live named variants.
+        let pt_tag = strings.intern("Pt");
+        let mut pt_fields = BTreeMap::new();
+        pt_fields.insert("x".to_string(), Value::Int(1));
+        pt_fields.insert("y".to_string(), Value::Int(2));
+        let pt_rec = Value::new_record(RecordValue {
+            type_name: "Pt".into(),
+            fields: pt_fields,
+        });
+        let live_pos = Value::Union(UnionValue::positional(pt_tag, pt_rec.clone()));
+        let live_named = Value::Union(UnionValue::named(pt_tag, pt_rec));
+
+        assert_eq!(restored, live_pos);
+        assert_eq!(restored, live_named);
+        assert!(values_equal(&restored, &live_pos, &strings));
+        assert!(values_equal(&restored, &live_named, &strings));
     }
 
     #[test]

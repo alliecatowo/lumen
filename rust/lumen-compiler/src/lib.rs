@@ -2435,6 +2435,24 @@ end
             has_cons_record,
             "named-field variant Cons should emit NewRecord(\"Cons\") payload"
         );
+        let named_union_count = main_cell
+            .instructions
+            .iter()
+            .filter(|i| i.op == compiler::lir::OpCode::NewNamedUnion)
+            .count();
+        assert_eq!(
+            named_union_count, 2,
+            "both Cons and Node.Cons named-field constructors should emit NewNamedUnion"
+        );
+        let positional_union_count = main_cell
+            .instructions
+            .iter()
+            .filter(|i| i.op == compiler::lir::OpCode::NewUnion)
+            .count();
+        assert_eq!(
+            positional_union_count, 1,
+            "unit variant Nil should emit NewUnion"
+        );
 
         // Unknown field in named-field enum variant constructor
         let bad_field = r#"

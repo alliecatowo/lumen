@@ -373,7 +373,8 @@ pub(crate) fn simple_base64_decode(s: &str) -> Option<Vec<u8>> {
 /// Borrow a `&str` from a `Value` when possible, or produce an owned
 /// conversion via `Cow`. For `StringRef::Owned` this is zero-copy; for
 /// `StringRef::Interned` it resolves via `StringTable`; for non-string
-/// types it falls back to `display_pretty_resolved()`.
+/// types it falls back to `as_string_resolved()`, which resolves union tags and
+/// leaves container text unquoted (this text goes on the wire).
 pub(crate) fn value_to_str_cow<'a>(
     val: &'a Value,
     strings: &'a crate::vm::strings::StringTable,
@@ -383,6 +384,19 @@ pub(crate) fn value_to_str_cow<'a>(
         Value::String(StringRef::Interned(id)) => {
             std::borrow::Cow::Borrowed(strings.resolve(*id).unwrap_or(""))
         }
-        _ => std::borrow::Cow::Owned(val.display_pretty_resolved(strings)),
+        _ => std::borrow::Cow::Owned(val.as_string_resolved(strings)),
+    }
+}
+
+/// Text of a concatenation or interpolation operand. A union reads the same as
+/// when printed (quoted string payloads); everything else matches
+/// [`value_to_str_cow`].
+pub(crate) fn concat_text<'a>(
+    val: &'a Value,
+    strings: &'a crate::vm::strings::StringTable,
+) -> std::borrow::Cow<'a, str> {
+    match val {
+        Value::Union(_) => std::borrow::Cow::Owned(val.display_pretty_resolved(strings)),
+        _ => value_to_str_cow(val, strings),
     }
 }

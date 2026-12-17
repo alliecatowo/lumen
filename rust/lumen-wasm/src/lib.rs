@@ -237,11 +237,7 @@ fn format_value_resolved(value: &Value, strings: &StringTable, quoted: bool) -> 
                 Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
                     format_value_resolved(&u.payload, strings, true)
                 }
-                payload => format!(
-                    "{}({})",
-                    tag,
-                    format_value_resolved(payload, strings, true)
-                ),
+                payload => format!("{}({})", tag, format_value_resolved(payload, strings, true)),
             }
         }
         _ => value.display_pretty(),
@@ -1660,10 +1656,10 @@ mod tests {
 
         let mut vm = VM::new();
         let tag_ok = vm.strings.intern("ok");
-        let u = Value::Union(lumen_runtime::vm::values::UnionValue {
-            tag: tag_ok,
-            payload: std::sync::Arc::new(Value::Float(1e20)),
-        });
+        let u = Value::Union(lumen_runtime::vm::values::UnionValue::positional(
+            tag_ok,
+            Value::Float(1e20),
+        ));
         assert_eq!(
             format_value_resolved(&u, &vm.strings, false),
             "ok(100000000000000000000)"
@@ -1929,7 +1925,10 @@ end
 end
 "#;
         let res_many = run(runtime_arity_many, None);
-        assert!(res_many.is_err(), "undeclared effect too-many arity must fail");
+        assert!(
+            res_many.is_err(),
+            "undeclared effect too-many arity must fail"
+        );
         assert!(
             res_many.to_json().contains("effect arity mismatch"),
             "unexpected error: {}",
@@ -1950,9 +1949,9 @@ end
         let res_hof = run(hof_boundary, None);
         assert!(res_hof.is_err(), "HOF boundary perform must fail cleanly");
         assert!(
-            res_hof
-                .to_json()
-                .contains("cannot perform effect 'Abort.fail' across native higher-order builtin boundary"),
+            res_hof.to_json().contains(
+                "cannot perform effect 'Abort.fail' across native higher-order builtin boundary"
+            ),
             "unexpected error: {}",
             res_hof.to_json()
         );
@@ -1992,7 +1991,11 @@ cell main() -> String
 end
 "#;
         let res_ok = run(hardening_ok, None);
-        assert!(res_ok.is_ok(), "hardening parity should pass: {}", res_ok.to_json());
+        assert!(
+            res_ok.is_ok(),
+            "hardening parity should pass: {}",
+            res_ok.to_json()
+        );
         assert!(
             res_ok.to_json().contains("142:a@b.com"),
             "unexpected output: {}",
@@ -2007,9 +2010,14 @@ cell main() -> String
 end
 "#;
         let res_viol = run(where_violated, None);
-        assert!(res_viol.is_err(), "violated contains() must halt at runtime");
         assert!(
-            res_viol.to_json().contains("Constraint failed for field 'email'"),
+            res_viol.is_err(),
+            "violated contains() must halt at runtime"
+        );
+        assert!(
+            res_viol
+                .to_json()
+                .contains("Constraint failed for field 'email'"),
             "unexpected error: {}",
             res_viol.to_json()
         );
@@ -2051,7 +2059,11 @@ end
             chk.to_json()
         );
         let res = run(isolated, None);
-        assert!(res.is_ok(), "isolated markdown doc must run: {}", res.to_json());
+        assert!(
+            res.is_ok(),
+            "isolated markdown doc must run: {}",
+            res.to_json()
+        );
         assert!(
             res.to_json().contains("ok:true"),
             "unexpected output: {}",
@@ -2102,7 +2114,11 @@ cell main() -> String
 end
 "#;
         let res = run(valid, None);
-        assert!(res.is_ok(), "L1+L4 valid program must run in WASM: {}", res.to_json());
+        assert!(
+            res.is_ok(),
+            "L1+L4 valid program must run in WASM: {}",
+            res.to_json()
+        );
         assert!(
             res.to_json().contains("null|i:7|s:x|c:true|b:2:72:true"),
             "unexpected WASM output: {}",
@@ -2111,7 +2127,10 @@ end
 
         let disjoint = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
         let chk = check(disjoint);
-        assert!(chk.is_err(), "impossible union match arm must fail check in WASM");
+        assert!(
+            chk.is_err(),
+            "impossible union match arm must fail check in WASM"
+        );
         assert!(
             chk.to_json().contains("Bool"),
             "unexpected WASM diagnostic: {}",
@@ -2184,7 +2203,10 @@ end
 
         let bad_type = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
         let chk_type = check(bad_type);
-        assert!(chk_type.is_err(), "wrong field type must fail check in WASM");
+        assert!(
+            chk_type.is_err(),
+            "wrong field type must fail check in WASM"
+        );
         assert!(
             chk_type.to_json().contains("expected Int, got String"),
             "unexpected WASM diagnostic: {}",
@@ -2193,7 +2215,10 @@ end
 
         let bad_field = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(nope: 1)\nend\n";
         let chk_field = check(bad_field);
-        assert!(chk_field.is_err(), "unknown enum field must fail check in WASM");
+        assert!(
+            chk_field.is_err(),
+            "unknown enum field must fail check in WASM"
+        );
         assert!(
             chk_field.to_json().contains("nope"),
             "unexpected WASM diagnostic: {}",

@@ -1542,22 +1542,16 @@ impl VM {
                 let tag_ok = self.tag_ok;
                 let tag_err = self.tag_err;
                 match s.trim().parse::<i64>() {
-                    Ok(n) => Ok(Value::Union(UnionValue {
-                        tag: tag_ok,
-                        payload: Arc::new(Value::Int(n)),
-                    })),
+                    Ok(n) => Ok(Value::Union(UnionValue::positional(tag_ok, Value::Int(n)))),
                     Err(_) => match s.trim().parse::<BigInt>() {
-                        Ok(n) => Ok(Value::Union(UnionValue {
-                            tag: tag_ok,
-                            payload: Arc::new(Value::BigInt(n)),
-                        })),
-                        Err(_) => Ok(Value::Union(UnionValue {
-                            tag: tag_err,
-                            payload: Arc::new(Value::String(StringRef::Owned(format!(
-                                "invalid integer: {}",
-                                s
-                            )))),
-                        })),
+                        Ok(n) => Ok(Value::Union(UnionValue::positional(
+                            tag_ok,
+                            Value::BigInt(n),
+                        ))),
+                        Err(_) => Ok(Value::Union(UnionValue::positional(
+                            tag_err,
+                            Value::String(StringRef::Owned(format!("invalid integer: {}", s))),
+                        ))),
                     },
                 }
             }
@@ -1566,17 +1560,14 @@ impl VM {
                 let tag_ok = self.tag_ok;
                 let tag_err = self.tag_err;
                 match s.trim().parse::<f64>() {
-                    Ok(f) => Ok(Value::Union(UnionValue {
-                        tag: tag_ok,
-                        payload: Arc::new(Value::Float(f)),
-                    })),
-                    Err(_) => Ok(Value::Union(UnionValue {
-                        tag: tag_err,
-                        payload: Arc::new(Value::String(StringRef::Owned(format!(
-                            "invalid float: {}",
-                            s
-                        )))),
-                    })),
+                    Ok(f) => Ok(Value::Union(UnionValue::positional(
+                        tag_ok,
+                        Value::Float(f),
+                    ))),
+                    Err(_) => Ok(Value::Union(UnionValue::positional(
+                        tag_err,
+                        Value::String(StringRef::Owned(format!("invalid float: {}", s))),
+                    ))),
                 }
             }
 
@@ -2117,20 +2108,17 @@ impl VM {
                 let tag_err = self.tag_err;
                 if let Value::List(l) = arg {
                     match l.binary_search(&target) {
-                        Ok(idx) => Ok(Value::Union(UnionValue {
-                            tag: tag_ok,
-                            payload: Arc::new(Value::Int(idx as i64)),
-                        })),
-                        Err(idx) => Ok(Value::Union(UnionValue {
-                            tag: tag_err,
-                            payload: Arc::new(Value::Int(idx as i64)),
-                        })),
+                        Ok(idx) => Ok(Value::Union(UnionValue::positional(
+                            tag_ok,
+                            Value::Int(idx as i64),
+                        ))),
+                        Err(idx) => Ok(Value::Union(UnionValue::positional(
+                            tag_err,
+                            Value::Int(idx as i64),
+                        ))),
                     }
                 } else {
-                    Ok(Value::Union(UnionValue {
-                        tag: tag_err,
-                        payload: Arc::new(Value::Int(0)),
-                    }))
+                    Ok(Value::Union(UnionValue::positional(tag_err, Value::Int(0))))
                 }
             }
             "hrtime" => hrtime_ns(),
@@ -3640,24 +3628,18 @@ impl VM {
                 let tag_ok = self.tag_ok;
                 let tag_err = self.tag_err;
                 match s.trim().parse::<i64>() {
-                    Ok(n) => Ok(Value::Union(UnionValue {
-                        tag: tag_ok,
-                        payload: Arc::new(Value::Int(n)),
-                    })),
+                    Ok(n) => Ok(Value::Union(UnionValue::positional(tag_ok, Value::Int(n)))),
                     Err(_) => {
                         // Try BigInt
                         match s.trim().parse::<BigInt>() {
-                            Ok(n) => Ok(Value::Union(UnionValue {
-                                tag: tag_ok,
-                                payload: Arc::new(Value::BigInt(n)),
-                            })),
-                            Err(_) => Ok(Value::Union(UnionValue {
-                                tag: tag_err,
-                                payload: Arc::new(Value::String(StringRef::Owned(format!(
-                                    "invalid integer: {}",
-                                    s
-                                )))),
-                            })),
+                            Ok(n) => Ok(Value::Union(UnionValue::positional(
+                                tag_ok,
+                                Value::BigInt(n),
+                            ))),
+                            Err(_) => Ok(Value::Union(UnionValue::positional(
+                                tag_err,
+                                Value::String(StringRef::Owned(format!("invalid integer: {}", s))),
+                            ))),
                         }
                     }
                 }
@@ -3668,17 +3650,14 @@ impl VM {
                 let tag_ok = self.tag_ok;
                 let tag_err = self.tag_err;
                 match s.trim().parse::<f64>() {
-                    Ok(f) => Ok(Value::Union(UnionValue {
-                        tag: tag_ok,
-                        payload: Arc::new(Value::Float(f)),
-                    })),
-                    Err(_) => Ok(Value::Union(UnionValue {
-                        tag: tag_err,
-                        payload: Arc::new(Value::String(StringRef::Owned(format!(
-                            "invalid float: {}",
-                            s
-                        )))),
-                    })),
+                    Ok(f) => Ok(Value::Union(UnionValue::positional(
+                        tag_ok,
+                        Value::Float(f),
+                    ))),
+                    Err(_) => Ok(Value::Union(UnionValue::positional(
+                        tag_err,
+                        Value::String(StringRef::Owned(format!("invalid float: {}", s))),
+                    ))),
                 }
             }
             123 => {
@@ -3777,20 +3756,17 @@ impl VM {
                 let tag_err = self.tag_err;
                 if let Value::List(l) = arg {
                     match l.binary_search(&target) {
-                        Ok(idx) => Ok(Value::Union(UnionValue {
-                            tag: tag_ok,
-                            payload: Arc::new(Value::Int(idx as i64)),
-                        })),
-                        Err(idx) => Ok(Value::Union(UnionValue {
-                            tag: tag_err,
-                            payload: Arc::new(Value::Int(idx as i64)),
-                        })),
+                        Ok(idx) => Ok(Value::Union(UnionValue::positional(
+                            tag_ok,
+                            Value::Int(idx as i64),
+                        ))),
+                        Err(idx) => Ok(Value::Union(UnionValue::positional(
+                            tag_err,
+                            Value::Int(idx as i64),
+                        ))),
                     }
                 } else {
-                    Ok(Value::Union(UnionValue {
-                        tag: tag_err,
-                        payload: Arc::new(Value::Int(0)),
-                    }))
+                    Ok(Value::Union(UnionValue::positional(tag_err, Value::Int(0))))
                 }
             }
             133 => hrtime_ns(),

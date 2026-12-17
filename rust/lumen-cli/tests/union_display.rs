@@ -565,13 +565,10 @@ end
 }
 
 #[test]
-fn same_tag_positional_record_documented_limitation_regression() {
-    // Documented Slice 1 limitation regression:
-    // `SameWrap.Pt(Pt(x: 1, y: 2))` lowers to `Value::Union { tag: "Pt", payload: Record("Pt") }`,
-    // which shares the exact runtime representation of a named-field enum variant.
-    // Slice 1 resolves the `<union:N>` tag cleanly (formatting `Pt(x: 1, y: 2)` with zero
-    // `<union:` output); distinguishing `Pt(Pt(x: 1, y: 2))` from `Pt(x: 1, y: 2)` is tracked
-    // for the Slice 2 stable payload-kind metadata follow-up.
+fn same_tag_positional_record_preserves_outer_tag() {
+    // `SameWrap.Pt(Pt(x: 1, y: 2))` is a positional enum variant (`OpCode::NewUnion`,
+    // `is_named_fields = false`) wrapping a record whose `type_name` equals the tag `"Pt"`.
+    // It must format as `Pt(Pt(x: 1, y: 2))` across every display channel in both VM and JIT.
     let tmp = TempDir::new("union-display-same-tag");
     let file = write_fixture(
         tmp.path(),
@@ -586,11 +583,13 @@ enum SameWrap
   Pt(Pt)
 end
 
-cell main() -> SameWrap
+cell main() -> SameWrap / {emit}
   let wrapped = SameWrap.Pt(Pt(x: 1, y: 2))
   print(wrapped)
   print(to_string(wrapped))
   print("val:{wrapped}")
+  print(format("fmt:{}", wrapped))
+  emit wrapped
   return wrapped
 end
 ```
@@ -598,11 +597,70 @@ end
     );
 
     let expected = [
-        "Pt(x: 1, y: 2)",
-        "Pt(x: 1, y: 2)",
-        "val:Pt(x: 1, y: 2)",
+        "Pt(Pt(x: 1, y: 2))",
+        "Pt(Pt(x: 1, y: 2))",
+        "val:Pt(Pt(x: 1, y: 2))",
+        "fmt:Pt(Pt(x: 1, y: 2))",
+        "Pt(Pt(x: 1, y: 2))",
         "",
+        "Pt(Pt(x: 1, y: 2))",
+    ]
+    .join("\n");
+
+    assert_check_and_run_parity(&file, tmp.path(), &expected);
+}
+
+#[test]
+fn same_program_coexisting_named_and_positional_same_tag_variants() {
+    // In the same program, `NamedShape.Pt(x: 1, y: 2)` (`OpCode::NewNamedUnion`) must format
+    // as `Pt(x: 1, y: 2)` while `PosWrap.Pt(Pt(x: 1, y: 2))` (`OpCode::NewUnion`) must format
+    // as `Pt(Pt(x: 1, y: 2))` across every output channel in both VM and JIT.
+    let tmp = TempDir::new("union-display-coexist-pt");
+    let file = write_fixture(
+        tmp.path(),
+        "coexist_pt.lm.md",
+        r#"```lumen
+record Pt
+  x: Int
+  y: Int
+end
+
+enum NamedShape
+  Pt(x: Int, y: Int)
+end
+
+enum PosWrap
+  Pt(Pt)
+end
+
+cell main() -> (NamedShape, PosWrap) / {emit}
+  let named = NamedShape.Pt(x: 1, y: 2)
+  let pos = PosWrap.Pt(Pt(x: 1, y: 2))
+  print(named)
+  print(pos)
+  print(to_string(named))
+  print(to_string(pos))
+  print("interp:{named}|{pos}")
+  print(format("fmt:{}|{}", named, pos))
+  emit named
+  emit pos
+  return (named, pos)
+end
+```
+"#,
+    );
+
+    let expected = [
         "Pt(x: 1, y: 2)",
+        "Pt(Pt(x: 1, y: 2))",
+        "Pt(x: 1, y: 2)",
+        "Pt(Pt(x: 1, y: 2))",
+        "interp:Pt(x: 1, y: 2)|Pt(Pt(x: 1, y: 2))",
+        "fmt:Pt(x: 1, y: 2)|Pt(Pt(x: 1, y: 2))",
+        "Pt(x: 1, y: 2)",
+        "Pt(Pt(x: 1, y: 2))",
+        "",
+        "(Pt(x: 1, y: 2), Pt(Pt(x: 1, y: 2)))",
     ]
     .join("\n");
 

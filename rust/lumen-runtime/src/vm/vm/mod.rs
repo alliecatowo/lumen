@@ -1056,6 +1056,7 @@ impl VM {
             | OpCode::NullCo
             | OpCode::SetIndex
             | OpCode::NewUnion
+            | OpCode::NewNamedUnion
             | OpCode::Await => {
                 self.check_register(a, cell_registers)?;
                 self.check_register(b, cell_registers)?;
@@ -1929,12 +1930,17 @@ impl VM {
                     let fields = BTreeMap::new();
                     self.registers[base + a] = Value::new_record(RecordValue { type_name, fields });
                 }
-                OpCode::NewUnion => {
+                OpCode::NewUnion | OpCode::NewNamedUnion => {
                     let tag_str =
                         value_to_str_cow(&self.registers[base + b], &self.strings).into_owned();
                     let tag = self.strings.intern(&tag_str);
-                    let payload = Arc::new(self.registers[base + c].clone());
-                    self.registers[base + a] = Value::Union(UnionValue { tag, payload });
+                    let payload = self.registers[base + c].clone();
+                    let union_val = if instr.op == OpCode::NewNamedUnion {
+                        UnionValue::named(tag, payload)
+                    } else {
+                        UnionValue::positional(tag, payload)
+                    };
+                    self.registers[base + a] = Value::Union(union_val);
                 }
                 OpCode::NewTuple => {
                     let mut elems = Vec::with_capacity(b);
@@ -2164,8 +2170,7 @@ impl VM {
                         // nulling a register that may be read again later.
                         if a == b {
                             // Read RHS as borrowed &str before mutating LHS
-                            let rhs_cow =
-                                value_to_str_cow(&self.registers[base + c], &self.strings);
+                            let rhs_cow = concat_text(&self.registers[base + c], &self.strings);
                             let rhs_str: String = rhs_cow.into_owned();
                             // Safe in-place: destination overwrites source
                             let left_val =
@@ -2180,7 +2185,7 @@ impl VM {
                                         Value::String(StringRef::Interned(id)) => {
                                             self.strings.resolve(*id).unwrap_or("").to_string()
                                         }
-                                        _ => other.display_pretty_resolved(&self.strings),
+                                        _ => concat_text(&other, &self.strings).into_owned(),
                                     };
                                     let mut s =
                                         String::with_capacity(left_str.len() + rhs_str.len());
@@ -2192,10 +2197,8 @@ impl VM {
                             self.registers[base + a] = result;
                         } else {
                             // Not safe to take: borrow both operands
-                            let lhs_cow =
-                                value_to_str_cow(&self.registers[base + b], &self.strings);
-                            let rhs_cow =
-                                value_to_str_cow(&self.registers[base + c], &self.strings);
+                            let lhs_cow = concat_text(&self.registers[base + b], &self.strings);
+                            let rhs_cow = concat_text(&self.registers[base + c], &self.strings);
                             let mut s = String::with_capacity(lhs_cow.len() + rhs_cow.len());
                             s.push_str(&lhs_cow);
                             s.push_str(&rhs_cow);
@@ -2283,8 +2286,7 @@ impl VM {
                             // In-place string concat optimization (same as Add path):
                             // only take from source when destination IS the source (a == b).
                             if a == b {
-                                let rhs_cow =
-                                    value_to_str_cow(&self.registers[base + c], &self.strings);
+                                let rhs_cow = concat_text(&self.registers[base + c], &self.strings);
                                 let rhs_str: String = rhs_cow.into_owned();
                                 let left_val =
                                     std::mem::replace(&mut self.registers[base + b], Value::Null);
@@ -2298,7 +2300,7 @@ impl VM {
                                             Value::String(StringRef::Interned(id)) => {
                                                 self.strings.resolve(*id).unwrap_or("").to_string()
                                             }
-                                            _ => other.display_pretty_resolved(&self.strings),
+                                            _ => concat_text(&other, &self.strings).into_owned(),
                                         };
                                         let mut s =
                                             String::with_capacity(left_str.len() + rhs_str.len());
@@ -2308,10 +2310,8 @@ impl VM {
                                     }
                                 }
                             } else {
-                                let lhs_cow =
-                                    value_to_str_cow(&self.registers[base + b], &self.strings);
-                                let rhs_cow =
-                                    value_to_str_cow(&self.registers[base + c], &self.strings);
+                                let lhs_cow = concat_text(&self.registers[base + b], &self.strings);
+                                let rhs_cow = concat_text(&self.registers[base + c], &self.strings);
                                 let mut s = String::with_capacity(lhs_cow.len() + rhs_cow.len());
                                 s.push_str(&lhs_cow);
                                 s.push_str(&rhs_cow);
@@ -8224,22 +8224,13 @@ end
         vm.load(module);
         let red_tag = vm.strings.intern("Red");
         let circle_tag = vm.strings.intern("Circle");
-        let ok_val = Value::Union(UnionValue {
-            tag: vm.tag_ok,
-            payload: Arc::new(Value::Int(1)),
-        });
-        let err_val = Value::Union(UnionValue {
-            tag: vm.tag_err,
-            payload: Arc::new(Value::String(StringRef::Owned("bad".into()))),
-        });
-        let red_val = Value::Union(UnionValue {
-            tag: red_tag,
-            payload: Arc::new(Value::Null),
-        });
-        let circle_val = Value::Union(UnionValue {
-            tag: circle_tag,
-            payload: Arc::new(Value::Float(2.0)),
-        });
+        let ok_val = Value::Union(UnionValue::positional(vm.tag_ok, Value::Int(1)));
+        let err_val = Value::Union(UnionValue::positional(
+            vm.tag_err,
+            Value::String(StringRef::Owned("bad".into())),
+        ));
+        let red_val = Value::Union(UnionValue::positional(red_tag, Value::Null));
+        let circle_val = Value::Union(UnionValue::positional(circle_tag, Value::Float(2.0)));
 
         let check = |vm: &mut VM, val: Value, ty: &str| {
             vm.execute(
@@ -8782,32 +8773,29 @@ end
         let map_tag = vm.strings.intern("WrappedMap");
         let interned_value_key = vm.strings.intern("value");
 
-        let nil = Value::Union(UnionValue {
-            tag: nil_tag,
-            payload: Arc::new(Value::Null),
-        });
+        let nil = Value::Union(UnionValue::positional(nil_tag, Value::Null));
 
         let mut tail_fields = BTreeMap::new();
         tail_fields.insert("value".to_string(), Value::Int(20));
         tail_fields.insert("next".to_string(), nil.clone());
-        let tail = Value::Union(UnionValue {
-            tag: cons_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let tail = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
                 type_name: "Cons".into(),
                 fields: tail_fields,
-            })),
-        });
+            }),
+        ));
 
         let mut head_fields = BTreeMap::new();
         head_fields.insert("value".to_string(), Value::Int(10));
         head_fields.insert("next".to_string(), tail.clone());
-        let head = Value::Union(UnionValue {
-            tag: cons_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let head = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
                 type_name: "Cons".into(),
                 fields: head_fields,
-            })),
-        });
+            }),
+        ));
 
         // GetField on Union(Record)
         assert_eq!(
@@ -8882,10 +8870,7 @@ end
         // GetField and GetIndex on Union(Map)
         let mut map = BTreeMap::new();
         map.insert("value".to_string(), Value::Int(99));
-        let wrapped_map = Value::Union(UnionValue {
-            tag: map_tag,
-            payload: Arc::new(Value::new_map(map)),
-        });
+        let wrapped_map = Value::Union(UnionValue::positional(map_tag, Value::new_map(map)));
         assert_eq!(
             vm.execute("get_field_value", vec![wrapped_map.clone()])
                 .expect("GetField on Union(Map)"),
@@ -8949,21 +8934,15 @@ end
         let waiting_tag = vm.strings.intern("Waiting");
         let pair_tag = vm.strings.intern("Pair");
 
-        let speed = Value::Union(UnionValue {
-            tag: speed_tag,
-            payload: Arc::new(Value::Int(50)),
-        });
-        let waiting = Value::Union(UnionValue {
-            tag: waiting_tag,
-            payload: Arc::new(Value::Null),
-        });
-        let pair = Value::Union(UnionValue {
-            tag: pair_tag,
-            payload: Arc::new(Value::new_tuple(vec![
+        let speed = Value::Union(UnionValue::positional(speed_tag, Value::Int(50)));
+        let waiting = Value::Union(UnionValue::positional(waiting_tag, Value::Null));
+        let pair = Value::Union(UnionValue::positional(
+            pair_tag,
+            Value::new_tuple(vec![
                 Value::Int(10),
                 Value::String(StringRef::Owned("hi".into())),
-            ])),
-        });
+            ]),
+        ));
 
         // Single-payload non-Null non-Tuple union: .0 returns payload, other indices return Null
         assert_eq!(
@@ -9180,5 +9159,75 @@ end
             .execute("caller", vec![closure, Value::Int(5)])
             .expect("closure tailcall should succeed");
         assert_eq!(result, Value::Int(1035));
+    }
+
+    fn test_new_named_union_opcode_and_register_validation() {
+        let make_union_cell = |name: &str, op: OpCode| LirCell {
+            name: name.into(),
+            params: vec![],
+            returns: Some("Any".into()),
+            registers: 4,
+            constants: vec![Constant::String("Pt".into()), Constant::Int(1)],
+            instructions: vec![
+                Instruction::abx(OpCode::NewRecord, 0, 0),
+                Instruction::abx(OpCode::LoadK, 1, 1),
+                Instruction::abc(OpCode::SetField, 0, 1, 1),
+                Instruction::abx(OpCode::LoadK, 2, 0),
+                Instruction::abc(op, 3, 2, 0),
+                Instruction::abc(OpCode::Return, 3, 1, 0),
+            ],
+            effect_handler_metas: vec![],
+        };
+
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec!["Pt".into(), "x".into()],
+            types: vec![],
+            cells: vec![
+                make_union_cell("make_named", OpCode::NewNamedUnion),
+                make_union_cell("make_pos", OpCode::NewUnion),
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+
+        let named_val = vm.execute("make_named", vec![]).expect("make_named");
+        let pos_val = vm.execute("make_pos", vec![]).expect("make_pos");
+
+        match &named_val {
+            Value::Union(u) => assert!(u.is_named_fields, "NewNamedUnion must set is_named_fields"),
+            other => panic!("expected Value::Union, got {other:?}"),
+        }
+        match &pos_val {
+            Value::Union(u) => assert!(!u.is_named_fields, "NewUnion must clear is_named_fields"),
+            other => panic!("expected Value::Union, got {other:?}"),
+        }
+
+        assert_eq!(named_val.display_pretty_resolved(&vm.strings), "Pt(x: 1)");
+        assert_eq!(pos_val.display_pretty_resolved(&vm.strings), "Pt(Pt(x: 1))");
+        assert_eq!(named_val, pos_val);
+
+        // Register validation must check all three operands (a, b, c) for NewNamedUnion.
+        assert!(vm
+            .validate_instruction_registers(Instruction::abc(OpCode::NewNamedUnion, 3, 2, 0), 4)
+            .is_ok());
+        assert!(vm
+            .validate_instruction_registers(Instruction::abc(OpCode::NewNamedUnion, 4, 2, 0), 4)
+            .is_err());
+        assert!(vm
+            .validate_instruction_registers(Instruction::abc(OpCode::NewNamedUnion, 3, 4, 0), 4)
+            .is_err());
+        assert!(vm
+            .validate_instruction_registers(Instruction::abc(OpCode::NewNamedUnion, 3, 2, 4), 4)
+            .is_err());
     }
 }

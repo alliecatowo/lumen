@@ -6,7 +6,41 @@ use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seed the thread-local PRNG without panicking on hostless `wasm32-unknown-unknown`.
+fn seed_rng_u64() -> u64 {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let seed = uuid::Uuid::new_v4().as_u128() as u64;
+    if seed == 0 {
+        1
+    } else {
+        seed
+    }
+}
+
+/// Read the monotonic high-resolution timer without panicking on hostless `wasm32-unknown-unknown`.
+fn hrtime_ns() -> Result<Value, VmError> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let epoch = EPOCH.get_or_init(Instant::now);
+        let elapsed = epoch.elapsed();
+        Ok(Value::Int(elapsed.as_nanos() as i64))
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Err(VmError::Runtime(
+            "hrtime() is not available in browser WASM without a host clock".to_string(),
+        ))
+    }
+}
 
 impl VM {
     /// Execute a built-in function by name.
@@ -721,10 +755,20 @@ impl VM {
                 Ok(Value::String(StringRef::Owned(id)))
             }
             "timestamp" => {
-                let dur = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                Ok(Value::Float(dur.as_secs_f64()))
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    let dur = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    Ok(Value::Float(dur.as_secs_f64()))
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                {
+                    Err(VmError::Runtime(
+                        "timestamp() is not available in browser WASM without a host clock"
+                            .to_string(),
+                    ))
+                }
             }
             // Encoding
             "base64_encode" => {
@@ -1182,13 +1226,7 @@ impl VM {
                 RNG_STATE.with(|state| {
                     let mut s = state.get();
                     if s == 0 {
-                        s = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos() as u64;
-                        if s == 0 {
-                            s = 1;
-                        }
+                        s = seed_rng_u64();
                     }
                     s ^= s << 13;
                     s ^= s >> 7;
@@ -1365,13 +1403,7 @@ impl VM {
                 RNG_STATE_INT.with(|state| {
                     let mut s = state.get();
                     if s == 0 {
-                        s = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos() as u64;
-                        if s == 0 {
-                            s = 1;
-                        }
+                        s = seed_rng_u64();
                     }
                     s ^= s << 13;
                     s ^= s >> 7;
@@ -2082,14 +2114,7 @@ impl VM {
                     }))
                 }
             }
-            "hrtime" => {
-                use std::sync::OnceLock;
-                use std::time::Instant;
-                static EPOCH: OnceLock<Instant> = OnceLock::new();
-                let epoch = EPOCH.get_or_init(Instant::now);
-                let elapsed = epoch.elapsed();
-                Ok(Value::Int(elapsed.as_nanos() as i64))
-            }
+            "hrtime" => hrtime_ns(),
             "format_time" => {
                 let timestamp_secs = match &self.registers[base + a + 1] {
                     Value::Float(f) => *f,
@@ -3208,11 +3233,7 @@ impl VM {
             82 => {
                 // EVAL: compile and execute string code
                 let source = value_to_str_cow(arg, &self.strings).into_owned();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos();
-                let cell_name = format!("__eval_{}", now);
+                let cell_name = format!("__eval_{}", uuid::Uuid::new_v4().simple());
                 let wrapped_src = format!("cell {}() -> Any\n  {}\nend", cell_name, source);
 
                 match compile_raw(&wrapped_src) {
@@ -3748,15 +3769,7 @@ impl VM {
                     }))
                 }
             }
-            133 => {
-                // HRTIME: high-resolution monotonic timer in nanoseconds
-                use std::sync::OnceLock;
-                use std::time::Instant;
-                static EPOCH: OnceLock<Instant> = OnceLock::new();
-                let epoch = EPOCH.get_or_init(Instant::now);
-                let elapsed = epoch.elapsed();
-                Ok(Value::Int(elapsed.as_nanos() as i64))
-            }
+            133 => hrtime_ns(),
             134 => {
                 // FORMAT_TIME: format epoch timestamp with format string
                 let timestamp_secs = match arg {

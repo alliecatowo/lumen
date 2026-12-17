@@ -3,7 +3,7 @@
 Utility-facing types and helper cells used by the showcase.
 
 ```lumen
-type SectionTitle = String
+pub type SectionTitle = String
 
 pub record RenderOptions
   show_points: Bool

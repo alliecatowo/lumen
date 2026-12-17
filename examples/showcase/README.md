@@ -14,7 +14,7 @@ This showcase is a runnable multi-file example using imports.
 
 The current showcase uses imports for shared types:
 
-- `main.lm.md` imports `Task`, `Board`, `BoardStats`, `RenderOptions`, and `DisplayLine`
+- `main.lm.md` imports `pub` type aliases and records (`TaskId`, `Task`, `Board`, `BoardStats`, `SectionTitle`, `RenderOptions`, and `DisplayLine`)
 - `minimal.lm.md` imports `Task`
 
 This works with the current compiler/runtime for runnable entrypoints.

@@ -20,6 +20,61 @@ async function waitForPlaygroundReady(page: Page) {
   );
 }
 
+function encodePlaygroundHash(code: string): string {
+  return `#code=${Buffer.from(code, "utf8").toString("base64url")}`;
+}
+
+async function installFaultingWasmExportRoute(
+  page: Page,
+  exportName: "run_snippet" | "check",
+) {
+  const initialUrls: string[] = [];
+  const reloadUrls: string[] = [];
+  let routeError: string | null = null;
+
+  await page.route("**/wasm/lumen_wasm.js*", async (route) => {
+    const url = new URL(route.request().url());
+    const isReload = url.searchParams.has("reload");
+    const response = await route.fetch();
+    let body = await response.text();
+
+    if (isReload) {
+      reloadUrls.push(url.pathname + url.search);
+    } else {
+      initialUrls.push(url.pathname + url.search);
+      const exportDecl = new RegExp(
+        `export\\s+function\\s+${exportName}\\s*\\(`,
+      );
+      if (!exportDecl.test(body)) {
+        routeError = `Expected export function ${exportName}(...) in ${url.pathname}`;
+      } else {
+        body = body.replace(exportDecl, `function __real_${exportName}(`);
+        body += `\nexport function ${exportName}() {\n  throw new WebAssembly.RuntimeError("unreachable");\n}\n`;
+      }
+    }
+
+    const headers: Record<string, string> = {
+      ...response.headers(),
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store",
+    };
+    delete headers["content-length"];
+    delete headers["content-encoding"];
+
+    await route.fulfill({
+      status: response.status(),
+      headers,
+      body,
+    });
+  });
+
+  return {
+    initialUrls,
+    reloadUrls,
+    getRouteError: () => routeError,
+  };
+}
+
 test.describe("Lumen docs & playground browser E2E", () => {
   test("runs a zero-argument cell without user-added main inline and in Playground (single & multi entry)", async ({
     page,
@@ -329,6 +384,163 @@ test.describe("Lumen docs & playground browser E2E", () => {
       lumenBlockContaining(page, 'return "Hello, World!"'),
     ).toHaveAttribute("data-lumen-status", "runnable", { timeout: 20_000 });
 
+    expect(errors).toEqual([]);
+  });
+
+  test("surfaces clean browser-only diagnostics for timestamp() and hrtime() and recovers for normal examples", async ({
+    page,
+  }, testInfo) => {
+    const errors = attachErrorGuard(page);
+
+    const timestampProgram = [
+      "cell main() -> Float",
+      "  return timestamp()",
+      "end",
+    ].join("\n");
+    const hrtimeProgram = [
+      "cell main() -> Int",
+      "  return hrtime()",
+      "end",
+    ].join("\n");
+
+    await page.goto(`/playground${encodePlaygroundHash(timestampProgram)}`);
+    await waitForPlaygroundReady(page);
+    await expect(page.locator(".wasm-playground .cm-content")).toContainText(
+      "timestamp()",
+    );
+
+    const runBtn = page.locator(".wasm-playground button", { hasText: "Run" });
+    const pgOutput = page.locator(".playground-console .output");
+
+    await runBtn.click();
+    await expect(pgOutput).toHaveClass(/error/);
+    await expect(pgOutput).toContainText(
+      "not available in browser WASM without a host clock",
+    );
+    await expect(pgOutput).toContainText("timestamp()");
+    await expect(runBtn).toBeEnabled();
+
+    // Separately run hrtime() in the same playground session
+    await page.evaluate((hash) => {
+      window.location.hash = hash;
+    }, encodePlaygroundHash(hrtimeProgram));
+    await expect(page.locator(".wasm-playground .cm-content")).toContainText(
+      "hrtime()",
+    );
+    await expect(pgOutput).toHaveClass(/neutral/);
+
+    await runBtn.click();
+    await expect(pgOutput).toHaveClass(/error/);
+    await expect(pgOutput).toContainText(
+      "not available in browser WASM without a host clock",
+    );
+    await expect(pgOutput).toContainText("hrtime()");
+    await expect(runBtn).toBeEnabled();
+
+    // Immediately run the normal Hello World example afterward
+    const isPhone = testInfo.project.name === "phone";
+    if (isPhone) {
+      await page.locator("#mobile-example-select").selectOption("hello");
+    } else {
+      await page
+        .locator(".playground-sidebar .example-item", {
+          hasText: "Hello World",
+        })
+        .click();
+    }
+    await expect(page.locator(".wasm-playground .cm-content")).toContainText(
+      'return "Hello, World!"',
+    );
+
+    await runBtn.click();
+    await expect(pgOutput).toHaveClass(/ok/);
+    await expect(pgOutput).toContainText("Hello, World!");
+    await expect(runBtn).toBeEnabled();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("handles thrown WASM run_snippet export cleanly and recovers via ?reload= on retry", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuard(page);
+    const tracker = await installFaultingWasmExportRoute(page, "run_snippet");
+
+    await page.goto("/playground");
+    await waitForPlaygroundReady(page);
+    expect(tracker.getRouteError()).toBeNull();
+    expect(tracker.initialUrls.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.reloadUrls).toEqual([]);
+
+    const runBtn = page.locator(".wasm-playground button", { hasText: "Run" });
+    const checkBtn = page.locator(".wasm-playground button", {
+      hasText: "Check",
+    });
+    const pgOutput = page.locator(".playground-console .output");
+    const statusIndicator = page.locator(".wasm-playground .status-indicator");
+
+    // First click hits thrown WebAssembly.RuntimeError("unreachable")
+    await runBtn.click();
+    await expect(pgOutput).toHaveClass(/error/);
+    await expect(pgOutput).toContainText("WASM runtime error during run_snippet");
+    await expect(pgOutput).toContainText("unreachable");
+    await expect(pgOutput).toContainText("retry");
+    await expect(statusIndicator).toContainText("WASM runtime fault");
+    await expect(runBtn).toBeEnabled();
+    await expect(checkBtn).toBeEnabled();
+    expect(tracker.reloadUrls).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // Second click reloads a fresh WASM module via ?reload= and runs real code
+    await runBtn.click();
+    await expect(pgOutput).toHaveClass(/ok/, { timeout: 20_000 });
+    await expect(pgOutput).toContainText("Hello, World!");
+    await expect(statusIndicator).toContainText("Ready (lumen-wasm v");
+    await expect(runBtn).toBeEnabled();
+    expect(tracker.reloadUrls.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.reloadUrls[0]).toMatch(/\?reload=\d+/);
+    expect(errors).toEqual([]);
+  });
+
+  test("handles thrown WASM check export cleanly and recovers via ?reload= on retry", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuard(page);
+    const tracker = await installFaultingWasmExportRoute(page, "check");
+
+    await page.goto("/playground");
+    await waitForPlaygroundReady(page);
+    expect(tracker.getRouteError()).toBeNull();
+    expect(tracker.initialUrls.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.reloadUrls).toEqual([]);
+
+    const runBtn = page.locator(".wasm-playground button", { hasText: "Run" });
+    const checkBtn = page.locator(".wasm-playground button", {
+      hasText: "Check",
+    });
+    const pgOutput = page.locator(".playground-console .output");
+    const statusIndicator = page.locator(".wasm-playground .status-indicator");
+
+    // First click hits thrown WebAssembly.RuntimeError("unreachable")
+    await checkBtn.click();
+    await expect(pgOutput).toHaveClass(/error/);
+    await expect(pgOutput).toContainText("WASM runtime error during check");
+    await expect(pgOutput).toContainText("unreachable");
+    await expect(pgOutput).toContainText("retry");
+    await expect(statusIndicator).toContainText("WASM runtime fault");
+    await expect(checkBtn).toBeEnabled();
+    await expect(runBtn).toBeEnabled();
+    expect(tracker.reloadUrls).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // Second click reloads a fresh WASM module via ?reload= and type-checks cleanly
+    await checkBtn.click();
+    await expect(pgOutput).toHaveClass(/ok/, { timeout: 20_000 });
+    await expect(pgOutput).toContainText("Type-check OK");
+    await expect(statusIndicator).toContainText("Ready (lumen-wasm v");
+    await expect(checkBtn).toBeEnabled();
+    expect(tracker.reloadUrls.length).toBeGreaterThanOrEqual(1);
+    expect(tracker.reloadUrls[0]).toMatch(/\?reload=\d+/);
     expect(errors).toEqual([]);
   });
 });

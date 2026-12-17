@@ -56,4 +56,5 @@ If you want a standalone HTML version, see `examples/wasm_browser.html`.
 
 - If the runner says WASM module failed to load, verify the module exists at `.../wasm/lumen_wasm.js`.
 - If `compile` succeeds but `run` fails, check the returned runtime error in the output panel.
+- Host clock builtins (`timestamp()`, `hrtime()`) require a native or WASI host clock and return a browser diagnostic on `wasm32-unknown-unknown` instead of trapping. If a WASM export throws unexpectedly, the playground surfaces the diagnostic and reloads a fresh WASM instance on retry.
 - For product direction and constraints, see `docs/WASM_STRATEGY.md`.

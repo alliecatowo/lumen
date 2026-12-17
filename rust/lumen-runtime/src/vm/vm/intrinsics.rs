@@ -7,14 +7,14 @@ use num_traits::{Signed, ToPrimitive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Seed the thread-local PRNG without panicking on `wasm32-unknown-unknown`.
+/// Seed the thread-local PRNG without panicking on hostless `wasm32-unknown-unknown`.
 fn seed_rng_u64() -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let seed = uuid::Uuid::new_v4().as_u128() as u64;
     if seed == 0 {
         1
@@ -23,9 +23,9 @@ fn seed_rng_u64() -> u64 {
     }
 }
 
-/// Read the monotonic high-resolution timer without panicking on `wasm32-unknown-unknown`.
+/// Read the monotonic high-resolution timer without panicking on hostless `wasm32-unknown-unknown`.
 fn hrtime_ns() -> Result<Value, VmError> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         use std::sync::OnceLock;
         use std::time::Instant;
@@ -34,7 +34,7 @@ fn hrtime_ns() -> Result<Value, VmError> {
         let elapsed = epoch.elapsed();
         Ok(Value::Int(elapsed.as_nanos() as i64))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         Err(VmError::Runtime(
             "hrtime() is not available in browser WASM without a host clock".to_string(),
@@ -753,14 +753,14 @@ impl VM {
                 Ok(Value::String(StringRef::Owned(id)))
             }
             "timestamp" => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 {
                     let dur = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default();
                     Ok(Value::Float(dur.as_secs_f64()))
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 {
                     Err(VmError::Runtime(
                         "timestamp() is not available in browser WASM without a host clock"

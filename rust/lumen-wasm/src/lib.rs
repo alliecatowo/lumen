@@ -1702,4 +1702,61 @@ mod tests {
         assert!(!v.is_empty());
         assert!(v.contains('.'));
     }
+
+    #[test]
+    fn test_host_clock_builtins_match_target_capabilities() {
+        let ts_src = "```lumen\ncell main() -> Float\n  return timestamp()\nend\n```";
+        let hr_src = "```lumen\ncell main() -> Int\n  return hrtime()\nend\n```";
+        let rand_src = "```lumen\ncell main() -> Int\n  return random_int(1, 10)\nend\n```";
+
+        let ts_res = run(ts_src, None);
+        let hr_res = run(hr_src, None);
+        let rand_res = run(rand_src, None);
+
+        assert!(
+            rand_res.is_ok(),
+            "random_int should work on all targets: {}",
+            rand_res.to_json()
+        );
+
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            assert!(
+                ts_res.is_ok(),
+                "timestamp() should succeed on native and WASI targets: {}",
+                ts_res.to_json()
+            );
+            let ts_json: serde_json::Value = serde_json::from_str(&ts_res.to_json()).unwrap();
+            let ts_val: f64 = ts_json["ok"]
+                .as_str()
+                .expect("timestamp ok string")
+                .parse()
+                .expect("timestamp float");
+            assert!(
+                ts_val > 0.0,
+                "expected positive unix timestamp, got {ts_val}"
+            );
+
+            assert!(
+                hr_res.is_ok(),
+                "hrtime() should succeed on native and WASI targets: {}",
+                hr_res.to_json()
+            );
+            let hr_json: serde_json::Value = serde_json::from_str(&hr_res.to_json()).unwrap();
+            let hr_val: i64 = hr_json["ok"]
+                .as_str()
+                .expect("hrtime ok string")
+                .parse()
+                .expect("hrtime int");
+            assert!(hr_val >= 0, "expected non-negative hrtime, got {hr_val}");
+        }
+
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            assert!(ts_res.is_err());
+            assert!(ts_res.to_json().contains("host clock"));
+            assert!(hr_res.is_err());
+            assert!(hr_res.to_json().contains("host clock"));
+        }
+    }
 }

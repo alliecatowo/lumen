@@ -3,9 +3,12 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter, withBase } from "vitepress";
 import {
   checkSnippet,
+  ensureLumenWasm,
   formatRunOutput,
+  formatThrownWasmError,
   initLumenWasm,
   inspectSnippet,
+  markWasmNeedsReload,
   runSnippet,
   type InspectInfo,
   type WasmApi,
@@ -295,25 +298,46 @@ function setEditorContent(content: string) {
   });
 }
 
+const FAULT_STATUS = "WASM runtime fault — click Run or Check to retry";
+const INSPECT_FAULT_STATUS = "Runtime error — retry to reload WASM";
+
 function refreshInspection(): InspectInfo | null {
   if (!api.value) return null;
-  const info = inspectSnippet(api.value, sourceCode.value);
-  inspectInfo.value = info;
+  try {
+    const info = inspectSnippet(api.value, sourceCode.value);
+    inspectInfo.value = info;
 
-  const pref = preferredEntry.value;
-  preferredEntry.value = null;
+    if (info.thrown) {
+      outputKind.value = "error";
+      output.value =
+        info.reason ??
+        "WASM runtime error during inspect. The runtime will reload automatically when you retry.";
+      status.value = INSPECT_FAULT_STATUS;
+      return info;
+    }
 
-  if (pref && info.entry_cells.includes(pref)) {
-    selectedEntry.value = pref;
-  } else if (
-    selectedEntry.value &&
-    info.entry_cells.includes(selectedEntry.value)
-  ) {
-    // keep current valid selection
-  } else {
-    selectedEntry.value = info.default_entry;
+    const pref = preferredEntry.value;
+    preferredEntry.value = null;
+
+    if (pref && info.entry_cells.includes(pref)) {
+      selectedEntry.value = pref;
+    } else if (
+      selectedEntry.value &&
+      info.entry_cells.includes(selectedEntry.value)
+    ) {
+      // keep current valid selection
+    } else {
+      selectedEntry.value = info.default_entry;
+    }
+    return info;
+  } catch (error) {
+    markWasmNeedsReload();
+    inspectInfo.value = null;
+    outputKind.value = "error";
+    output.value = formatThrownWasmError("inspect", error);
+    status.value = INSPECT_FAULT_STATUS;
+    return null;
   }
-  return info;
 }
 
 function scheduleInspect() {
@@ -410,12 +434,40 @@ async function initWasm() {
 }
 
 async function runCheck() {
-  if (!api.value) return;
+  if (!api.value || busy.value) return;
   busy.value = true;
   consoleVisible.value = true;
   try {
-    const res = checkSnippet(api.value, sourceCode.value);
+    const previousApi = api.value;
+    const activeApi = await ensureLumenWasm(previousApi);
+    api.value = activeApi;
+    if (
+      activeApi !== previousApi ||
+      !status.value.startsWith("Ready (lumen-wasm v")
+    ) {
+      status.value = `Ready (lumen-wasm v${activeApi.version()})`;
+    }
+
+    const res = checkSnippet(activeApi, sourceCode.value);
+    if (res.thrown) {
+      outputKind.value = "error";
+      output.value =
+        res.error ??
+        "WASM runtime error during check. The runtime will reload automatically when you retry.";
+      status.value = FAULT_STATUS;
+      return;
+    }
+
     const info = refreshInspection();
+    if (info?.thrown) {
+      outputKind.value = "error";
+      output.value =
+        info.reason ??
+        "WASM runtime error during inspect. The runtime will reload automatically when you retry.";
+      status.value = FAULT_STATUS;
+      return;
+    }
+
     if (res.error) {
       outputKind.value = "error";
       output.value = res.error;
@@ -432,18 +484,42 @@ async function runCheck() {
     } else {
       output.value = "Type-check OK";
     }
+  } catch (error) {
+    markWasmNeedsReload();
+    outputKind.value = "error";
+    output.value = formatThrownWasmError("check", error);
+    status.value = FAULT_STATUS;
   } finally {
     busy.value = false;
   }
 }
 
 async function runProgram() {
-  if (!api.value) return;
+  if (!api.value || busy.value) return;
   busy.value = true;
   consoleVisible.value = true;
   try {
+    const previousApi = api.value;
+    const activeApi = await ensureLumenWasm(previousApi);
+    api.value = activeApi;
+    if (
+      activeApi !== previousApi ||
+      !status.value.startsWith("Ready (lumen-wasm v")
+    ) {
+      status.value = `Ready (lumen-wasm v${activeApi.version()})`;
+    }
+
     const info = refreshInspection();
     if (!info) return;
+
+    if (info.thrown) {
+      outputKind.value = "error";
+      output.value =
+        info.reason ??
+        "WASM runtime error during inspect. The runtime will reload automatically when you retry.";
+      status.value = FAULT_STATUS;
+      return;
+    }
 
     if (info.kind !== "runnable") {
       outputKind.value = "error";
@@ -458,7 +534,16 @@ async function runProgram() {
         ? info.default_entry
         : selectedEntry.value ?? info.default_entry;
 
-    const res = runSnippet(api.value, sourceCode.value, targetEntry);
+    const res = runSnippet(activeApi, sourceCode.value, targetEntry);
+    if (res.thrown) {
+      outputKind.value = "error";
+      output.value =
+        res.error ??
+        "WASM runtime error during run_snippet. The runtime will reload automatically when you retry.";
+      status.value = FAULT_STATUS;
+      return;
+    }
+
     if (res.error) {
       outputKind.value = "error";
       output.value = res.error;
@@ -479,6 +564,11 @@ async function runProgram() {
     } else {
       output.value = text;
     }
+  } catch (error) {
+    markWasmNeedsReload();
+    outputKind.value = "error";
+    output.value = formatThrownWasmError("run_snippet", error);
+    status.value = FAULT_STATUS;
   } finally {
     busy.value = false;
   }
@@ -666,7 +756,7 @@ onUnmounted(() => {
           <div class="toolbar-right">
             <div class="status-indicator" :class="outputKind">
               <span class="pulse"></span>
-              <span class="status-text">{{ status }}</span>
+              <span class="status-text" :title="status">{{ status }}</span>
             </div>
             <div class="actions">
               <button

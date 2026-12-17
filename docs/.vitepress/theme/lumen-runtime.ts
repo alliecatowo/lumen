@@ -2,6 +2,7 @@ import { withBase } from "vitepress";
 
 export type LumenResult = {
   to_json: () => string;
+  free?: () => void;
 };
 
 export type WasmApi = {
@@ -46,6 +47,7 @@ export type InspectInfo = {
   tools: string[];
   imports: string[];
   reason: string | null;
+  thrown?: boolean;
 };
 
 export type RunResponse = {
@@ -55,36 +57,114 @@ export type RunResponse = {
   is_null?: boolean;
   entry?: string;
   error?: string;
+  thrown?: boolean;
 };
 
 export type CheckResponse = {
   ok?: string;
   error?: string;
+  thrown?: boolean;
 };
 
 let wasmPromise: Promise<WasmApi> | null = null;
+let currentWasmApi: WasmApi | null = null;
+let reloadCount = 0;
+let wasmNeedsReload = false;
 const inspectCache = new Map<string, InspectInfo>();
 const MAX_INSPECT_CACHE = 1500;
 
-export function initLumenWasm(): Promise<WasmApi> {
-  if (wasmPromise) return wasmPromise;
-  wasmPromise = (async () => {
-    const moduleUrl = withBase("/wasm/lumen_wasm.js");
+function markWasmFault() {
+  wasmNeedsReload = true;
+  wasmPromise = null;
+  currentWasmApi = null;
+  inspectCache.clear();
+}
+
+export function markWasmNeedsReload() {
+  markWasmFault();
+}
+
+export function formatThrownWasmError(opName: string, err: unknown): string {
+  const detail =
+    err instanceof Error
+      ? err.message
+        ? `${err.name}: ${err.message}`
+        : err.name
+      : String(err);
+  return `WASM runtime error during ${opName}: ${detail}. The runtime will reload automatically when you retry.`;
+}
+
+function loadLumenWasmModule(reloadToken?: number): Promise<WasmApi> {
+  const baseUrl = withBase("/wasm/lumen_wasm.js");
+  const moduleUrl =
+    reloadToken && reloadToken > 0
+      ? `${baseUrl}?reload=${reloadToken}`
+      : baseUrl;
+
+  const pending = (async () => {
     const wasmModule = await import(/* @vite-ignore */ moduleUrl);
     await wasmModule.default();
-    return {
+    const loaded: WasmApi = {
       check: wasmModule.check,
       compile: wasmModule.compile,
       run: wasmModule.run,
       run_snippet: wasmModule.run_snippet,
       inspect: wasmModule.inspect,
       version: wasmModule.version,
-    } satisfies WasmApi;
+    };
+    if (wasmPromise === pending) {
+      currentWasmApi = loaded;
+      wasmNeedsReload = false;
+    }
+    return loaded;
   })();
-  wasmPromise.catch(() => {
-    wasmPromise = null;
+
+  wasmPromise = pending;
+  pending.catch(() => {
+    if (wasmPromise === pending) {
+      wasmPromise = null;
+      currentWasmApi = null;
+      if (reloadToken && reloadToken > 0) {
+        wasmNeedsReload = true;
+      }
+    }
   });
-  return wasmPromise;
+  return pending;
+}
+
+export function initLumenWasm(): Promise<WasmApi> {
+  if (wasmNeedsReload) {
+    return reloadLumenWasm();
+  }
+  if (wasmPromise) return wasmPromise;
+  return loadLumenWasmModule();
+}
+
+export function reloadLumenWasm(): Promise<WasmApi> {
+  wasmPromise = null;
+  currentWasmApi = null;
+  inspectCache.clear();
+  wasmNeedsReload = false;
+  reloadCount += 1;
+  return loadLumenWasmModule(reloadCount);
+}
+
+export async function ensureLumenWasm(
+  current?: WasmApi | null,
+): Promise<WasmApi> {
+  if (wasmNeedsReload) {
+    return reloadLumenWasm();
+  }
+  if (current && current === currentWasmApi) {
+    return current;
+  }
+  if (wasmPromise) {
+    return wasmPromise;
+  }
+  if (current) {
+    return current;
+  }
+  return initLumenWasm();
 }
 
 export function toCompilerSource(source: string): string {
@@ -124,11 +204,37 @@ export function toCompilerSource(source: string): string {
   return `${prefix}${fence}lumen\n${body}${trailingNewline}${fence}`;
 }
 
-function parseJson<T>(result: LumenResult, fallbackErr: string): T {
+function invokeWasmExport<T extends { error?: string }>(
+  opName: string,
+  call: () => LumenResult,
+  parseFallback: string,
+): T & { thrown?: boolean } {
+  let rawJson: string;
   try {
-    return JSON.parse(result.to_json()) as T;
+    const result = call();
+    try {
+      rawJson = result.to_json();
+    } finally {
+      if (typeof result.free === "function") {
+        try {
+          result.free();
+        } catch {
+          // Ignore free errors if the WASM instance already trapped.
+        }
+      }
+    }
+  } catch (err) {
+    markWasmFault();
+    return {
+      error: formatThrownWasmError(opName, err),
+      thrown: true,
+    } as T & { thrown?: boolean };
+  }
+
+  try {
+    return JSON.parse(rawJson) as T & { thrown?: boolean };
   } catch {
-    return { error: fallbackErr } as unknown as T;
+    return { error: parseFallback } as T & { thrown?: boolean };
   }
 }
 
@@ -137,10 +243,19 @@ export function inspectSnippet(api: WasmApi, source: string): InspectInfo {
   const cached = inspectCache.get(compiledSource);
   if (cached) return cached;
 
-  const parsed = parseJson<{ ok?: string; error?: string }>(
-    api.inspect(compiledSource),
+  const parsed = invokeWasmExport<{ ok?: string; error?: string }>(
+    "inspect",
+    () => api.inspect(compiledSource),
     "Failed to parse inspection JSON.",
   );
+
+  if (parsed.thrown) {
+    return fallbackInspectError(
+      parsed.error ??
+        "WASM runtime error during inspect. The runtime will reload automatically when you retry.",
+      true,
+    );
+  }
 
   let info: InspectInfo;
   if (parsed.ok) {
@@ -160,7 +275,7 @@ export function inspectSnippet(api: WasmApi, source: string): InspectInfo {
   return info;
 }
 
-function fallbackInspectError(reason: string): InspectInfo {
+function fallbackInspectError(reason: string, thrown = false): InspectInfo {
   return {
     kind: "non_runnable",
     mode: "none",
@@ -174,12 +289,14 @@ function fallbackInspectError(reason: string): InspectInfo {
     tools: [],
     imports: [],
     reason,
+    ...(thrown ? { thrown: true } : {}),
   };
 }
 
 export function checkSnippet(api: WasmApi, source: string): CheckResponse {
-  return parseJson<CheckResponse>(
-    api.check(toCompilerSource(source)),
+  return invokeWasmExport<CheckResponse>(
+    "check",
+    () => api.check(toCompilerSource(source)),
     "Failed to parse WASM check response.",
   );
 }
@@ -190,8 +307,9 @@ export function runSnippet(
   cellName?: string | null,
 ): RunResponse {
   const target = cellName && cellName.trim().length > 0 ? cellName : undefined;
-  return parseJson<RunResponse>(
-    api.run_snippet(toCompilerSource(source), target),
+  return invokeWasmExport<RunResponse>(
+    "run_snippet",
+    () => api.run_snippet(toCompilerSource(source), target),
     "Failed to parse WASM run response.",
   );
 }

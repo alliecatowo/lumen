@@ -3,9 +3,12 @@ import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useData, useRoute, useRouter, withBase } from "vitepress";
 import {
   checkSnippet,
+  ensureLumenWasm,
   formatRunOutput,
+  formatThrownWasmError,
   initLumenWasm,
   inspectSnippet,
+  markWasmNeedsReload,
   runSnippet,
   type InspectInfo,
   type WasmApi,
@@ -80,7 +83,7 @@ function showOutput(block: HTMLElement, content: string, isError: boolean) {
 function makeButton(
   label: string,
   className: string,
-  onClick: () => void,
+  onClick: () => void | Promise<void>,
   title?: string,
 ): HTMLButtonElement {
   const btn = document.createElement("button");
@@ -88,8 +91,61 @@ function makeButton(
   btn.className = `lumen-toolbar-btn ${className}`;
   btn.textContent = label;
   if (title) btn.title = title;
-  btn.addEventListener("click", onClick);
+  btn.addEventListener("click", () => {
+    void Promise.resolve(onClick()).catch(() => {});
+  });
   return btn;
+}
+
+function makeCheckButton(
+  block: HTMLElement,
+  code: string,
+  info: InspectInfo,
+  mode: "standard" | "illustrative",
+): HTMLButtonElement {
+  const checkBtn = makeButton("Check", "secondary", async () => {
+    if (!api.value || checkBtn.disabled) return;
+    checkBtn.disabled = true;
+    const original = checkBtn.textContent ?? "Check";
+    checkBtn.textContent = "Checking…";
+    try {
+      const activeApi = await ensureLumenWasm(api.value);
+      api.value = activeApi;
+      const res = checkSnippet(activeApi, code);
+      if (res.thrown) {
+        showOutput(
+          block,
+          res.error ??
+            "WASM runtime error during check. The runtime will reload automatically when you retry.",
+          true,
+        );
+      } else if (mode === "illustrative") {
+        if (res.error && !info.reason?.includes("Comments or empty")) {
+          showOutput(block, res.error, true);
+        } else {
+          showOutput(
+            block,
+            info.reason ??
+              res.error ??
+              "Illustrative fragment (cannot run standalone).",
+            !res.ok,
+          );
+        }
+      } else if (res.error) {
+        showOutput(block, res.error, true);
+      } else {
+        const detail = info.reason ? `\n${info.reason}` : "";
+        showOutput(block, `Type-check OK.${detail}`, false);
+      }
+    } catch (err) {
+      markWasmNeedsReload();
+      showOutput(block, formatThrownWasmError("check", err), true);
+    } finally {
+      checkBtn.disabled = false;
+      checkBtn.textContent = original;
+    }
+  });
+  return checkBtn;
 }
 
 function makeBadge(text: string, variant: string, title?: string): HTMLSpanElement {
@@ -127,7 +183,7 @@ function openPlaygroundFromBlock(code: string, entry: string | null) {
 }
 
 function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectInfo) {
-  block.dataset.lumenStatus = info.kind;
+  block.dataset.lumenStatus = info.thrown ? "error" : info.kind;
   if (info.default_entry) {
     block.dataset.lumenEntry = info.default_entry;
   } else {
@@ -166,14 +222,23 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
 
     left.appendChild(makeBadge(badgeText, "runnable", badgeTitle));
 
-    const runBtn = makeButton(runLabel, "primary", () => {
-      if (!api.value) return;
+    const runBtn = makeButton(runLabel, "primary", async () => {
+      if (!api.value || runBtn.disabled) return;
       runBtn.disabled = true;
       const original = runBtn.textContent ?? runLabel;
       runBtn.textContent = "Running…";
       try {
-        const res = runSnippet(api.value, code, info.default_entry);
-        if (res.error) {
+        const activeApi = await ensureLumenWasm(api.value);
+        api.value = activeApi;
+        const res = runSnippet(activeApi, code, info.default_entry);
+        if (res.thrown) {
+          showOutput(
+            block,
+            res.error ??
+              "WASM runtime error during run_snippet. The runtime will reload automatically when you retry.",
+            true,
+          );
+        } else if (res.error) {
           showOutput(block, res.error, true);
         } else {
           const text = formatRunOutput(res, info);
@@ -186,7 +251,8 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
           showOutput(block, display, false);
         }
       } catch (err) {
-        showOutput(block, String(err), true);
+        markWasmNeedsReload();
+        showOutput(block, formatThrownWasmError("run_snippet", err), true);
       } finally {
         runBtn.disabled = false;
         runBtn.textContent = original;
@@ -201,22 +267,7 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
         info.reason ?? "Library declaration or parameterized cell without main()",
       ),
     );
-    right.appendChild(
-      makeButton("Check", "secondary", () => {
-        if (!api.value) return;
-        try {
-          const res = checkSnippet(api.value, code);
-          if (res.error) {
-            showOutput(block, res.error, true);
-          } else {
-            const detail = info.reason ? `\n${info.reason}` : "";
-            showOutput(block, `Type-check OK.${detail}`, false);
-          }
-        } catch (err) {
-          showOutput(block, String(err), true);
-        }
-      }),
-    );
+    right.appendChild(makeCheckButton(block, code, info, "standard"));
   } else if (info.kind === "requires_tools") {
     left.appendChild(
       makeBadge(
@@ -225,22 +276,7 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
         info.reason ?? "Requires external tool providers via local CLI",
       ),
     );
-    right.appendChild(
-      makeButton("Check", "secondary", () => {
-        if (!api.value) return;
-        try {
-          const res = checkSnippet(api.value, code);
-          if (res.error) {
-            showOutput(block, res.error, true);
-          } else {
-            const detail = info.reason ? `\n${info.reason}` : "";
-            showOutput(block, `Type-check OK.${detail}`, false);
-          }
-        } catch (err) {
-          showOutput(block, String(err), true);
-        }
-      }),
-    );
+    right.appendChild(makeCheckButton(block, code, info, "standard"));
   } else if (info.kind === "requires_imports") {
     left.appendChild(
       makeBadge(
@@ -262,30 +298,14 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
   } else {
     left.appendChild(
       makeBadge(
-        "Illustrative",
+        info.thrown ? "Runtime error" : "Illustrative",
         "non-runnable",
-        "Illustrative or incomplete snippet — cannot run standalone",
+        info.thrown
+          ? info.reason ?? "WASM runtime error during inspect — click Check to retry"
+          : "Illustrative or incomplete snippet — cannot run standalone",
       ),
     );
-    right.appendChild(
-      makeButton("Check", "secondary", () => {
-        if (!api.value) return;
-        try {
-          const res = checkSnippet(api.value, code);
-          if (res.error && !info.reason?.includes("Comments or empty")) {
-            showOutput(block, res.error, true);
-          } else {
-            showOutput(
-              block,
-              info.reason ?? res.error ?? "Illustrative fragment (cannot run standalone).",
-              !res.ok,
-            );
-          }
-        } catch (err) {
-          showOutput(block, String(err), true);
-        }
-      }),
-    );
+    right.appendChild(makeCheckButton(block, code, info, "illustrative"));
   }
 
   if (!insideLocalExample) {
@@ -361,23 +381,66 @@ function scanCodeBlocks() {
   pending.sort((a, b) => Number(isInViewport(b.block)) - Number(isInViewport(a.block)));
 
   let index = 0;
+  let consecutiveFaults = 0;
   const CHUNK_SIZE = 8;
+  const MAX_CONSECUTIVE_RELOADS = 2;
 
-  const processChunk = () => {
+  const processChunk = async () => {
     if (generation !== scanGeneration || !api.value) return;
     const end = Math.min(index + CHUNK_SIZE, pending.length);
     for (; index < end; index++) {
+      if (generation !== scanGeneration || !api.value) return;
       const { block, code } = pending[index];
       if (!block.isConnected) continue;
-      const info = inspectSnippet(api.value, code);
+
+      let info: InspectInfo;
+      try {
+        info = inspectSnippet(api.value, code);
+      } catch (err) {
+        markWasmNeedsReload();
+        info = {
+          kind: "non_runnable",
+          mode: "none",
+          compiles: false,
+          has_explicit_main: false,
+          has_top_level_script: false,
+          default_entry: null,
+          entry_cells: [],
+          cells: [],
+          types: [],
+          tools: [],
+          imports: [],
+          reason: formatThrownWasmError("inspect", err),
+          thrown: true,
+        };
+      }
+
       renderInspectedToolbar(block, code, info);
+
+      if (info.thrown) {
+        consecutiveFaults += 1;
+        if (consecutiveFaults <= MAX_CONSECUTIVE_RELOADS) {
+          try {
+            const reloaded = await ensureLumenWasm(api.value);
+            if (generation !== scanGeneration) return;
+            api.value = reloaded;
+          } catch (reloadErr) {
+            console.warn("Failed to reload WASM runtime:", reloadErr);
+            consecutiveFaults = MAX_CONSECUTIVE_RELOADS + 1;
+          }
+        }
+      } else {
+        consecutiveFaults = 0;
+      }
     }
-    if (index < pending.length) {
-      batchTimer = setTimeout(processChunk, 0);
+    if (generation === scanGeneration && index < pending.length) {
+      batchTimer = setTimeout(() => {
+        void processChunk();
+      }, 0);
     }
   };
 
-  processChunk();
+  void processChunk();
 }
 
 function scheduleScan() {

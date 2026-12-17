@@ -635,15 +635,16 @@ impl WasiContext {
         match clock_id {
             WasiClockId::Realtime | WasiClockId::Monotonic => {
                 // Return a timestamp in nanoseconds.
-                // On native targets we use std::time; on browser wasm32 std::time panics.
-                #[cfg(not(target_arch = "wasm32"))]
+                // Native and WASI targets provide std::time via the host clock;
+                // hostless browser wasm32-unknown-unknown panics on std::time.
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| WasiErrno::Io)?;
                     Ok(now.as_nanos() as u64)
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 {
                     Err(WasiErrno::Nosys)
                 }
@@ -1058,9 +1059,15 @@ mod tests {
             "",
             "nul\0byte",
         ] {
-            assert_eq!(ctx.path_open(3, bad).unwrap_err(), WasiErrno::Acces, "{bad:?}");
+            assert_eq!(
+                ctx.path_open(3, bad).unwrap_err(),
+                WasiErrno::Acces,
+                "{bad:?}"
+            );
         }
-        let fd = ctx.path_open(3, "dir/file.txt").expect("a plain relative path is fine");
+        let fd = ctx
+            .path_open(3, "dir/file.txt")
+            .expect("a plain relative path is fine");
         assert!(fd > 3);
     }
 

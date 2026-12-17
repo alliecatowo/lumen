@@ -1254,6 +1254,9 @@ pub fn lower(program: &Program, symbols: &SymbolTable, source: &str) -> LirModul
                             ConstValue::String(s) => {
                                 serde_json::to_string(&s).unwrap_or_else(|_| format!("\"{}\"", s))
                             }
+                            ConstValue::Bytes(b) => {
+                                serde_json::to_string(&b).unwrap_or_else(|_| "[]".to_string())
+                            }
                             ConstValue::Bool(b) => b.to_string(),
                             ConstValue::Null => "null".to_string(),
                         }
@@ -1505,6 +1508,7 @@ enum ConstValue {
     BigInt(BigInt),
     Float(f64),
     String(String),
+    Bytes(Vec<u8>),
     Bool(bool),
     Null,
 }
@@ -1520,6 +1524,7 @@ fn try_const_eval(expr: &Expr) -> Option<ConstValue> {
         Expr::BigIntLit(n, _) => Some(ConstValue::BigInt(n.clone())),
         Expr::FloatLit(f, _) => Some(ConstValue::Float(*f)),
         Expr::StringLit(s, _) | Expr::RawStringLit(s, _) => Some(ConstValue::String(s.clone())),
+        Expr::BytesLit(bytes, _) => Some(ConstValue::Bytes(bytes.clone())),
         Expr::BoolLit(b, _) => Some(ConstValue::Bool(*b)),
         Expr::NullLit(_) => Some(ConstValue::Null),
 
@@ -2591,6 +2596,7 @@ impl<'a> Lowerer<'a> {
                 let mut end_jumps = Vec::new();
 
                 for arm in &ms.arms {
+                    let saved_bindings = ra.snapshot_bindings();
                     let mut fail_jumps = Vec::new();
                     self.lower_match_pattern(
                         &arm.pattern,
@@ -2604,6 +2610,7 @@ impl<'a> Lowerer<'a> {
                     for s in &arm.body {
                         self.lower_stmt(s, ra, consts, instrs);
                     }
+                    ra.restore_bindings(saved_bindings);
                     end_jumps.push(instrs.len());
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
 
@@ -3439,6 +3446,163 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Return `true` if `type_expr` matches every runtime value (`Any`, a type
+    /// alias resolving to `Any`, or a union containing any always-true member).
+    fn type_expr_is_always_true(
+        &self,
+        type_expr: &TypeExpr,
+        visited: &mut HashSet<String>,
+    ) -> bool {
+        match type_expr {
+            TypeExpr::Named(name, _) | TypeExpr::Generic(name, _, _) => {
+                if let Some(alias_target) = self.symbols.type_aliases.get(name) {
+                    if visited.insert(name.clone()) {
+                        let res = self.type_expr_is_always_true(alias_target, visited);
+                        visited.remove(name);
+                        return res;
+                    }
+                }
+                name == "Any"
+            }
+            TypeExpr::Union(members, _) => members
+                .iter()
+                .any(|m| self.type_expr_is_always_true(m, visited)),
+            _ => false,
+        }
+    }
+
+    /// Emit a runtime type check for `type_expr` against `value_reg`.
+    ///
+    /// Returns `None` if `type_expr` always matches (`Any`, an alias to `Any`,
+    /// or a union containing `Any`), or `Some(bool_reg)` holding the `Bool`
+    /// result of the runtime check.
+    fn emit_type_expr_check(
+        &mut self,
+        type_expr: &TypeExpr,
+        value_reg: u8,
+        ra: &mut RegAlloc,
+        consts: &mut Vec<Constant>,
+        instrs: &mut Vec<Instruction>,
+        visited: &mut HashSet<String>,
+    ) -> Option<u8> {
+        match type_expr {
+            TypeExpr::Null(_) => {
+                let ty_reg = self.push_const_string("Null", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::List(..) => {
+                let ty_reg = self.push_const_string("List", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Map(..) => {
+                let ty_reg = self.push_const_string("Map", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Set(..) => {
+                let ty_reg = self.push_const_string("Set", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Tuple(..) => {
+                let ty_reg = self.push_const_string("Tuple", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Fn(..) => {
+                let ty_reg = self.push_const_string("Closure", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Result(..) => {
+                let ty_reg = self.push_const_string("Result", ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Named(name, _) | TypeExpr::Generic(name, _, _) => {
+                if let Some(alias_target) = self.symbols.type_aliases.get(name).cloned() {
+                    if visited.insert(name.clone()) {
+                        let res = self.emit_type_expr_check(
+                            &alias_target,
+                            value_reg,
+                            ra,
+                            consts,
+                            instrs,
+                            visited,
+                        );
+                        visited.remove(name);
+                        return res;
+                    }
+                }
+                if name == "Any" {
+                    return None;
+                }
+                let ty_reg = self.push_const_string(name, ra, consts, instrs);
+                let is_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
+                Some(is_reg)
+            }
+            TypeExpr::Union(members, _) => {
+                if members.is_empty() {
+                    let res = ra.alloc_temp();
+                    instrs.push(Instruction::abc(OpCode::LoadBool, res, 0, 0));
+                    return Some(res);
+                }
+                if members.len() == 1 {
+                    return self.emit_type_expr_check(
+                        &members[0],
+                        value_reg,
+                        ra,
+                        consts,
+                        instrs,
+                        visited,
+                    );
+                }
+                if members
+                    .iter()
+                    .any(|m| self.type_expr_is_always_true(m, visited))
+                {
+                    return None;
+                }
+                let result_reg = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::LoadBool, result_reg, 0, 0));
+                let mut true_jumps = Vec::new();
+                for (idx, member) in members.iter().enumerate() {
+                    let Some(m_reg) =
+                        self.emit_type_expr_check(member, value_reg, ra, consts, instrs, visited)
+                    else {
+                        instrs.push(Instruction::abc(OpCode::LoadBool, result_reg, 1, 0));
+                        let end = instrs.len();
+                        for j in true_jumps {
+                            instrs[j] = Instruction::sax(OpCode::Jmp, (end - j - 1) as i32);
+                        }
+                        return Some(result_reg);
+                    };
+                    instrs.push(Instruction::abc(OpCode::Move, result_reg, m_reg, 0));
+                    if idx + 1 < members.len() {
+                        instrs.push(Instruction::abc(OpCode::Test, result_reg, 0, 1));
+                        true_jumps.push(instrs.len());
+                        instrs.push(Instruction::sax(OpCode::Jmp, 0));
+                    }
+                }
+                let end = instrs.len();
+                for j in true_jumps {
+                    instrs[j] = Instruction::sax(OpCode::Jmp, (end - j - 1) as i32);
+                }
+                Some(result_reg)
+            }
+        }
+    }
+
     fn lower_match_pattern(
         &mut self,
         pattern: &Pattern,
@@ -3654,14 +3818,19 @@ impl<'a> Lowerer<'a> {
             Pattern::TypeCheck {
                 name, type_expr, ..
             } => {
+                let mut visited = HashSet::new();
+                if let Some(is_reg) = self.emit_type_expr_check(
+                    type_expr,
+                    value_reg,
+                    ra,
+                    consts,
+                    instrs,
+                    &mut visited,
+                ) {
+                    fail_jumps.push(self.emit_jump_if_false(is_reg, instrs));
+                }
                 let bind_reg = ra.alloc_named(name);
                 instrs.push(Instruction::abc(OpCode::Move, bind_reg, value_reg, 0));
-                if let TypeExpr::Named(type_name, _) = type_expr.as_ref() {
-                    let ty_reg = self.push_const_string(type_name, ra, consts, instrs);
-                    let is_ty = ra.alloc_temp();
-                    instrs.push(Instruction::abc(OpCode::Is, is_ty, value_reg, ty_reg));
-                    fail_jumps.push(self.emit_jump_if_false(is_ty, instrs));
-                }
             }
             Pattern::Range {
                 start,
@@ -4829,9 +4998,7 @@ impl<'a> Lowerer<'a> {
             Expr::BytesLit(bytes, _) => {
                 let dest = ra.alloc_temp();
                 let kidx = consts.len() as u16;
-                // Store bytes as hex string constant for now
-                let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-                consts.push(Constant::String(hex));
+                consts.push(Constant::Bytes(bytes.clone()));
                 instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
                 dest
             }
@@ -5582,16 +5749,24 @@ impl<'a> Lowerer<'a> {
             Expr::IsType {
                 expr: inner,
                 type_name,
-                ..
+                span,
             } => {
                 let val_reg = self.lower_expr(inner, ra, consts, instrs);
-                let type_str_reg = ra.alloc_temp();
-                let kidx = consts.len() as u16;
-                consts.push(Constant::String(type_name.clone()));
-                instrs.push(Instruction::abx(OpCode::LoadK, type_str_reg, kidx));
-                let dest = ra.alloc_temp();
-                instrs.push(Instruction::abc(OpCode::Is, dest, val_reg, type_str_reg));
-                dest
+                let mut visited = HashSet::new();
+                if let Some(res_reg) = self.emit_type_expr_check(
+                    &TypeExpr::Named(type_name.clone(), *span),
+                    val_reg,
+                    ra,
+                    consts,
+                    instrs,
+                    &mut visited,
+                ) {
+                    res_reg
+                } else {
+                    let dest = ra.alloc_temp();
+                    instrs.push(Instruction::abc(OpCode::LoadBool, dest, 1, 0));
+                    dest
+                }
             }
             Expr::TypeCast {
                 expr: inner,
@@ -5735,6 +5910,11 @@ impl<'a> Lowerer<'a> {
                         ConstValue::String(s) => {
                             let kidx = consts.len() as u16;
                             consts.push(Constant::String(s));
+                            instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
+                        }
+                        ConstValue::Bytes(b) => {
+                            let kidx = consts.len() as u16;
+                            consts.push(Constant::Bytes(b));
                             instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
                         }
                         ConstValue::Bool(b) => {
@@ -7389,5 +7569,95 @@ end"#;
             .any(|c| matches!(c, Constant::Float(f) if f.is_nan()));
         assert!(has_inf, "constant pool should contain INFINITY");
         assert!(has_nan, "constant pool should contain NAN");
+    }
+
+    #[test]
+    fn test_bytes_literal_lowers_to_constant_bytes() {
+        let src = "cell main() -> Bytes\n  return b\"4869\"\nend";
+        let module = lower_src(src);
+        let cell = &module.cells[0];
+        assert!(
+            cell.constants
+                .iter()
+                .any(|c| matches!(c, Constant::Bytes(b) if b == &[0x48, 0x69])),
+            "BytesLit should emit Constant::Bytes([0x48, 0x69]), got: {:?}",
+            cell.constants
+        );
+        assert!(
+            !cell
+                .constants
+                .iter()
+                .any(|c| matches!(c, Constant::String(s) if s == "4869")),
+            "BytesLit must not lower to hex Constant::String"
+        );
+    }
+
+    #[test]
+    fn test_comptime_bytes_literal_folds_to_constant_bytes() {
+        let src = "cell main() -> Bytes\n  return comptime b\"DEADBEEF\" end\nend";
+        let module = lower_src(src);
+        let cell = &module.cells[0];
+        assert!(
+            cell.constants
+                .iter()
+                .any(|c| matches!(c, Constant::Bytes(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF])),
+            "comptime BytesLit should fold to Constant::Bytes, got: {:?}",
+            cell.constants
+        );
+    }
+
+    #[test]
+    fn test_type_check_pattern_lowers_complex_and_alias_types() {
+        let src = r#"type Num = Int | Float
+
+cell classify(v: Any) -> Int
+  match v
+    xs: list[Int] -> return 1
+    f: fn(Int) -> Int -> return 2
+    n: Num -> return 3
+    u: Null -> return 4
+    a: Any -> return 5
+  end
+end"#;
+        let module = lower_src(src);
+        let cell = &module.cells[0];
+        let str_consts: Vec<&str> = cell
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                Constant::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            str_consts.contains(&"List"),
+            "missing List check: {:?}",
+            str_consts
+        );
+        assert!(
+            str_consts.contains(&"Closure"),
+            "missing Closure check: {:?}",
+            str_consts
+        );
+        assert!(
+            str_consts.contains(&"Int"),
+            "missing Int check from Num alias: {:?}",
+            str_consts
+        );
+        assert!(
+            str_consts.contains(&"Float"),
+            "missing Float check from Num alias: {:?}",
+            str_consts
+        );
+        assert!(
+            str_consts.contains(&"Null"),
+            "missing Null check: {:?}",
+            str_consts
+        );
+        assert!(
+            !str_consts.contains(&"Any"),
+            "Any check should be elided, got: {:?}",
+            str_consts
+        );
     }
 }

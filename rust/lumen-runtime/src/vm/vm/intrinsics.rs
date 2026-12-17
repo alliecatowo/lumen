@@ -396,11 +396,12 @@ impl VM {
             }
             "hash" | "sha256" => {
                 use sha2::{Digest, Sha256};
-                let s = value_to_str_cow(&self.registers[base + a + 1], &self.strings);
-                let h = format!(
-                    "sha256:{}",
-                    crate::trace::hasher::hex_lower(&Sha256::digest(s.as_bytes()))
-                );
+                let arg = &self.registers[base + a + 1];
+                let digest = match arg {
+                    Value::Bytes(b) => Sha256::digest(b.as_slice()),
+                    _ => Sha256::digest(value_to_str_cow(arg, &self.strings).as_bytes()),
+                };
+                let h = format!("sha256:{}", crate::trace::hasher::hex_lower(&digest));
                 Ok(Value::String(StringRef::Owned(h)))
             }
             // Collection ops
@@ -493,6 +494,7 @@ impl VM {
                     Value::Map(m) => m.is_empty(),
                     Value::Set(s) => s.is_empty(),
                     Value::String(StringRef::Owned(s)) => s.is_empty(),
+                    Value::Bytes(b) => b.is_empty(),
                     Value::Null => true,
                     _ => false,
                 }))
@@ -2261,6 +2263,7 @@ impl VM {
                     Value::List(l) => Value::Int(l.len() as i64),
                     Value::Map(m) => Value::Int(m.len() as i64),
                     Value::String(StringRef::Owned(s)) => Value::Int(s.chars().count() as i64),
+                    Value::Bytes(b) => Value::Int(b.len() as i64),
                     _ => Value::Int(0),
                 })
             }
@@ -2277,9 +2280,11 @@ impl VM {
             3 => {
                 // HASH
                 use sha2::{Digest, Sha256};
-                let hash = crate::trace::hasher::hex_lower(&Sha256::digest(
-                    value_to_str_cow(arg, &self.strings).as_bytes(),
-                ));
+                let digest = match arg {
+                    Value::Bytes(b) => Sha256::digest(b.as_slice()),
+                    _ => Sha256::digest(value_to_str_cow(arg, &self.strings).as_bytes()),
+                };
+                let hash = crate::trace::hasher::hex_lower(&digest);
                 Ok(Value::String(StringRef::Owned(format!("sha256:{}", hash))))
             }
             4 => {
@@ -2481,6 +2486,19 @@ impl VM {
                             ))
                         } else {
                             Value::String(StringRef::Owned("".into()))
+                        }
+                    }
+                    Value::Bytes(b) => {
+                        let start = start.max(0) as usize;
+                        let end = if end <= 0 {
+                            b.len()
+                        } else {
+                            (end as usize).min(b.len())
+                        };
+                        if start < end {
+                            Value::Bytes(b[start..end].to_vec())
+                        } else {
+                            Value::Bytes(vec![])
                         }
                     }
                     _ => Value::Null,
@@ -2808,6 +2826,7 @@ impl VM {
                 Value::List(l) => l.is_empty(),
                 Value::Map(m) => m.is_empty(),
                 Value::String(StringRef::Owned(s)) => s.is_empty(),
+                Value::Bytes(b) => b.is_empty(),
                 _ => true,
             })), // ISEMPTY
             51 => {

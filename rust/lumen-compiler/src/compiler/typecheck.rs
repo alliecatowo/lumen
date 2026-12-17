@@ -1079,16 +1079,26 @@ impl<'a> TypeChecker<'a> {
         match stmt {
             Stmt::Let(ls) => {
                 let val_type = self.infer_expr(&ls.value);
-                if let Some(ref ann) = ls.ty {
+                let bound_type = if let Some(ref ann) = ls.ty {
                     let expected = resolve_type_expr(ann, self.symbols);
+                    let prev_errors = self.errors.len();
                     self.check_compat(&expected, &val_type, ls.span.line);
-                }
+                    if self.errors.len() == prev_errors
+                        && matches!(expected, Type::Union(_) | Type::Any)
+                    {
+                        expected
+                    } else {
+                        val_type
+                    }
+                } else {
+                    val_type
+                };
                 if let Some(ref pattern) = ls.pattern {
                     // Destructuring let — register all bound names from the pattern
-                    self.bind_let_pattern(pattern, &val_type, ls.span.line);
+                    self.bind_let_pattern(pattern, &bound_type, ls.span.line);
                 } else {
                     // `let` bindings are immutable; only `let mut` may be reassigned.
-                    self.bind(ls.name.clone(), val_type, ls.mutable);
+                    self.bind(ls.name.clone(), bound_type, ls.mutable);
                 }
             }
             Stmt::If(ifs) => {
@@ -1663,7 +1673,13 @@ impl<'a> TypeChecker<'a> {
                 name, type_expr, ..
             } => {
                 let expected = resolve_type_expr(type_expr, self.symbols);
-                self.check_compat(&expected, subject_type, line);
+                if !Self::types_overlap(subject_type, &expected) {
+                    self.errors.push(TypeError::Mismatch {
+                        expected: format!("{}", expected),
+                        actual: format!("{}", subject_type),
+                        line,
+                    });
+                }
                 self.bind(name.clone(), expected, true);
             }
             Pattern::Literal(_) => {}
@@ -1754,6 +1770,7 @@ impl<'a> TypeChecker<'a> {
                             Expr::IntLit(_, _) => Type::Int,
                             Expr::FloatLit(_, _) => Type::Float,
                             Expr::StringLit(_, _) | Expr::StringInterp(_, _) => Type::String,
+                            Expr::BytesLit(_, _) => Type::Bytes,
                             Expr::BoolLit(_, _) => Type::Bool,
                             Expr::NullLit(_) => Type::Null,
                             Expr::ListLit(_, _) => Type::List(Box::new(Type::Any)),
@@ -2265,6 +2282,7 @@ impl<'a> TypeChecker<'a> {
                 match ot {
                     Type::List(inner) => *inner,
                     Type::Map(_, v) => *v,
+                    Type::Bytes => Type::Int,
                     _ => Type::Any,
                 }
             }
@@ -2503,7 +2521,18 @@ impl<'a> TypeChecker<'a> {
                 // Validate that the target type exists
                 let is_known_type = matches!(
                     type_name.as_str(),
-                    "Int" | "Float" | "String" | "Bool" | "Bytes" | "Json" | "Null"
+                    "Int"
+                        | "Float"
+                        | "String"
+                        | "Bool"
+                        | "Bytes"
+                        | "Json"
+                        | "Null"
+                        | "List"
+                        | "Map"
+                        | "Set"
+                        | "Tuple"
+                        | "Result"
                 ) || self.symbols.types.contains_key(type_name)
                     || self.symbols.type_aliases.contains_key(type_name);
                 if !is_known_type && !self.allow_placeholders {
@@ -2612,9 +2641,11 @@ impl<'a> TypeChecker<'a> {
                 let subject_type = self.infer_expr(subject);
                 let mut covered_variants = Vec::new();
                 let mut has_catchall = false;
-                let mut result_type = Type::Any;
+                let mut result_type: Option<Type> = None;
+                let ret_ty = self.current_return_type.clone();
 
                 for arm in arms {
+                    self.push_scope();
                     self.bind_match_pattern(
                         &arm.pattern,
                         &subject_type,
@@ -2622,14 +2653,31 @@ impl<'a> TypeChecker<'a> {
                         &mut has_catchall,
                         arm.span.line,
                     );
-                    for s in &arm.body {
-                        self.check_stmt(s, None, false);
-                    }
-                    // Infer type from last expression in arm body
-                    if let Some(Stmt::Expr(es)) = arm.body.last() {
-                        result_type = self.infer_expr(&es.expr);
-                    } else if let Some(Stmt::Return(rs)) = arm.body.last() {
-                        result_type = self.infer_expr(&rs.value);
+                    let arm_ty = if let Some((last, init)) = arm.body.split_last() {
+                        for s in init {
+                            self.check_stmt(s, ret_ty.as_ref(), false);
+                        }
+                        match last {
+                            Stmt::Expr(es) => Some(self.infer_expr(&es.expr)),
+                            Stmt::Return(rs) => {
+                                let rt = self.infer_expr(&rs.value);
+                                if let Some(ref expected) = ret_ty {
+                                    self.check_compat(expected, &rt, rs.span.line);
+                                }
+                                None
+                            }
+                            other => {
+                                self.check_stmt(other, ret_ty.as_ref(), false);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    self.pop_scope();
+
+                    if let Some(ty) = arm_ty {
+                        result_type = Some(Self::unify_match_arm_type(result_type, ty));
                     }
                 }
 
@@ -2661,7 +2709,7 @@ impl<'a> TypeChecker<'a> {
                     check_int_match_exhaustiveness(arms, span.line, &mut self.errors);
                 }
 
-                result_type
+                result_type.unwrap_or(Type::Any)
             }
             Expr::BlockExpr(stmts, _) => {
                 for s in stmts {
@@ -3207,6 +3255,105 @@ impl<'a> TypeChecker<'a> {
 
         false
     }
+
+    /// Whether a value of type `subject` can possibly match a runtime type check
+    /// against `target` (used for `Pattern::TypeCheck` match arms).
+    ///
+    /// Unlike [`Self::compat`], overlap is checked across union members on either
+    /// side and does not widen `Int` to `Float` because runtime `OpCode::Is`
+    /// distinguishes `"Int"` and `"Float"`.
+    fn types_overlap(subject: &Type, target: &Type) -> bool {
+        if *subject == Type::Any
+            || *target == Type::Any
+            || type_contains_any(subject)
+            || type_contains_any(target)
+        {
+            return true;
+        }
+        if let Type::Union(members) = subject {
+            return members.iter().any(|m| Self::types_overlap(m, target));
+        }
+        if let Type::Union(members) = target {
+            return members.iter().any(|m| Self::types_overlap(subject, m));
+        }
+        if subject == target {
+            return true;
+        }
+        match (subject, target) {
+            (Type::List(a), Type::List(b)) | (Type::Set(a), Type::Set(b)) => {
+                Self::types_overlap(a, b)
+            }
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                Self::types_overlap(k1, k2) && Self::types_overlap(v1, v2)
+            }
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| Self::types_overlap(x, y))
+            }
+            (Type::Result(o1, e1), Type::Result(o2, e2)) => {
+                Self::types_overlap(o1, o2) && Self::types_overlap(e1, e2)
+            }
+            (Type::Fn(p1, r1), Type::Fn(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(x, y)| Self::types_overlap(x, y))
+                    && Self::types_overlap(r1, r2)
+            }
+            (Type::Record(n1), Type::TypeRef(n2, _))
+            | (Type::TypeRef(n1, _), Type::Record(n2))
+            | (Type::Enum(n1), Type::TypeRef(n2, _))
+            | (Type::TypeRef(n1, _), Type::Enum(n2)) => n1 == n2,
+            (Type::TypeRef(n1, a1), Type::TypeRef(n2, a2)) => {
+                n1 == n2
+                    && (a1.len() != a2.len()
+                        || a1
+                            .iter()
+                            .zip(a2.iter())
+                            .all(|(x, y)| Self::types_overlap(x, y)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify an arm's inferred expression type into the accumulated `MatchExpr`
+    /// result type, flattening unions and deduplicating members.
+    fn unify_match_arm_type(acc: Option<Type>, ty: Type) -> Type {
+        match acc {
+            None => ty,
+            Some(prev) if prev == ty => prev,
+            Some(Type::Any) => Type::Any,
+            Some(_) if ty == Type::Any => Type::Any,
+            Some(prev) => {
+                let mut members = match prev {
+                    Type::Union(ms) => ms,
+                    other => vec![other],
+                };
+                match ty {
+                    Type::Union(ms) => {
+                        for m in ms {
+                            if !members.contains(&m) {
+                                members.push(m);
+                            }
+                        }
+                    }
+                    other => {
+                        if !members.contains(&other) {
+                            members.push(other);
+                        }
+                    }
+                }
+                if members.len() == 1 {
+                    members.into_iter().next().unwrap_or(Type::Any)
+                } else {
+                    Type::Union(members)
+                }
+            }
+        }
+    }
 }
 
 fn parse_directive_bool(program: &Program, name: &str) -> Option<bool> {
@@ -3647,5 +3794,67 @@ mod tests {
         // The key assertion: it doesn't crash and doesn't produce a Record("ValidationError") type
         // without a definition in the symbol table
         let _ = err;
+    }
+
+    #[test]
+    fn test_union_typed_match_arms_overlap() {
+        typecheck_src(
+            "cell describe(v: Int | String | Null) -> String\n  match v\n    n: Int -> return to_string(n + 1)\n    s: String -> return s\n    u: Null -> return \"none\"\n  end\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_union_let_preserves_union_type_for_match() {
+        typecheck_src(
+            "cell main() -> String\n  let v: Int | String = 9\n  match v\n    n: Int -> return to_string(n)\n    s: String -> return s\n  end\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_typed_match_rejects_disjoint_and_int_float() {
+        let err = typecheck_src(
+            "cell bad(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend",
+        )
+        .unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| matches!(e, TypeError::Mismatch { expected, .. } if expected == "Bool")));
+
+        let err2 = typecheck_src(
+            "cell bad_float(v: Int) -> Int\n  match v\n    f: Float -> return 1\n    _ -> return 0\n  end\nend",
+        )
+        .unwrap_err();
+        assert!(err2
+            .iter()
+            .any(|e| matches!(e, TypeError::Mismatch { expected, .. } if expected == "Float")));
+    }
+
+    #[test]
+    fn test_match_expr_arm_scoping_no_leak() {
+        let err = typecheck_src(
+            "cell f(v: Int | String) -> Int\n  let r = match v\n    n: Int -> n + 1\n    s: String -> n\n  end\n  return r\nend",
+        )
+        .unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| matches!(e, TypeError::UndefinedVar { name, .. } if name == "n")));
+    }
+
+    #[test]
+    fn test_is_type_accepts_collection_and_result_names() {
+        typecheck_src(
+            "cell check(x: Any) -> Bool\n  let a = x is List\n  let b = x is Map\n  let c = x is Set\n  let d = x is Tuple\n  let e = x is Result\n  return a and b and c and d and e\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_bytes_const_inference_and_index_access() {
+        typecheck_src(
+            "const MAGIC = b\"4869\"\n\ncell first_byte() -> Int\n  let b: Bytes = MAGIC\n  return b[0]\nend",
+        )
+        .unwrap();
     }
 }

@@ -474,6 +474,8 @@ pub enum Constant {
     BigInt(BigInt),
     Float(f64),
     String(String),
+    /// Raw byte sequence literal (`b"..."`).
+    Bytes(Vec<u8>),
 }
 
 /// Type definition in LIR

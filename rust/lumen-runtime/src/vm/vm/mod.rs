@@ -559,6 +559,7 @@ impl VM {
             "Map" | "map" => matches!(val, Value::Map(_)),
             "Tuple" | "tuple" => matches!(val, Value::Tuple(_)),
             "Set" | "set" => matches!(val, Value::Set(_)),
+            "Bytes" | "bytes" => matches!(val, Value::Bytes(_)),
             "Any" | "any" => true,
             "Null" | "null" => matches!(val, Value::Null),
             _ => match val {
@@ -1857,6 +1858,7 @@ impl VM {
                         Constant::BigInt(v) => Value::BigInt(v.clone()),
                         Constant::Float(v) => Value::Float(*v),
                         Constant::String(v) => Value::String(StringRef::Owned(v.clone())),
+                        Constant::Bytes(v) => Value::Bytes(v.clone()),
                     };
                     self.registers[base + a] = val;
                 }
@@ -2026,6 +2028,18 @@ impl VM {
                                 .nth(effective as usize)
                                 .cloned()
                                 .unwrap_or(Value::Null)
+                        }
+                        (Value::Bytes(bs), Value::Int(i)) => {
+                            let ii = *i;
+                            let len = bs.len() as i64;
+                            let effective = if ii < 0 { ii + len } else { ii };
+                            if effective < 0 || effective >= len {
+                                return Err(VmError::Runtime(format!(
+                                    "index {} out of bounds for bytes of length {}",
+                                    ii, len
+                                )));
+                            }
+                            Value::Int(bs[effective as usize] as i64)
                         }
                         _ => Value::Null,
                     };
@@ -2466,7 +2480,31 @@ impl VM {
                 OpCode::Is => {
                     let val = &self.registers[base + b];
                     let type_str = value_to_str_cow(&self.registers[base + c], &self.strings);
-                    let matches = val.type_name_resolved(&self.strings) == type_str.as_ref();
+                    let target = type_str.as_ref();
+                    let matches = match target {
+                        "Any" => true,
+                        "Result" => {
+                            val.type_name_resolved(&self.strings) == "Result"
+                                || matches!(
+                                    val,
+                                    Value::Union(u)
+                                        if u.tag == self.tag_ok || u.tag == self.tag_err
+                                )
+                        }
+                        _ if val.type_name_resolved(&self.strings) == target => true,
+                        _ => match val {
+                            Value::Union(u) => self.strings.resolve(u.tag).is_some_and(|tag| {
+                                self.types.get(target).is_some_and(|rt| {
+                                    matches!(
+                                        &rt.kind,
+                                        RuntimeTypeKind::Enum(variants)
+                                            if variants.iter().any(|v| v.name == tag)
+                                    )
+                                })
+                            }),
+                            _ => false,
+                        },
+                    };
                     self.registers[base + a] = Value::Bool(matches);
                 }
                 OpCode::NullCo => {
@@ -2840,6 +2878,7 @@ impl VM {
                         "Map" => matches!(val, Value::Map(_)),
                         "Tuple" => matches!(val, Value::Tuple(_)),
                         "Set" => matches!(val, Value::Set(_)),
+                        "Bytes" => matches!(val, Value::Bytes(_)),
                         _ => match &val {
                             Value::Record(r) => r.type_name == type_name,
                             _ => false,
@@ -8022,5 +8061,531 @@ end
             .execute("main", vec![])
             .expect("2 calls within budget of 2 should succeed");
         assert_eq!(result, Value::String(StringRef::Owned("ok".into())));
+    }
+
+    #[test]
+    fn test_opcode_is_any_result_and_declared_enum() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![
+                LirType {
+                    kind: "enum".into(),
+                    name: "Color".into(),
+                    fields: vec![],
+                    variants: vec![
+                        LirVariant {
+                            name: "Red".into(),
+                            payload: None,
+                        },
+                        LirVariant {
+                            name: "Blue".into(),
+                            payload: None,
+                        },
+                    ],
+                },
+                LirType {
+                    kind: "enum".into(),
+                    name: "Shape".into(),
+                    fields: vec![],
+                    variants: vec![LirVariant {
+                        name: "Circle".into(),
+                        payload: Some("Float".into()),
+                    }],
+                },
+            ],
+            cells: vec![LirCell {
+                name: "check_is".into(),
+                params: vec![
+                    LirParam {
+                        name: "val".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    },
+                    LirParam {
+                        name: "ty".into(),
+                        ty: "String".into(),
+                        register: 1,
+                        variadic: false,
+                    },
+                ],
+                returns: Some("Bool".into()),
+                registers: 4,
+                constants: vec![],
+                instructions: vec![
+                    Instruction::abc(OpCode::Is, 2, 0, 1),
+                    Instruction::abc(OpCode::Return, 2, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+        let red_tag = vm.strings.intern("Red");
+        let circle_tag = vm.strings.intern("Circle");
+        let ok_val = Value::Union(UnionValue {
+            tag: vm.tag_ok,
+            payload: Arc::new(Value::Int(1)),
+        });
+        let err_val = Value::Union(UnionValue {
+            tag: vm.tag_err,
+            payload: Arc::new(Value::String(StringRef::Owned("bad".into()))),
+        });
+        let red_val = Value::Union(UnionValue {
+            tag: red_tag,
+            payload: Arc::new(Value::Null),
+        });
+        let circle_val = Value::Union(UnionValue {
+            tag: circle_tag,
+            payload: Arc::new(Value::Float(2.0)),
+        });
+
+        let check = |vm: &mut VM, val: Value, ty: &str| {
+            vm.execute(
+                "check_is",
+                vec![val, Value::String(StringRef::Owned(ty.into()))],
+            )
+            .expect("check_is should succeed")
+        };
+
+        // Any matches everything
+        assert_eq!(check(&mut vm, Value::Int(42), "Any"), Value::Bool(true));
+        assert_eq!(check(&mut vm, Value::Null, "Any"), Value::Bool(true));
+        assert_eq!(
+            check(&mut vm, Value::Bytes(vec![1]), "Any"),
+            Value::Bool(true)
+        );
+        assert_eq!(check(&mut vm, red_val.clone(), "Any"), Value::Bool(true));
+
+        // Result matches ok/err unions only
+        assert_eq!(check(&mut vm, ok_val, "Result"), Value::Bool(true));
+        assert_eq!(check(&mut vm, err_val, "Result"), Value::Bool(true));
+        assert_eq!(
+            check(&mut vm, red_val.clone(), "Result"),
+            Value::Bool(false)
+        );
+        assert_eq!(check(&mut vm, Value::Int(1), "Result"), Value::Bool(false));
+
+        // Declared enum type names match their variants
+        assert_eq!(check(&mut vm, red_val.clone(), "Color"), Value::Bool(true));
+        assert_eq!(check(&mut vm, red_val.clone(), "Red"), Value::Bool(true));
+        assert_eq!(check(&mut vm, red_val, "Shape"), Value::Bool(false));
+        assert_eq!(
+            check(&mut vm, circle_val.clone(), "Shape"),
+            Value::Bool(true)
+        );
+        assert_eq!(check(&mut vm, circle_val, "Color"), Value::Bool(false));
+        assert_eq!(check(&mut vm, Value::Int(1), "Color"), Value::Bool(false));
+
+        // Bytes matches Bytes
+        assert_eq!(
+            check(&mut vm, Value::Bytes(vec![0xFF]), "Bytes"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            check(
+                &mut vm,
+                Value::String(StringRef::Owned("a".into())),
+                "Bytes"
+            ),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn test_bytes_loadk_indexing_and_schema() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec!["Bytes".into()],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "load_bytes".into(),
+                    params: vec![],
+                    returns: Some("Bytes".into()),
+                    registers: 2,
+                    constants: vec![Constant::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "index_bytes".into(),
+                    params: vec![
+                        LirParam {
+                            name: "bs".into(),
+                            ty: "Bytes".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "idx".into(),
+                            ty: "Int".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Int".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                        Instruction::abc(OpCode::Return, 2, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "check_schema".into(),
+                    params: vec![LirParam {
+                        name: "val".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 2,
+                    constants: vec![Constant::Bool(true)],
+                    instructions: vec![
+                        Instruction::abx(OpCode::Schema, 0, 0),
+                        Instruction::abx(OpCode::LoadK, 1, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module.clone());
+
+        // LoadK with Constant::Bytes
+        let loaded = vm
+            .execute("load_bytes", vec![])
+            .expect("load_bytes should succeed");
+        assert_eq!(loaded, Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+
+        // Positive and negative indexing
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(0)])
+                .expect("index 0"),
+            Value::Int(0xDE)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(3)])
+                .expect("index 3"),
+            Value::Int(0xEF)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(-1)])
+                .expect("index -1"),
+            Value::Int(0xEF)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(-4)])
+                .expect("index -4"),
+            Value::Int(0xDE)
+        );
+
+        // Out-of-bounds indexing (use a fresh VM per error case because failed
+        // executes leave the errored frame on the stack).
+        for (input, idx, label) in [
+            (loaded.clone(), 4, "index 4 should fail"),
+            (loaded.clone(), -5, "index -5 should fail"),
+            (
+                Value::Bytes(vec![]),
+                0,
+                "index 0 on empty bytes should fail",
+            ),
+        ] {
+            let mut err_vm = VM::new();
+            err_vm.load(module.clone());
+            assert!(err_vm
+                .execute("index_bytes", vec![input, Value::Int(idx)])
+                .expect_err(label)
+                .message_contains("out of bounds"));
+        }
+
+        // Schema opcode + validate_schema
+        assert_eq!(
+            vm.execute("check_schema", vec![loaded.clone()])
+                .expect("Bytes schema should accept Bytes"),
+            Value::Bool(true)
+        );
+        let mut schema_err_vm = VM::new();
+        schema_err_vm.load(module);
+        assert!(schema_err_vm
+            .execute("check_schema", vec![Value::Int(1)])
+            .is_err());
+        assert!(vm.validate_schema(&loaded, "Bytes"));
+        assert!(vm.validate_schema(&loaded, "bytes"));
+        assert!(!vm.validate_schema(&Value::String(StringRef::Owned("hi".into())), "Bytes"));
+    }
+
+    #[test]
+    fn test_bytes_intrinsics_and_builtins() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "intrinsic_is_empty".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::IsEmpty as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "builtin_is_empty".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 1,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 4,
+                    constants: vec![Constant::String("is_empty".into())],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Call, 0, 1, 1),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_count".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Int".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::Count as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_slice".into(),
+                    params: vec![
+                        LirParam {
+                            name: "b".into(),
+                            ty: "Bytes".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "s".into(),
+                            ty: "Int".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "e".into(),
+                            ty: "Int".into(),
+                            register: 2,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Bytes".into()),
+                    registers: 6,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 3, IntrinsicId::Slice as u8, 0),
+                        Instruction::abc(OpCode::Return, 3, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_hash".into(),
+                    params: vec![LirParam {
+                        name: "v".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("String".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::Hash as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "builtin_hash".into(),
+                    params: vec![LirParam {
+                        name: "v".into(),
+                        ty: "Any".into(),
+                        register: 1,
+                        variadic: false,
+                    }],
+                    returns: Some("String".into()),
+                    registers: 4,
+                    constants: vec![Constant::String("hash".into())],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Call, 0, 1, 1),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+
+        let empty = Value::Bytes(vec![]);
+        let data = Value::Bytes(b"hello".to_vec());
+
+        // is_empty (both intrinsic id 50 and builtin)
+        assert_eq!(
+            vm.execute("intrinsic_is_empty", vec![empty.clone()])
+                .expect("intrinsic is_empty empty"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.execute("intrinsic_is_empty", vec![data.clone()])
+                .expect("intrinsic is_empty non-empty"),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            vm.execute("builtin_is_empty", vec![empty.clone()])
+                .expect("builtin is_empty empty"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.execute("builtin_is_empty", vec![data.clone()])
+                .expect("builtin is_empty non-empty"),
+            Value::Bool(false)
+        );
+
+        // count (intrinsic id 1)
+        assert_eq!(
+            vm.execute("intrinsic_count", vec![empty])
+                .expect("count empty"),
+            Value::Int(0)
+        );
+        assert_eq!(
+            vm.execute("intrinsic_count", vec![data.clone()])
+                .expect("count hello"),
+            Value::Int(5)
+        );
+
+        // slice (intrinsic id 23)
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(1), Value::Int(4)]
+            )
+            .expect("slice 1..4"),
+            Value::Bytes(b"ell".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(2), Value::Int(0)]
+            )
+            .expect("slice 2..end"),
+            Value::Bytes(b"llo".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(-2), Value::Int(2)]
+            )
+            .expect("slice clamped negative start"),
+            Value::Bytes(b"he".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(3), Value::Int(99)]
+            )
+            .expect("slice clamped end"),
+            Value::Bytes(b"lo".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(4), Value::Int(2)]
+            )
+            .expect("slice start >= end"),
+            Value::Bytes(vec![])
+        );
+
+        // hash (intrinsic id 3 and builtin) — distinct same-length byte arrays produce distinct hashes
+        let h_a = vm
+            .execute("intrinsic_hash", vec![Value::Bytes(vec![1, 2, 3])])
+            .expect("hash [1,2,3]");
+        let h_b = vm
+            .execute("intrinsic_hash", vec![Value::Bytes(vec![4, 5, 6])])
+            .expect("hash [4,5,6]");
+        assert_ne!(h_a, h_b);
+
+        let h_bytes_hello = vm
+            .execute("intrinsic_hash", vec![data])
+            .expect("hash b\"hello\"");
+        let h_str_hello = vm
+            .execute(
+                "intrinsic_hash",
+                vec![Value::String(StringRef::Owned("hello".into()))],
+            )
+            .expect("hash \"hello\"");
+        assert_eq!(h_bytes_hello, h_str_hello);
+
+        let h_builtin_a = vm
+            .execute("builtin_hash", vec![Value::Bytes(vec![1, 2, 3])])
+            .expect("builtin hash [1,2,3]");
+        let h_builtin_b = vm
+            .execute("builtin_hash", vec![Value::Bytes(vec![4, 5, 6])])
+            .expect("builtin hash [4,5,6]");
+        assert_eq!(h_builtin_a, h_a);
+        assert_eq!(h_builtin_b, h_b);
     }
 }

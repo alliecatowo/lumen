@@ -520,6 +520,155 @@ end
     );
 }
 
+#[test]
+fn types_union_typed_match_and_type_narrowing_execute() {
+    // Promoted from L1 (docs/reference/types.md:85-91 & SPEC.md §7.1):
+    // Typed match arms on unions (`n: Int`, `s: String`, `c: Color`, `p: Point`,
+    // `xs: list[Int]`, `b: Bytes`, `n: Null`) and union-annotated `let` bindings
+    // compile cleanly and execute accurately in both `--no-jit` and JIT modes.
+    let tmp = TempDir::new("conf-types-union-match");
+    let ok_file = write_fixture(
+        tmp.path(),
+        "union_typed_match.lm.md",
+        r#"```lumen
+record Point
+  x: Int
+end
+
+enum Color
+  Red
+  Blue
+end
+
+type Num = Int | Float
+
+cell describe(v: Int | String | Point | Color | list[Int] | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "int:{n}"
+    s: String -> return "str:{s}"
+    p: Point -> return "pt:{p.x}"
+    c: Color -> return "color:{c is Color}"
+    xs: list[Int] -> return "list:{length(xs)}"
+    b: Bytes -> return "bytes:{length(b)}"
+  end
+end
+
+cell classify_num(x: Num | String) -> String
+  match x
+    n: Num -> return "num"
+    s: String -> return "str:{s}"
+  end
+end
+
+cell main() -> String
+  let a: Int | String = 9
+  let from_let = match a
+    n: Int -> "i:{n}"
+    s: String -> "s:{s}"
+  end
+  let parts = [
+    describe(null),
+    describe(42),
+    describe("hi"),
+    describe(Point(x: 7)),
+    describe(Red),
+    describe([1, 2, 3]),
+    describe(b"4869"),
+    classify_num(3),
+    classify_num("ok"),
+    from_let
+  ]
+  return join(parts, "|")
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(
+        &ok_file,
+        tmp.path(),
+        &["null|int:42|str:hi|pt:7|color:true|list:3|bytes:2|num|str:ok|i:9"],
+    );
+
+    // Impossible typed match arms must still be rejected at compile time.
+    let bad_cases: &[(&str, &str)] = &[
+        (
+            "disjoint_union_arm.lm",
+            "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n",
+        ),
+        (
+            "int_vs_float_arm.lm",
+            "cell f(v: Int) -> Int\n  match v\n    x: Float -> return 1\n    _ -> return 0\n  end\nend\n",
+        ),
+        (
+            "match_expr_arm_scope_no_leak.lm",
+            "cell f(v: Int | String) -> Int\n  let _x = match v\n    n: Int -> n\n    _ -> 0\n  end\n  return n\nend\n",
+        ),
+    ];
+    for (name, src) in bad_cases {
+        let f = write_fixture(tmp.path(), name, src);
+        let (ok, stdout, stderr) = check_file(&f, tmp.path());
+        assert!(
+            !ok,
+            "{name} must fail check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn types_bytes_literals_indexing_equality_and_intrinsics_execute() {
+    // Promoted from L4 (SPEC.md §2.4 & docs/reference/types.md:13):
+    // `b"4869"` lowers to real `Constant::Bytes([0x48, 0x69])` -> `Value::Bytes`
+    // with proper `type_of`, `length`, equality, indexing, truthiness, `is_empty`,
+    // `slice`, `hash`, `bytes_to_ascii`, and `comptime` folding (JIT off & on).
+    let tmp = TempDir::new("conf-types-bytes-lit");
+    let ok_file = write_fixture(
+        tmp.path(),
+        "bytes_lit.lm.md",
+        r#"```lumen
+const MAGIC = b"4869"
+
+cell main() -> String
+  let raw: Bytes = b"4869"
+  let empty = b""
+  let ct = comptime
+    b"4869"
+  end
+  let eq_same = raw == MAGIC and raw == ct
+  let neq_diff = raw != b"486a"
+  let h_diff = hash(b"4869") != hash(b"486a")
+  let sub = bytes_slice(raw, 0, 1)
+  return "{type_of(raw)}:{length(raw)}:{count(raw)}:{raw is Bytes}:{raw[0]}:{raw[-1]}:{eq_same}:{neq_diff}:{h_diff}:{is_empty(empty)}:{is_empty(raw)}:{bytes_to_ascii(raw)}:{length(sub)}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(
+        &ok_file,
+        tmp.path(),
+        &["Bytes:2:2:true:72:105:true:true:true:true:false:Hi:1"],
+    );
+
+    // Out-of-bounds indexing on Bytes fails cleanly at runtime (JIT off & on).
+    let oob_file = write_fixture(
+        tmp.path(),
+        "bytes_oob.lm",
+        "cell main() -> Int\n  let b = b\"4869\"\n  return b[5]\nend\n",
+    );
+    for no_jit in [true, false] {
+        let (ok, stdout, stderr) = run_file(&oob_file, tmp.path(), no_jit);
+        assert!(
+            !ok,
+            "OOB bytes index must fail at runtime (no_jit={no_jit})"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("out of bounds"),
+            "expected out of bounds error (no_jit={no_jit}), got:\n{combined}"
+        );
+    }
+}
+
 // ============================================================================
 // 2. EFFECTS
 // ============================================================================
@@ -3007,38 +3156,6 @@ end
 // the conformant behavior and move it into the domain section above.
 
 #[test]
-fn known_drift_union_typed_match_rejected_in_typechecker() {
-    // Documented in docs/reference/types.md:85-91 & SPEC.md §7.1:
-    // `match v` on `v: Int | String` with `n: Int` / `s: String` currently fails
-    // because `typecheck.rs` checks `check_compat(&expected, subject_type)` backwards.
-    let tmp = TempDir::new("conf-drift-union-match");
-    let file = write_fixture(
-        tmp.path(),
-        "union_match.lm.md",
-        r#"```lumen
-cell describe(v: Int | String) -> String
-  match v
-    n: Int -> return "int:{n}"
-    s: String -> return "str:{s}"
-  end
-end
-```
-"#,
-    );
-
-    let (ok, stdout, stderr) = check_file(&file, tmp.path());
-    assert!(
-        !ok,
-        "expected known baseline drift (if fixed, promote this test to section 1)"
-    );
-    let combined = format!("{stdout}\n{stderr}");
-    assert!(
-        combined.contains("expected Int, got Int | String"),
-        "unexpected diagnostic:\n{combined}"
-    );
-}
-
-#[test]
 fn known_drift_named_enum_variant_payload_evaluates_to_null() {
     // Documented in docs/reference/types.md:148-151 & declarations.md:76-96:
     // Named-field enum variants compile but match destructuring returns `null`.
@@ -3106,25 +3223,4 @@ end
         combined.contains("unhandled effect: database.query"),
         "unexpected diagnostic:\n{combined}"
     );
-}
-
-#[test]
-fn known_drift_bytes_literal_lowers_to_hex_string() {
-    // Documented in SPEC.md §2.4 & docs/reference/types.md:13:
-    // `b"4869"` is lexed as 2 bytes `[0x48, 0x69]`, but `lower.rs` currently
-    // lowers `Expr::BytesLit` to `Constant::String("4869")` (type String, len 4).
-    let tmp = TempDir::new("conf-drift-bytes-lit");
-    let file = write_fixture(
-        tmp.path(),
-        "bytes_lit.lm.md",
-        r#"```lumen
-cell main() -> String
-  let raw: Bytes = b"4869"
-  return "{type_of(raw)}:{length(raw)}"
-end
-```
-"#,
-    );
-
-    assert_check_and_run_contains(&file, tmp.path(), &["String:4"]);
 }

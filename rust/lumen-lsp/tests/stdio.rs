@@ -553,5 +553,44 @@ end
         "pub const / pub effect / pub trait should produce 0 LSP diagnostics, got: {pub_diags:?}"
     );
 
+    // 5. Union typed match (L1) & Bytes literals (L4) parity in LSP.
+    let union_bytes_ok = r#"enum Color
+  Red
+  Blue
+end
+
+cell describe(v: Int | String | Color | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "i:{n}"
+    s: String -> return "s:{s}"
+    c: Color -> return "c:{c is Color}"
+    b: Bytes -> return "b:{b[0]}"
+  end
+end
+
+cell main() -> String
+  let raw: Bytes = b"4869"
+  return describe(raw)
+end
+"#;
+    let ub_diags = open_and_wait_diags(&mut c, "file:///union_bytes_ok.lm", union_bytes_ok);
+    assert!(
+        ub_diags.is_empty(),
+        "valid union typed match + bytes literal should produce 0 LSP diagnostics, got: {ub_diags:?}"
+    );
+
+    let disjoint_arm = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
+    let disjoint_diags = open_and_wait_diags(&mut c, "file:///union_disjoint_err.lm", disjoint_arm);
+    let disjoint_joined: String = disjoint_diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !disjoint_diags.is_empty() && disjoint_joined.contains("Bool"),
+        "impossible union typed match arm must produce LSP diagnostic, got: {disjoint_diags:?}"
+    );
+
     c.assert_alive();
 }

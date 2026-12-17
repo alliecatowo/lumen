@@ -154,6 +154,7 @@ impl Value {
             Value::Float(f) => *f != 0.0,
             Value::String(StringRef::Owned(s)) => !s.is_empty(),
             Value::String(StringRef::Interned(_)) => true,
+            Value::Bytes(b) => !b.is_empty(),
             Value::List(l) => !l.is_empty(),
             Value::Tuple(t) => !t.is_empty(),
             Value::Set(s) => !s.is_empty(),
@@ -493,6 +494,7 @@ impl PartialEq for Value {
             // Cross representation string equality requires StringTable resolution (handled in VM).
             (Value::String(StringRef::Owned(_)), Value::String(StringRef::Interned(_))) => false,
             (Value::String(StringRef::Interned(_)), Value::String(StringRef::Owned(_))) => false,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::List(a), Value::List(b)) => **a == **b,
@@ -546,6 +548,7 @@ pub fn values_equal(a: &Value, b: &Value, strings: &StringTable) -> bool {
             };
             left == right
         }
+        (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::Int(x), Value::Float(y)) => (*x as f64) == *y,
         (Value::Float(x), Value::Int(y)) => *x == (*y as f64),
         (Value::List(x), Value::List(y)) => {
@@ -838,6 +841,10 @@ mod tests {
         // String
         assert!(!Value::String(StringRef::Owned("".into())).is_truthy());
         assert!(Value::String(StringRef::Owned("hello".into())).is_truthy());
+        // Bytes
+        assert!(!Value::Bytes(vec![]).is_truthy());
+        assert!(Value::Bytes(vec![0]).is_truthy());
+        assert!(Value::Bytes(b"hi".to_vec()).is_truthy());
         // List
         assert!(!Value::new_list(vec![]).is_truthy());
         assert!(Value::new_list(vec![Value::Null]).is_truthy());
@@ -1002,5 +1009,37 @@ mod tests {
             (Value::Int(a), Value::Int(b)) => assert_eq!(a, b),
             _ => panic!("clone changed variant"),
         }
+    }
+
+    #[test]
+    fn test_bytes_equality_and_values_equal() {
+        let table = StringTable::new();
+        let empty_a = Value::Bytes(vec![]);
+        let empty_b = Value::Bytes(vec![]);
+        let b1 = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let b2 = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let b3 = Value::Bytes(vec![0xDE, 0xAD, 0x00, 0x00]);
+        let s = Value::String(StringRef::Owned("hi".into()));
+        let b_hi = Value::Bytes(b"hi".to_vec());
+
+        // PartialEq
+        assert_eq!(empty_a, empty_b);
+        assert_eq!(b1, b2);
+        assert_ne!(b1, b3);
+        assert_ne!(empty_a, b1);
+        assert_ne!(b_hi, s);
+
+        // values_equal direct
+        assert!(values_equal(&empty_a, &empty_b, &table));
+        assert!(values_equal(&b1, &b2, &table));
+        assert!(!values_equal(&b1, &b3, &table));
+        assert!(!values_equal(&b_hi, &s, &table));
+
+        // values_equal nested in List
+        let list_a = Value::new_list(vec![b1]);
+        let list_b = Value::new_list(vec![b2]);
+        let list_c = Value::new_list(vec![b3]);
+        assert!(values_equal(&list_a, &list_b, &table));
+        assert!(!values_equal(&list_a, &list_c, &table));
     }
 }

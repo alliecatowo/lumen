@@ -622,4 +622,41 @@ end
             pub_res.to_json()
         );
     }
+
+    #[test]
+    fn wasm_parity_union_typed_match_and_bytes_literals() {
+        let valid = r#"enum Color
+  Red
+  Blue
+end
+cell describe(v: Int | String | Color | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "i:{n}"
+    s: String -> return "s:{s}"
+    c: Color -> return "c:{c is Color}"
+    b: Bytes -> return "b:{length(b)}:{b[0]}:{b == b"4869"}"
+  end
+end
+cell main() -> String
+  return describe(null) + "|" + describe(7) + "|" + describe("x") + "|" + describe(Red) + "|" + describe(b"4869")
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L1+L4 valid program must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("null|i:7|s:x|c:true|b:2:72:true"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let disjoint = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
+        let chk = check(disjoint);
+        assert!(chk.is_err(), "impossible union match arm must fail check in WASM");
+        assert!(
+            chk.to_json().contains("Bool"),
+            "unexpected WASM diagnostic: {}",
+            chk.to_json()
+        );
+    }
 }

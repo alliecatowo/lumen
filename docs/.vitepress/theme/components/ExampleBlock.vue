@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, useId } from 'vue';
 import { openInPlayground } from '../playground-state';
 
 const props = defineProps<{
@@ -9,6 +9,7 @@ const props = defineProps<{
 
 const isOpen = ref(props.initialOpen ?? false);
 const container = ref<HTMLElement | null>(null);
+const contentId = `example-content-${useId()}`;
 
 function tryItOut() {
   const code = container.value?.querySelector('pre code')?.textContent;
@@ -20,23 +21,51 @@ function tryItOut() {
 
 <template>
   <div ref="container" class="example-block" :class="{ 'is-open': isOpen }">
-    <div class="example-header" @click="isOpen = !isOpen">
-      <div class="example-title">
-        <svg :class="{ 'is-rotated': isOpen }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
-          <polyline points="9 18 15 12 9 6"/>
+    <div class="example-header">
+      <button
+        type="button"
+        class="example-toggle"
+        :aria-expanded="isOpen"
+        :aria-controls="contentId"
+        @click="isOpen = !isOpen"
+      >
+        <svg
+          :class="{ 'is-rotated': isOpen }"
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          width="14"
+          height="14"
+        >
+          <polyline points="9 18 15 12 9 6" />
         </svg>
-        {{ title }}
-      </div>
+        <span class="example-title-text">{{ title }}</span>
+      </button>
       <div class="example-actions">
-        <button class="try-button" @click.stop="tryItOut">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12">
-            <polygon points="5 3 19 12 5 21 5 3"/>
+        <button
+          type="button"
+          class="try-button"
+          :aria-label="`Try it Out: ${title}`"
+          @click="tryItOut"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            width="12"
+            height="12"
+          >
+            <polygon points="5 3 19 12 5 21 5 3" />
           </svg>
           Try it Out
         </button>
       </div>
     </div>
-    <div v-show="isOpen" class="example-content">
+    <div :id="contentId" v-show="isOpen" class="example-content">
       <slot />
     </div>
   </div>
@@ -50,66 +79,95 @@ function tryItOut() {
   max-width: 1400px;
   overflow: hidden;
   background: var(--vp-c-bg-soft);
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: border-color 0.3s cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .example-block.is-open {
-  border-color: rgba(255, 79, 163, 0.3);
-  box-shadow: 0 10px 30px -10px rgba(255, 79, 163, 0.15);
+  border-color: var(--lumen-try-btn-border);
+  box-shadow: 0 10px 30px -10px rgba(194, 24, 106, 0.14);
 }
 
 .example-header {
-  padding: 12px 16px;
+  padding: 6px 12px 6px 8px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  cursor: pointer;
-  user-select: none;
+  gap: 12px;
 }
 
-.example-header:hover {
-  background: rgba(255, 79, 163, 0.05);
-}
-
-.example-title {
+.example-toggle {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
   font-size: 14px;
   font-weight: 600;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 10px;
   color: var(--vp-c-text-1);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease;
 }
 
-.example-title svg {
+.example-toggle:hover {
+  background: var(--vp-c-brand-soft);
+}
+
+.example-toggle:focus-visible,
+.try-button:focus-visible {
+  outline: 2px solid var(--lumen-focus-ring);
+  outline-offset: 2px;
+}
+
+.example-title-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.example-toggle svg {
+  flex-shrink: 0;
   transition: transform 0.2s ease;
-  color: var(--vp-c-text-3);
+  color: var(--lumen-muted-text);
 }
 
-.example-title svg.is-rotated {
+.example-toggle svg.is-rotated {
   transform: rotate(90deg);
   color: var(--vp-c-brand-1);
+}
+
+.example-actions {
+  flex-shrink: 0;
 }
 
 .try-button {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  background: rgba(255, 79, 163, 0.1);
-  color: var(--vp-c-brand-1);
-  border: 1px solid rgba(255, 79, 163, 0.2);
+  padding: 6px 10px;
+  min-height: 30px;
+  background: var(--lumen-try-btn-bg);
+  color: var(--lumen-try-btn-text);
+  border: 1px solid var(--lumen-try-btn-border);
   border-radius: 6px;
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.02em;
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease,
+    transform 0.2s ease;
 }
 
 .try-button:hover {
-  background: var(--vp-c-brand-1);
-  color: white;
+  background: var(--play-button-bg);
+  border-color: var(--play-button-bg);
+  color: var(--play-button-text);
   transform: translateY(-1px);
 }
 

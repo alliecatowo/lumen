@@ -9,6 +9,7 @@ import {
   initLumenWasm,
   inspectSnippet,
   markWasmNeedsReload,
+  reloadLumenWasm,
   runSnippet,
   type InspectInfo,
   type WasmApi,
@@ -46,9 +47,13 @@ function getToolbar(block: HTMLElement): HTMLElement {
   return toolbar;
 }
 
-function showOutput(block: HTMLElement, content: string, isError: boolean) {
+function clearOutput(block: HTMLElement) {
   const existing = block.querySelector(":scope > .lumen-inline-output");
   if (existing) existing.remove();
+}
+
+function showOutput(block: HTMLElement, content: string, isError: boolean) {
+  clearOutput(block);
 
   const wrapper = document.createElement("div");
   wrapper.className = `lumen-inline-output ${isError ? "error" : "success"}`;
@@ -156,17 +161,152 @@ function makeBadge(text: string, variant: string, title?: string): HTMLSpanEleme
   return span;
 }
 
-function renderLoadingToolbar(block: HTMLElement) {
+function makeToolbarNote(text: string): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.className = "lumen-toolbar-note";
+  span.textContent = text;
+  return span;
+}
+
+function makeThrownInspectInfo(reason: string): InspectInfo {
+  return {
+    kind: "non_runnable",
+    mode: "none",
+    compiles: false,
+    has_explicit_main: false,
+    has_top_level_script: false,
+    default_entry: null,
+    entry_cells: [],
+    cells: [],
+    types: [],
+    tools: [],
+    imports: [],
+    reason,
+    thrown: true,
+  };
+}
+
+function isInsideLocalExample(block: HTMLElement): boolean {
+  return (
+    Boolean(block.closest(".example-block")) &&
+    Boolean(document.querySelector(".wasm-playground"))
+  );
+}
+
+function makeRetryButton(block: HTMLElement, code: string): HTMLButtonElement {
+  const retryBtn = makeButton(
+    "Retry",
+    "primary",
+    async () => {
+      if (retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Retrying…";
+
+      // Immediately replace stale error badge/note and clear stale output/entry before reloading.
+      const meta = block.querySelector(
+        ":scope > .lumen-code-toolbar > .lumen-toolbar-meta",
+      );
+      if (meta) {
+        meta.replaceChildren(makeBadge("Retrying…", "loading"));
+      }
+      clearOutput(block);
+      delete block.dataset.lumenEntry;
+      block.dataset.lumenStatus = "retrying";
+
+      try {
+        const reloaded = await reloadLumenWasm();
+        api.value = reloaded;
+
+        let freshInfo: InspectInfo;
+        try {
+          freshInfo = inspectSnippet(reloaded, code);
+        } catch (err) {
+          markWasmNeedsReload();
+          freshInfo = makeThrownInspectInfo(formatThrownWasmError("inspect", err));
+        }
+
+        processedBlocks.set(block, code);
+        renderInspectedToolbar(block, code, freshInfo);
+      } catch (err) {
+        markWasmNeedsReload();
+        processedBlocks.set(block, code);
+        renderInspectedToolbar(
+          block,
+          code,
+          makeThrownInspectInfo(formatThrownWasmError("inspect", err)),
+        );
+      }
+    },
+    "Reload WASM runtime and re-inspect this snippet",
+  );
+  return retryBtn;
+}
+
+function renderLoadingToolbar(block: HTMLElement, code: string) {
   block.dataset.lumenStatus = wasmFailed.value ? "unavailable" : "loading";
   delete block.dataset.lumenEntry;
 
   const toolbar = getToolbar(block);
-  toolbar.replaceChildren(
+  if (!wasmFailed.value) {
+    toolbar.replaceChildren(makeBadge("Checking…", "loading"));
+    return;
+  }
+
+  const left = document.createElement("div");
+  left.className = "lumen-toolbar-meta";
+  left.appendChild(
     makeBadge(
-      wasmFailed.value ? "WASM unavailable" : "Checking…",
-      wasmFailed.value ? "muted" : "loading",
+      "WASM unavailable",
+      "muted",
+      "WebAssembly runtime failed to load — click Retry to reload",
     ),
   );
+
+  const right = document.createElement("div");
+  right.className = "lumen-toolbar-actions";
+
+  const retryBtn = makeButton(
+    "Retry",
+    "primary",
+    async () => {
+      if (retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Retrying…";
+      left.replaceChildren(makeBadge("Retrying…", "loading"));
+      clearOutput(block);
+      delete block.dataset.lumenEntry;
+      block.dataset.lumenStatus = "retrying";
+      wasmFailed.value = false;
+
+      try {
+        const reloaded = await reloadLumenWasm();
+        api.value = reloaded;
+        block.dataset.lumenStatus = "loading";
+        scanCodeBlocks();
+      } catch (err) {
+        console.warn("WASM reload failed:", err);
+        wasmFailed.value = true;
+        api.value = null;
+        block.dataset.lumenStatus = "unavailable";
+        renderLoadingToolbar(block, code);
+      }
+    },
+    "Reload WebAssembly runtime",
+  );
+  right.appendChild(retryBtn);
+
+  if (!isInsideLocalExample(block)) {
+    right.appendChild(
+      makeButton(
+        "Playground",
+        "ghost",
+        () => openPlaygroundFromBlock(code, null),
+        "Open this snippet in the Lumen Playground",
+      ),
+    );
+  }
+
+  toolbar.replaceChildren(left, right);
 }
 
 function openPlaygroundFromBlock(code: string, entry: string | null) {
@@ -189,6 +329,9 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
   } else {
     delete block.dataset.lumenEntry;
   }
+  if (!info.thrown) {
+    clearOutput(block);
+  }
 
   const toolbar = getToolbar(block);
   const left = document.createElement("div");
@@ -197,9 +340,7 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
   const right = document.createElement("div");
   right.className = "lumen-toolbar-actions";
 
-  const insideLocalExample =
-    Boolean(block.closest(".example-block")) &&
-    Boolean(document.querySelector(".wasm-playground"));
+  const insideLocalExample = isInsideLocalExample(block);
 
   if (info.kind === "runnable") {
     let badgeText = "Runnable";
@@ -295,14 +436,30 @@ function renderInspectedToolbar(block: HTMLElement, code: string, info: InspectI
         );
       }),
     );
+  } else if (info.thrown) {
+    left.appendChild(
+      makeBadge(
+        "Runtime error",
+        "runtime-error",
+        info.reason ?? "WASM runtime error during inspect — click Retry to reload",
+      ),
+    );
+    left.appendChild(
+      makeToolbarNote("WASM inspect failed — click Retry to reload"),
+    );
+    right.appendChild(makeRetryButton(block, code));
+    showOutput(
+      block,
+      info.reason ??
+        "WASM runtime error during inspect. Click Retry to reload the runtime.",
+      true,
+    );
   } else {
     left.appendChild(
       makeBadge(
-        info.thrown ? "Runtime error" : "Illustrative",
+        "Illustrative",
         "non-runnable",
-        info.thrown
-          ? info.reason ?? "WASM runtime error during inspect — click Check to retry"
-          : "Illustrative or incomplete snippet — cannot run standalone",
+        "Illustrative or incomplete snippet — cannot run standalone",
       ),
     );
     right.appendChild(makeCheckButton(block, code, info, "illustrative"));
@@ -363,15 +520,18 @@ function scanCodeBlocks() {
       }
       processedBlocks.set(block, code);
       if (!hasToolbar) {
-        renderLoadingToolbar(block);
+        renderLoadingToolbar(block, code);
       }
       pending.push({ block, code });
     } else {
+      if (status === "retrying") {
+        continue;
+      }
       if (prevCode === code && hasToolbar && status === expectedInitialStatus) {
         continue;
       }
       processedBlocks.set(block, code);
-      renderLoadingToolbar(block);
+      renderLoadingToolbar(block, code);
     }
   }
 
@@ -387,6 +547,19 @@ function scanCodeBlocks() {
 
   const processChunk = async () => {
     if (generation !== scanGeneration || !api.value) return;
+    try {
+      const activeApi = await ensureLumenWasm(api.value);
+      if (generation !== scanGeneration) return;
+      api.value = activeApi;
+    } catch (reloadErr) {
+      console.warn("Failed to ensure WASM runtime:", reloadErr);
+      if (generation !== scanGeneration) return;
+      wasmFailed.value = true;
+      api.value = null;
+      scanCodeBlocks();
+      return;
+    }
+
     const end = Math.min(index + CHUNK_SIZE, pending.length);
     for (; index < end; index++) {
       if (generation !== scanGeneration || !api.value) return;
@@ -398,28 +571,17 @@ function scanCodeBlocks() {
         info = inspectSnippet(api.value, code);
       } catch (err) {
         markWasmNeedsReload();
-        info = {
-          kind: "non_runnable",
-          mode: "none",
-          compiles: false,
-          has_explicit_main: false,
-          has_top_level_script: false,
-          default_entry: null,
-          entry_cells: [],
-          cells: [],
-          types: [],
-          tools: [],
-          imports: [],
-          reason: formatThrownWasmError("inspect", err),
-          thrown: true,
-        };
+        info = makeThrownInspectInfo(formatThrownWasmError("inspect", err));
       }
 
       renderInspectedToolbar(block, code, info);
 
       if (info.thrown) {
         consecutiveFaults += 1;
-        if (consecutiveFaults <= MAX_CONSECUTIVE_RELOADS) {
+        if (
+          index + 1 < pending.length &&
+          consecutiveFaults <= MAX_CONSECUTIVE_RELOADS
+        ) {
           try {
             const reloaded = await ensureLumenWasm(api.value);
             if (generation !== scanGeneration) return;

@@ -2540,7 +2540,10 @@ impl<'a> TypeChecker<'a> {
                     }
                 } else {
                     // Not a result type — handler is unused, just return expr type
+                    self.push_scope();
+                    self.bind(error_binding.clone(), Type::Any, true);
                     self.infer_expr(handler);
+                    self.pop_scope();
                     t
                 }
             }
@@ -2723,8 +2726,8 @@ impl<'a> TypeChecker<'a> {
                 kind,
                 span: _,
             } => {
-                // Save locals snapshot — comprehension variables must not leak
-                let saved_locals = self.locals.clone();
+                // Scope comprehension variables so neither types nor mutability flags leak
+                self.push_scope();
 
                 let iter_type = self.infer_expr(iter);
                 let elem_type = match &iter_type {
@@ -2732,7 +2735,7 @@ impl<'a> TypeChecker<'a> {
                     Type::Set(inner) => *inner.clone(),
                     _ => Type::Any,
                 };
-                self.locals.insert(var.clone(), elem_type);
+                self.bind(var.clone(), elem_type, false);
                 // Register bindings for extra for-clauses
                 for clause in extra_clauses {
                     let clause_iter_type = self.infer_expr(&clause.iter);
@@ -2741,7 +2744,7 @@ impl<'a> TypeChecker<'a> {
                         Type::Set(inner) => *inner.clone(),
                         _ => Type::Any,
                     };
-                    self.locals.insert(clause.var.clone(), clause_elem_type);
+                    self.bind(clause.var.clone(), clause_elem_type, false);
                 }
                 if let Some(ref cond) = condition {
                     let ct = self.infer_expr(cond);
@@ -2749,8 +2752,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 let body_type = self.infer_expr(body);
 
-                // Restore locals — comprehension variables don't leak to outer scope
-                self.locals = saved_locals;
+                self.pop_scope();
 
                 match kind {
                     ComprehensionKind::List => Type::List(Box::new(body_type)),
@@ -2818,15 +2820,22 @@ impl<'a> TypeChecker<'a> {
                 result_type.unwrap_or(Type::Any)
             }
             Expr::BlockExpr(stmts, _) => {
-                for s in stmts {
-                    self.check_stmt(s, None, false);
-                }
-                // Infer type from last expression in block
-                if let Some(Stmt::Expr(es)) = stmts.last() {
-                    self.infer_expr(&es.expr)
+                self.push_scope();
+                let result_ty = if let Some((last, init)) = stmts.split_last() {
+                    for s in init {
+                        self.check_stmt(s, None, false);
+                    }
+                    if let Stmt::Expr(es) = last {
+                        self.infer_expr(&es.expr)
+                    } else {
+                        self.check_stmt(last, None, false);
+                        Type::Any
+                    }
                 } else {
                     Type::Any
-                }
+                };
+                self.pop_scope();
+                result_ty
             }
             Expr::WhenExpr {
                 arms, else_body, ..

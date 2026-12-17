@@ -65,7 +65,7 @@ record Product
 end
 
 cell total(products: list[Product]) -> Float
-  let sum = 0.0
+  let mut sum = 0.0
   for p in products
     sum += p.price
   end

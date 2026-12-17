@@ -100,11 +100,7 @@ impl VM {
                 let config = self.process_configs.get(owner);
                 if let Some(source) = config.and_then(|c| c.get("source")).map(|v| v.as_string()) {
                     // Source-based eval: compile and execute
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
-                    let cell_name = format!("__eval_{}", now);
+                    let cell_name = format!("__eval_{}", uuid::Uuid::new_v4().simple());
                     let wrapped_src =
                         format!("cell {}(input) -> Any\n  {}\nend", cell_name, source);
 

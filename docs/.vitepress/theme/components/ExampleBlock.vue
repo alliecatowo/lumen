@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import { loadIntoPlayground } from '../playground-state';
+import { openInPlayground } from '../playground-state';
 
 const props = defineProps<{
   title: string;
@@ -11,9 +11,9 @@ const isOpen = ref(props.initialOpen ?? false);
 const container = ref<HTMLElement | null>(null);
 
 function tryItOut() {
-  const code = container.value?.querySelector('code')?.textContent;
+  const code = container.value?.querySelector('pre code')?.textContent;
   if (code) {
-    loadIntoPlayground(code);
+    openInPlayground({ source: code, title: props.title });
   }
 }
 </script>

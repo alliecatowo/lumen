@@ -2713,23 +2713,6 @@ cell main() -> Float
   return distance(a, b)
 end
 ```"#;
-        let check_a = check(sidebar_records);
-        assert!(
-            check_a.is_ok(),
-            "sidebar records check failed: {}",
-            check_a.to_json()
-        );
-        let run_a = run_snippet(sidebar_records, Some("main".to_string()));
-        assert!(
-            run_a.is_ok(),
-            "sidebar records run_snippet failed: {}",
-            run_a.to_json()
-        );
-        let j_a: serde_json::Value = serde_json::from_str(&run_a.to_json()).unwrap();
-        assert_eq!(j_a["ok"], "5.0");
-        assert_eq!(j_a["value"], "5.0");
-        assert_eq!(j_a["entry"], "main");
-
         // Surface B: Docs `Records with Constraints` preset (`docs/playground.md`).
         let docs_records = r#"```lumen
 record Product
@@ -2753,21 +2736,15 @@ cell main() -> Float
   return total(items)
 end
 ```"#;
-        let check_b = check(docs_records);
-        assert!(
-            check_b.is_ok(),
-            "docs records check failed: {}",
-            check_b.to_json()
-        );
-        let run_b = run_snippet(docs_records, Some("main".to_string()));
-        assert!(
-            run_b.is_ok(),
-            "docs records run_snippet failed: {}",
-            run_b.to_json()
-        );
-        let j_b: serde_json::Value = serde_json::from_str(&run_b.to_json()).unwrap();
-        assert_eq!(j_b["ok"], "2.25");
-        assert_eq!(j_b["value"], "2.25");
-        assert_eq!(j_b["entry"], "main");
+        for (src, expected) in [(sidebar_records, "5.0"), (docs_records, "2.25")] {
+            let checked = check(src);
+            assert!(checked.is_ok(), "{}", checked.to_json());
+            let result = run_snippet(src, Some("main".into()));
+            assert!(result.is_ok(), "{}", result.to_json());
+            let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+            assert_eq!(json["ok"], expected);
+            assert_eq!(json["value"], expected);
+            assert_eq!(json["entry"], "main");
+        }
     }
 }

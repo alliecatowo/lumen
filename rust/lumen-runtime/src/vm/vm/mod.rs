@@ -3442,10 +3442,7 @@ impl VM {
         Ok(())
     }
 
-    /// Resize and clear the current frame's register window for a tail call,
-    /// snapshotting arguments before mutating the reused window so captures or
-    /// parameter destinations cannot alias unread argument slots, and updating
-    /// `register_top` to match the callee's register count.
+    /// Reuse the frame at its original base with the tail callee’s register count.
     fn setup_tailcall_frame(
         &mut self,
         base: usize,
@@ -9014,6 +9011,28 @@ end
     }
 
     #[test]
+    fn test_tailcall_inside_and_after_sync_eval() {
+        let result = run_main(
+            r#"
+eval Runner
+end
+cell helper(x: Int) -> Int
+  return x + 1
+end
+cell step(x: Int) -> Int
+  return helper(x)
+end
+cell main() -> Int
+  let r = Runner.run("step", 2)
+  let s = Runner.run("step", r)
+  return helper(s)
+end
+"#,
+        );
+        assert_eq!(result, Value::Int(5));
+    }
+
+    #[test]
     fn test_tailcall_playground_records_preset_grows_registers() {
         // Exact Playground sidebar `Records` preset: `main` (17 regs) tail-calls
         // `distance` (19 regs), which previously panicked with index out of bounds.
@@ -9042,11 +9061,7 @@ end
 
     #[test]
     fn test_tailcall_grows_registers_and_updates_watermark_for_nested_calls() {
-        // Exercises both:
-        // 1. Growing `self.registers` when `mid` (17 regs) tail-calls `big_callee` (27 regs).
-        // 2. Updating `self.register_top` so `big_callee`'s nested call to `leaf` does not
-        //    overlap `big_callee`'s high registers (even when `self.registers` was already
-        //    pre-grown by `warmup`).
+        // A nested call must start above the enlarged frame, even after warmup.
         let result = run_main(
             r#"
 record Point
@@ -9092,10 +9107,7 @@ end
 
     #[test]
     fn test_tailcall_closure_grows_registers_and_preserves_aliased_args() {
-        // Caller (4 regs -> 16 allocated) tail-calls a closure at r0 with 1 arg at r1.
-        // The closure has 2 captures (r0, r1) and needs 24 registers, exercising both:
-        // - resizing `self.registers` beyond the caller's 16-register frame (writes r22/r23),
-        // - snapshotting args before writing captures so capture[1] -> r1 does not clobber arg0 at r1.
+        // Capture 1 overwrites the argument slot at r1 unless we save it first.
         let param = |name: &str, ty: &str, register| LirParam {
             name: name.into(),
             ty: ty.into(),

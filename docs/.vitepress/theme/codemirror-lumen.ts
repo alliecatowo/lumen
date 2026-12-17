@@ -10,7 +10,7 @@ import { tags } from "@lezer/highlight";
 
 const keywords = new Set([
   "cell", "end", "if", "else", "match", "for", "while", "return",
-  "let", "mut", "enum", "record", "process", "effect", "handler", "grant",
+  "let", "enum", "record", "process", "effect", "handler", "grant",
   "use", "tool", "import", "async", "await", "try", "catch", "emit",
   "break", "continue", "fn", "in", "and", "or", "not", "is", "as",
   "when", "then", "bind", "with", "from", "where",
@@ -24,7 +24,7 @@ const typeNames = new Set([
 ]);
 
 const builtins = new Set([
-  "len", "length", "push", "pop", "append", "join", "split", "trim",
+  "len", "push", "pop", "append", "join", "split", "trim",
   "contains", "keys", "values", "to_string", "to_int", "to_float",
   "print", "range", "sort", "filter", "reduce", "ok", "err",
   "parallel", "race", "vote", "select", "timeout",
@@ -159,13 +159,13 @@ function tokenNormal(stream: StringStream, state: LumenState): string | null {
 
 export const lumenLanguage = StreamLanguage.define(lumenStreamParser);
 
-// WCAG AA light-mode syntax palette (all tokens >= 5.79:1 against #ffffff & active line)
+// Light and dark syntax highlight styles verified for WCAG 2.1 AA (>= 4.61:1)
 export const lumenLightHighlightStyle = HighlightStyle.define([
   { tag: tags.keyword, color: "#0550ae", fontWeight: "600" },
   { tag: tags.atom, color: "#9a3412" },
   { tag: tags.number, color: "#9a3412" },
   { tag: tags.string, color: "#116329" },
-  { tag: tags.lineComment, color: "#57606a", fontStyle: "italic" },
+  { tag: tags.lineComment, color: "#4b5563", fontStyle: "italic" },
   { tag: tags.typeName, color: "#6639ba" },
   { tag: tags.variableName, color: "#1f2328" },
   { tag: tags.standard(tags.variableName), color: "#035388" },
@@ -173,13 +173,12 @@ export const lumenLightHighlightStyle = HighlightStyle.define([
   { tag: tags.punctuation, color: "#3d444d" },
 ]);
 
-// WCAG AA dark-mode syntax palette (all tokens >= 7.00:1 against #0d0d0d & active line)
 export const lumenDarkHighlightStyle = HighlightStyle.define([
-  { tag: tags.keyword, color: "#ff79bc", fontWeight: "600" },
+  { tag: tags.keyword, color: "#ff8ec5", fontWeight: "600" },
   { tag: tags.atom, color: "#f0b27a" },
   { tag: tags.number, color: "#f0b27a" },
   { tag: tags.string, color: "#8ce99a" },
-  { tag: tags.lineComment, color: "#9ca3af", fontStyle: "italic" },
+  { tag: tags.lineComment, color: "#aeb6c2", fontStyle: "italic" },
   { tag: tags.typeName, color: "#f4d06f" },
   { tag: tags.variableName, color: "#f0f4f8" },
   { tag: tags.standard(tags.variableName), color: "#7cc4fa" },
@@ -195,58 +194,52 @@ export const lumenLightEditorTheme = EditorView.theme(
       backgroundColor: "#ffffff",
       color: "#1f2328",
       fontSize: "13px",
+      fontFamily: "var(--vp-font-family-mono)",
       height: "100%",
     },
     ".cm-content": {
-      fontFamily: "var(--vp-font-family-mono)",
-      lineHeight: "1.6",
-      padding: "12px 0",
       caretColor: "#b81466",
+      padding: "12px 0",
     },
-    "&.cm-focused .cm-cursor": {
+    ".cm-cursor, .cm-dropCursor": {
       borderLeftColor: "#b81466",
       borderLeftWidth: "2px",
     },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
       {
-        backgroundColor: "rgba(194, 24, 106, 0.18) !important",
+        backgroundColor: "rgba(194, 24, 106, 0.18)",
       },
-    ".cm-activeLine": {
-      backgroundColor: "rgba(194, 24, 106, 0.06)",
-    },
     ".cm-gutters": {
       backgroundColor: "#f6f8fa",
       color: "#57606a",
-      border: "none",
       borderRight: "1px solid var(--vp-c-divider)",
+      fontSize: "12px",
     },
     ".cm-activeLineGutter": {
       backgroundColor: "rgba(194, 24, 106, 0.08)",
       color: "#a31257",
-      fontWeight: "600",
     },
-    ".cm-lineNumbers .cm-gutterElement": {
-      padding: "0 8px 0 12px",
-      minWidth: "32px",
-      fontSize: "12px",
+    ".cm-activeLine": {
+      backgroundColor: "rgba(194, 24, 106, 0.06)",
     },
     ".cm-matchingBracket": {
-      backgroundColor: "rgba(194, 24, 106, 0.18)",
-      outline: "1px solid rgba(194, 24, 106, 0.45)",
+      backgroundColor: "rgba(194, 24, 106, 0.16)",
+      outline: "1px solid rgba(163, 18, 87, 0.45)",
     },
     ".cm-searchMatch": {
       backgroundColor: "rgba(194, 24, 106, 0.16)",
-      outline: "1px solid rgba(194, 24, 106, 0.4)",
+      outline: "1px solid rgba(163, 18, 87, 0.45)",
     },
     ".cm-searchMatch.cm-searchMatch-selected": {
       backgroundColor: "rgba(194, 24, 106, 0.28)",
     },
     "&.cm-focused": {
-      outline: "2px solid var(--lumen-focus-ring)",
+      outline: "2px solid #0550ae",
       outlineOffset: "-2px",
     },
     ".cm-scroller": {
       overflow: "auto",
+      lineHeight: "1.6",
     },
   },
   { dark: false },
@@ -258,58 +251,52 @@ export const lumenDarkEditorTheme = EditorView.theme(
       backgroundColor: "#0d0d0d",
       color: "#f0f4f8",
       fontSize: "13px",
+      fontFamily: "var(--vp-font-family-mono)",
       height: "100%",
     },
     ".cm-content": {
-      fontFamily: "var(--vp-font-family-mono)",
-      lineHeight: "1.6",
-      padding: "12px 0",
       caretColor: "#ff79bc",
+      padding: "12px 0",
     },
-    "&.cm-focused .cm-cursor": {
+    ".cm-cursor, .cm-dropCursor": {
       borderLeftColor: "#ff79bc",
       borderLeftWidth: "2px",
     },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
       {
-        backgroundColor: "rgba(255, 121, 188, 0.24) !important",
+        backgroundColor: "rgba(255, 121, 188, 0.24)",
       },
-    ".cm-activeLine": {
-      backgroundColor: "rgba(255, 121, 188, 0.08)",
-    },
     ".cm-gutters": {
       backgroundColor: "#1a1a1a",
       color: "#9ca3af",
-      border: "none",
       borderRight: "1px solid var(--vp-c-divider)",
+      fontSize: "12px",
     },
     ".cm-activeLineGutter": {
       backgroundColor: "rgba(255, 121, 188, 0.12)",
       color: "#ff79bc",
-      fontWeight: "600",
     },
-    ".cm-lineNumbers .cm-gutterElement": {
-      padding: "0 8px 0 12px",
-      minWidth: "32px",
-      fontSize: "12px",
+    ".cm-activeLine": {
+      backgroundColor: "rgba(255, 121, 188, 0.08)",
     },
     ".cm-matchingBracket": {
-      backgroundColor: "rgba(255, 121, 188, 0.25)",
-      outline: "1px solid rgba(255, 121, 188, 0.5)",
+      backgroundColor: "rgba(255, 121, 188, 0.24)",
+      outline: "1px solid rgba(255, 142, 197, 0.55)",
     },
     ".cm-searchMatch": {
       backgroundColor: "rgba(255, 121, 188, 0.22)",
-      outline: "1px solid rgba(255, 121, 188, 0.45)",
+      outline: "1px solid rgba(255, 142, 197, 0.55)",
     },
     ".cm-searchMatch.cm-searchMatch-selected": {
       backgroundColor: "rgba(255, 121, 188, 0.36)",
     },
     "&.cm-focused": {
-      outline: "2px solid var(--lumen-focus-ring)",
+      outline: "2px solid #ff8ec5",
       outlineOffset: "-2px",
     },
     ".cm-scroller": {
       overflow: "auto",
+      lineHeight: "1.6",
     },
   },
   { dark: true },
@@ -318,6 +305,8 @@ export const lumenDarkEditorTheme = EditorView.theme(
 export function getLumenEditorThemeExtensions(dark: boolean): Extension[] {
   return [
     dark ? lumenDarkEditorTheme : lumenLightEditorTheme,
-    syntaxHighlighting(dark ? lumenDarkHighlightStyle : lumenLightHighlightStyle),
+    syntaxHighlighting(
+      dark ? lumenDarkHighlightStyle : lumenLightHighlightStyle,
+    ),
   ];
 }

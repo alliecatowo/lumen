@@ -16,7 +16,7 @@ MODEL = "claude-sonnet-5-5"
 DIGEST = "6bdd563327972511be76340173825ee94fcf5b2fc6271f631693235a31f45986"
 OUTPUT_LIMIT = 768
 MAX_PATCH_BYTES = 12000
-MAX_FILES = 8
+MAX_FILES = 64
 
 
 def require(ok):
@@ -241,6 +241,12 @@ def review(e):
     return result, n, m
 
 
+def clean_verdict(result):
+    return (result.verdict == "PASS" and result.reason_code == "APPROVED"
+            and result.exact_head_verified and not result.rejected_findings_count
+            and not result.blocking_count and all(f.severity == "info" for f in result.findings))
+
+
 def report(result, n, m):
     """No raw source, provider diagnostics, credentials or GitHub review writes."""
     from claude_review_gate.sanitize import sanitize_markdown_text
@@ -248,7 +254,7 @@ def report(result, n, m):
     def plain(text):
         return sanitize_markdown_text(text, max_chars=250, single_line=True).replace("`", "'")
 
-    state = "Clean" if result.verdict == "PASS" and not result.findings else "Needs attention"
+    state = "Clean" if clean_verdict(result) else "Needs attention"
     lines = [f"## ApprovaBot advisory for PR #{result.pr_number} — {state}",
              f"Head `{result.reviewed_head_sha}` on base `{result.base_sha}`",
              f"{MODEL} · {n} input tokens · {m} output tokens",
@@ -271,8 +277,8 @@ if __name__ == "__main__":
         summary = report(result, inputs, outputs)
         require(len(summary.encode()) <= 12000)
         Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
-        # Encode the bounded summary as data for the separate publisher.
-        clean = result.verdict == "PASS" and not result.findings and not result.blocking_count
+        # Only typed, verified values may cross the job boundary. Never pass model text.
+        clean = clean_verdict(result)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             print("report=" + base64.b64encode(summary.encode()).decode(), file=stream)
             print(f"pr={result.pr_number}", file=stream)

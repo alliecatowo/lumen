@@ -18,6 +18,7 @@ class TestPublisher(unittest.TestCase):
         self.enterContext(patch("socket.socket", side_effect=AssertionError("No network")))
         self.script = {"__name__": "test"}
         exec(compile(SCRIPT, "<publisher>", "exec"), self.script)
+        self.transport = self.script["api"]
         self.script["api"] = self.api
         self.reviews = []
         self.jobs = deepcopy(JOBS)
@@ -44,6 +45,16 @@ class TestPublisher(unittest.TestCase):
             "/actions/runs/10": RUN,
             "/actions/runs/10/jobs?per_page=100": {"jobs": self.jobs},
         }[path]
+
+    def test_create_review_http_200(self):
+        with patch.dict("os.environ", PUBLISH_TOKEN="offline"), patch("http.client.HTTPSConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.read.return_value = b'{"state":"APPROVED"}'
+            self.assertEqual(self.transport("/pulls/9/reviews", {"event": "APPROVE"})["state"], "APPROVED")
+            response.status = 403
+            self.assertRaises(ValueError, self.transport, "/pulls/9/reviews", {"event": "APPROVE"})
 
     def test_exact_clean_and_idempotent(self):
         self.script["publish"](self.env)

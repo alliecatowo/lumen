@@ -493,5 +493,39 @@ end
         );
     }
 
+    // 3. Markdown non-lumen fence isolation parity (L7): directives & nested lumen fences
+    //    inside ```python / ````markdown / ~~~yaml must produce 0 diagnostics.
+    let md_isolated = r#"# Doc
+
+```python
+@deterministic true
+def f():
+    pass
+```
+
+````markdown
+```lumen
+cell broken() -> Int
+  return "ignored"
+end
+```
+````
+
+~~~yaml
+@strict true
+~~~
+
+```lumen
+cell main() -> String
+  return uuid()
+end
+```
+"#;
+    let md_diags = open_and_wait_diags(&mut c, "file:///md_fence_isolation.lm.md", md_isolated);
+    assert!(
+        md_diags.is_empty(),
+        "non-lumen fences must not leak directives or nested blocks into LSP, got: {md_diags:?}"
+    );
+
     c.assert_alive();
 }

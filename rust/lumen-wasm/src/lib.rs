@@ -555,4 +555,48 @@ end
             res_viol.to_json()
         );
     }
+
+    #[test]
+    fn wasm_parity_markdown_non_lumen_fence_isolation() {
+        let isolated = r#"# Doc
+
+```python
+@deterministic true
+def f():
+    pass
+```
+
+````markdown
+```lumen
+cell broken() -> Int
+  return "ignored"
+end
+```
+````
+
+~~~yaml
+@strict true
+~~~
+
+```lumen
+cell main() -> String
+  let id = uuid()
+  return "ok:{length(id) > 0}"
+end
+```
+"#;
+        let chk = check(isolated);
+        assert!(
+            chk.is_ok(),
+            "non-lumen fences must not leak directives or nested blocks: {}",
+            chk.to_json()
+        );
+        let res = run(isolated, None);
+        assert!(res.is_ok(), "isolated markdown doc must run: {}", res.to_json());
+        assert!(
+            res.to_json().contains("ok:true"),
+            "unexpected output: {}",
+            res.to_json()
+        );
+    }
 }

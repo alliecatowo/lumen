@@ -2344,6 +2344,75 @@ fn markdown_line_number_fidelity_unclosed_fence_and_prose_only() {
     );
 }
 
+#[test]
+fn markdown_non_lumen_fence_isolation_ignores_directives_and_nested_blocks() {
+    // Promoted from L7 (docs/reference/source-model.md:115-125):
+    // Non-lumen fences (python, yaml, 4-backtick markdown, tilde fences) must
+    // neither leak `@directive` lines nor extract nested ```lumen blocks.
+    let tmp = TempDir::new("conf-md-fence-isolation");
+    let isolated = write_fixture(
+        tmp.path(),
+        "non_lumen_isolated.lm.md",
+        r#"# Fence Isolation
+
+```python
+@deterministic true
+@strict true
+def f():
+    pass
+```
+
+````markdown
+Example documentation fence:
+```lumen
+cell broken() -> Int
+  return "this must never be compiled"
+end
+```
+````
+
+~~~yaml
+@deterministic true
+key: value
+~~~
+
+```lumen
+cell main() -> String
+  let id = uuid()
+  return "ok:{length(id) > 0}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&isolated, tmp.path(), &["ok:true"]);
+
+    // Verify original-line fidelity after a closed non-lumen fence.
+    let line_check = write_fixture(
+        tmp.path(),
+        "after_non_lumen_line.lm.md",
+        r#"# Line Check
+
+```python
+@deterministic true
+x = 1
+```
+
+```lumen
+cell main() -> Int
+  return "wrong_line_10"
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&line_check, tmp.path());
+    assert!(!ok, "type error after non-lumen fence must fail check");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains(":10") && combined.contains("expected Int, got String"),
+        "expected line 10 type mismatch after non-lumen fence, got:\n{combined}"
+    );
+}
+
 // ============================================================================
 // 4. MODULE HANDLING
 // ============================================================================
@@ -2733,43 +2802,6 @@ end
     let combined = format!("{stdout}\n{stderr}");
     assert!(
         combined.contains("unhandled effect: database.query"),
-        "unexpected diagnostic:\n{combined}"
-    );
-}
-
-#[test]
-fn known_drift_markdown_non_lumen_fence_leaks_directive() {
-    // Documented in docs/reference/source-model.md:115-125:
-    // Non-lumen fences should be ignored, but `@deterministic true` inside a
-    // ```python block leaks into Lumen's directive extractor.
-    let tmp = TempDir::new("conf-drift-md-fence");
-    let file = write_fixture(
-        tmp.path(),
-        "py_fence_leak.lm.md",
-        r#"# Doc
-
-```python
-@deterministic true
-def f():
-    pass
-```
-
-```lumen
-cell main() -> String
-  return uuid()
-end
-```
-"#,
-    );
-
-    let (ok, stdout, stderr) = check_file(&file, tmp.path());
-    assert!(
-        !ok,
-        "expected known baseline directive leak from python fence (if fixed, promote to section 3)"
-    );
-    let combined = format!("{stdout}\n{stderr}");
-    assert!(
-        combined.contains("nondeterministic"),
         "unexpected diagnostic:\n{combined}"
     );
 }

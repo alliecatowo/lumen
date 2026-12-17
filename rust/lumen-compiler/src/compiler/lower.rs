@@ -4599,6 +4599,19 @@ impl<'a> Lowerer<'a> {
                             consts.push(Constant::String(format!("{}.{}", agent_name, field)));
                             instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
                             dest
+                        } else if !is_local_var
+                            && !self.symbols.effects.contains_key(agent_name)
+                            && self
+                                .symbols
+                                .cells
+                                .contains_key(&format!("{}.{}", agent_name, field))
+                        {
+                            // Qualified impl/type method call: Card.tag(c) -> call cell "Card.tag"
+                            let dest = ra.alloc_temp();
+                            let kidx = consts.len() as u16;
+                            consts.push(Constant::String(format!("{}.{}", agent_name, field)));
+                            instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
+                            dest
                         } else if is_local_var {
                             // Local variable method call: m.append(args) where m is a local
                             // Skip intrinsic check for local variables (fixes process method calls)
@@ -5775,16 +5788,24 @@ impl<'a> Lowerer<'a> {
                         instrs.push(Instruction::abc(OpCode::Move, target, *ar, 0));
                     }
                 }
+                // Resolve canonical runtime effect name so aliased imported effects
+                // match cross-module `perform` / `handle` sites at runtime.
+                let runtime_effect_name = self
+                    .symbols
+                    .effects
+                    .get(effect_name)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or(effect_name.as_str());
                 // Load effect_name and operation as constants, deduplicating
                 // within the 8-bit constant index range (0..=255) so repeated
                 // `perform` sites do not exhaust the 8-bit operand space.
                 let eff_kidx = consts
                     .iter()
                     .take(usize::from(u8::MAX) + 1)
-                    .position(|c| matches!(c, Constant::String(s) if s == effect_name))
+                    .position(|c| matches!(c, Constant::String(s) if s == runtime_effect_name))
                     .unwrap_or_else(|| {
                         let idx = consts.len();
-                        consts.push(Constant::String(effect_name.clone()));
+                        consts.push(Constant::String(runtime_effect_name.to_string()));
                         idx
                     });
                 let op_kidx = consts
@@ -5851,8 +5872,15 @@ impl<'a> Lowerer<'a> {
                             u8::MAX
                         )
                     });
+                    let runtime_effect_name = self
+                        .symbols
+                        .effects
+                        .get(&handler.effect_name)
+                        .map(|e| e.name.as_str())
+                        .unwrap_or(handler.effect_name.as_str())
+                        .to_string();
                     self.effect_handler_metas.push(LirEffectHandlerMeta {
-                        effect_name: handler.effect_name.clone(),
+                        effect_name: runtime_effect_name,
                         operation: handler.operation.clone(),
                         param_count,
                         handler_ip: 0, // patched later

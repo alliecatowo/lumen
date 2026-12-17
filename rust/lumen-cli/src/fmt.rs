@@ -508,7 +508,13 @@ impl Formatter {
     }
 
     fn fmt_effect(&mut self, effect: &EffectDecl) {
-        self.writeln(&format!("effect {}", effect.name));
+        let mut header = String::new();
+        if effect.is_pub {
+            header.push_str("pub ");
+        }
+        header.push_str("effect ");
+        header.push_str(&effect.name);
+        self.writeln(&header);
         self.push_indent();
         for op in &effect.operations {
             self.fmt_cell(op);
@@ -733,7 +739,12 @@ impl Formatter {
     }
 
     fn fmt_const_decl(&mut self, const_decl: &ConstDeclDef) {
-        let mut line = format!("const {}", const_decl.name);
+        let mut line = String::new();
+        if const_decl.is_pub {
+            line.push_str("pub ");
+        }
+        line.push_str("const ");
+        line.push_str(&const_decl.name);
         if let Some(ty) = &const_decl.type_ann {
             line.push_str(": ");
             line.push_str(&self.fmt_type(ty));
@@ -2075,5 +2086,28 @@ end
         let once = format_lumen_code(input);
         assert_eq!(format_lumen_code(&once), once);
         assert!(once.contains("cell main()"));
+    }
+
+    #[test]
+    fn pub_const_and_pub_effect_formatting() {
+        let pub_const = "pub const ANSWER: Int = 42";
+        assert_eq!(format_lumen_code(pub_const), "pub const ANSWER: Int = 42\n");
+
+        let priv_const = "const LOCAL: Int = 7";
+        assert_eq!(format_lumen_code(priv_const), "const LOCAL: Int = 7\n");
+
+        let pub_effect = "pub effect Ask\n  cell ask() -> Int\nend";
+        let (printed_pub, _) = pretty_print(pub_effect).expect("pub effect should parse");
+        assert!(
+            printed_pub.starts_with("pub effect Ask\n"),
+            "expected `pub effect Ask`, got:\n{printed_pub}"
+        );
+
+        let priv_effect = "effect Secret\n  cell ping() -> Int\nend";
+        let (printed_priv, _) = pretty_print(priv_effect).expect("private effect should parse");
+        assert!(
+            printed_priv.starts_with("effect Secret\n"),
+            "expected `effect Secret`, got:\n{printed_priv}"
+        );
     }
 }

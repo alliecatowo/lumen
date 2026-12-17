@@ -598,5 +598,28 @@ end
             "unexpected output: {}",
             res.to_json()
         );
+
+        let pub_decls = r#"pub const ANSWER: Int = 42
+pub effect Logger
+  cell log(msg: String) -> String
+end
+pub trait Showable
+  cell show(self) -> String
+end
+cell main() -> String
+  let logged = handle
+    perform Logger.log("ok")
+  with
+    Logger.log(m) => resume(m)
+  end
+  return "{ANSWER}:{logged}"
+end
+"#;
+        let pub_res = run(pub_decls, None);
+        assert!(
+            pub_res.is_ok() && pub_res.to_json().contains("42:ok"),
+            "pub const/effect/trait must run cleanly in WASM: {}",
+            pub_res.to_json()
+        );
     }
 }

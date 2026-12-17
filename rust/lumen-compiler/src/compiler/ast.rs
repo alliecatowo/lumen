@@ -217,6 +217,9 @@ pub struct MachineStateDecl {
 pub struct EffectDecl {
     pub name: String,
     pub operations: Vec<CellDef>,
+    /// Whether this effect declaration is marked `pub`.
+    #[serde(default)]
+    pub is_pub: bool,
     pub span: Span,
 }
 
@@ -317,6 +320,9 @@ pub struct ConstDeclDef {
     pub name: String,
     pub type_ann: Option<TypeExpr>,
     pub value: Expr,
+    /// Whether this constant declaration is marked `pub`.
+    #[serde(default)]
+    pub is_pub: bool,
     pub span: Span,
 }
 

@@ -418,6 +418,8 @@ pub struct MachineStateInfo {
 pub struct EffectInfo {
     pub name: String,
     pub operations: Vec<String>,
+    /// Whether this effect declaration is marked `pub`.
+    pub is_pub: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +445,10 @@ pub struct TraitInfo {
     pub name: String,
     pub parent_traits: Vec<String>,
     pub methods: Vec<String>,
+    /// Full method definitions for signature validation in `impl` blocks.
+    pub method_defs: Vec<CellDef>,
+    /// Whether this trait declaration is marked `pub`.
+    pub is_pub: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +463,8 @@ pub struct ConstInfo {
     pub name: String,
     pub ty: Option<TypeExpr>,
     pub value: Option<Expr>,
+    /// Whether this constant declaration is marked `pub`.
+    pub is_pub: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +527,30 @@ impl SymbolTable {
     /// Import a type alias from an external module
     pub fn import_type_alias(&mut self, name: String, type_expr: TypeExpr) {
         self.type_aliases.insert(name, type_expr);
+    }
+
+    /// Import a constant from an external module.
+    pub fn import_const(&mut self, name: String, info: ConstInfo) {
+        self.consts.insert(name, info);
+    }
+
+    /// Import an effect and its operation cells from an external module.
+    pub fn import_effect(
+        &mut self,
+        local_name: String,
+        info: EffectInfo,
+        op_cells: Vec<(String, CellInfo)>,
+    ) {
+        for (op_name, cell_info) in op_cells {
+            self.cells
+                .insert(format!("{}.{}", local_name, op_name), cell_info);
+        }
+        self.effects.insert(local_name, info);
+    }
+
+    /// Import a trait from an external module.
+    pub fn import_trait(&mut self, name: String, info: TraitInfo) {
+        self.traits.insert(name, info);
     }
 }
 
@@ -1011,6 +1043,7 @@ fn resolve_with_base_inner(
                         entry.insert(EffectInfo {
                             name: e.name.clone(),
                             operations: e.operations.iter().map(|c| c.name.clone()).collect(),
+                            is_pub: e.is_pub,
                         });
                     }
                 }
@@ -1031,7 +1064,7 @@ fn resolve_with_base_inner(
                             .collect(),
                         must_use: false,
                         param_defaults: param_default_mask(&op.params),
-                        is_pub: op.is_pub,
+                        is_pub: e.is_pub,
                     });
                 }
             }
@@ -1132,6 +1165,8 @@ fn resolve_with_base_inner(
                             name: t.name.clone(),
                             parent_traits: t.parent_traits.clone(),
                             methods,
+                            method_defs: t.methods.clone(),
+                            is_pub: t.is_pub,
                         });
                     }
                 }
@@ -1156,6 +1191,7 @@ fn resolve_with_base_inner(
                         name: c.name.clone(),
                         ty: c.type_ann.clone(),
                         value: Some(c.value.clone()),
+                        is_pub: c.is_pub,
                     });
                 }
             },
@@ -1226,7 +1262,6 @@ fn resolve_with_base_inner(
 
     table.cell_policies = build_cell_policies(program);
     let type_alias_arities = collect_type_alias_arities(program);
-    let trait_defs = collect_trait_defs(program);
 
     // Second pass: verify all type references exist
     for item in &program.items {
@@ -1561,9 +1596,7 @@ fn resolve_with_base_inner(
                         .or_insert(method);
                 }
 
-                for required_method in
-                    collect_required_trait_method_defs(&i.trait_name, &trait_defs)
-                {
+                for required_method in collect_required_trait_method_defs(&i.trait_name, &table) {
                     let Some(actual_method) =
                         implemented_methods.get(required_method.name.as_str())
                     else {
@@ -1690,10 +1723,9 @@ fn check_effect_grants_for(
 
         // Effects that correspond to a declared `effect` block are algebraic effects
         // and don't need tool grants (they are handled by handle...with...end blocks)
-        let is_declared_effect = table
-            .effects
-            .keys()
-            .any(|name| name.to_lowercase() == effect.to_lowercase());
+        let is_declared_effect = table.effects.iter().any(|(key, eff_info)| {
+            normalize_effect(key) == effect || normalize_effect(&eff_info.name) == effect
+        });
         if is_declared_effect {
             continue;
         }
@@ -1872,10 +1904,52 @@ fn normalize_effect(effect: &str) -> String {
     effect.trim().to_ascii_lowercase()
 }
 
-fn normalized_non_pure_effects(effects: &[String]) -> BTreeSet<String> {
+/// Resolve an effect name (which may be a local alias of an imported effect)
+/// to its canonical defining name in `table.effects`, if declared.
+fn canonical_effect_name<'a>(effect_name: &'a str, table: &'a SymbolTable) -> &'a str {
+    if let Some(eff_info) = table.effects.get(effect_name) {
+        return eff_info.name.as_str();
+    }
+    effect_name
+}
+
+/// Normalize an effect name to lowercase, mapping any aliased effect key
+/// in `table.effects` to its canonical defining name first.
+fn normalize_canonical_effect(effect: &str, table: &SymbolTable) -> String {
+    if let Some(eff_info) = table.effects.get(effect) {
+        return normalize_effect(&eff_info.name);
+    }
+    let norm = normalize_effect(effect);
+    if let Some((_, eff_info)) = table
+        .effects
+        .iter()
+        .find(|(key, _)| normalize_effect(key) == norm)
+    {
+        return normalize_effect(&eff_info.name);
+    }
+    norm
+}
+
+/// Returns true if `(effect_name, operation)` — or its canonical defining effect
+/// name when `effect_name` is an imported alias — is handled in `handled_ops`.
+fn is_perform_handled(
+    effect_name: &str,
+    operation: &str,
+    table: &SymbolTable,
+    handled_ops: &HandledOps,
+) -> bool {
+    if handled_ops.contains(&(effect_name.to_string(), operation.to_string())) {
+        return true;
+    }
+    table.effects.get(effect_name).is_some_and(|eff_info| {
+        handled_ops.contains(&(eff_info.name.clone(), operation.to_string()))
+    })
+}
+
+fn normalized_non_pure_effects(effects: &[String], table: &SymbolTable) -> BTreeSet<String> {
     effects
         .iter()
-        .map(|e| normalize_effect(e))
+        .map(|e| normalize_canonical_effect(e, table))
         .filter(|e| !e.is_empty() && e != "pure")
         .collect()
 }
@@ -2352,18 +2426,14 @@ fn is_effect_completely_handled(
     handled_ops: &HandledOps,
 ) -> bool {
     let norm_eff = normalize_effect(effect);
-    let Some((_, eff_info)) = table
-        .effects
-        .iter()
-        .find(|(name, _)| normalize_effect(name) == norm_eff)
-    else {
-        return false;
-    };
-    !eff_info.operations.is_empty()
-        && eff_info
-            .operations
-            .iter()
-            .all(|op| handled_ops.contains(&(eff_info.name.clone(), op.clone())))
+    table.effects.iter().any(|(key, eff_info)| {
+        (normalize_effect(key) == norm_eff || normalize_effect(&eff_info.name) == norm_eff)
+            && !eff_info.operations.is_empty()
+            && eff_info.operations.iter().all(|op| {
+                handled_ops.contains(&(key.clone(), op.clone()))
+                    || handled_ops.contains(&(eff_info.name.clone(), op.clone()))
+            })
+    })
 }
 
 fn infer_pattern_effects(
@@ -2443,7 +2513,7 @@ fn resolve_call_target_effects(
             if let Some(info) = table.cells.get(name) {
                 return Some((
                     name.clone(),
-                    normalized_non_pure_effects(&info.effects),
+                    normalized_non_pure_effects(&info.effects, table),
                     false,
                 ));
             }
@@ -2462,7 +2532,7 @@ fn resolve_call_target_effects(
                 table
                     .cells
                     .get(&fq)
-                    .map(|info| (fq, normalized_non_pure_effects(&info.effects), false))
+                    .map(|info| (fq, normalized_non_pure_effects(&info.effects, table), false))
             } else {
                 None
             }
@@ -2831,6 +2901,9 @@ fn collect_expr_call_requirements(
             let mut body_handled = handled_ops.clone();
             for h in handlers {
                 body_handled.insert((h.effect_name.clone(), h.operation.clone()));
+                if let Some(eff_info) = table.effects.get(&h.effect_name) {
+                    body_handled.insert((eff_info.name.clone(), h.operation.clone()));
+                }
             }
             for stmt in body {
                 collect_stmt_call_requirements(stmt, table, &body_handled, out);
@@ -3307,10 +3380,11 @@ fn collect_expr_effect_evidence(
             for arg in args {
                 collect_expr_effect_evidence(arg, table, current, handled_ops, out);
             }
-            if !handled_ops.contains(&(effect_name.clone(), operation.clone())) {
+            if !is_perform_handled(effect_name, operation, table, handled_ops) {
+                let canonical = canonical_effect_name(effect_name, table);
                 push_effect_evidence(
                     out,
-                    &effect_name.to_ascii_lowercase(),
+                    &normalize_effect(canonical),
                     span.line,
                     format!("perform {}.{}", effect_name, operation),
                 );
@@ -3320,6 +3394,9 @@ fn collect_expr_effect_evidence(
             let mut body_handled = handled_ops.clone();
             for h in handlers {
                 body_handled.insert((h.effect_name.clone(), h.operation.clone()));
+                if let Some(eff_info) = table.effects.get(&h.effect_name) {
+                    body_handled.insert((eff_info.name.clone(), h.operation.clone()));
+                }
             }
             for stmt in body {
                 collect_stmt_effect_evidence(stmt, table, current, &body_handled, out);
@@ -3720,14 +3797,18 @@ fn infer_expr_effects(
             for arg in args {
                 infer_expr_effects(arg, table, current, handled_ops, out);
             }
-            if !handled_ops.contains(&(effect_name.clone(), operation.clone())) {
-                out.insert(effect_name.to_ascii_lowercase());
+            if !is_perform_handled(effect_name, operation, table, handled_ops) {
+                let canonical = canonical_effect_name(effect_name, table);
+                out.insert(normalize_effect(canonical));
             }
         }
         Expr::HandleExpr { body, handlers, .. } => {
             let mut body_handled = handled_ops.clone();
             for h in handlers {
                 body_handled.insert((h.effect_name.clone(), h.operation.clone()));
+                if let Some(eff_info) = table.effects.get(&h.effect_name) {
+                    body_handled.insert((eff_info.name.clone(), h.operation.clone()));
+                }
             }
             for stmt in body {
                 infer_stmt_effects(stmt, table, current, &body_handled, out);
@@ -3805,8 +3886,11 @@ fn apply_effect_inference(
 
     let mut effective: HashMap<String, BTreeSet<String>> = HashMap::new();
     for cell in &cells {
-        let declared: BTreeSet<String> =
-            cell.declared.iter().map(|e| normalize_effect(e)).collect();
+        let declared: BTreeSet<String> = cell
+            .declared
+            .iter()
+            .map(|e| normalize_canonical_effect(e, table))
+            .collect();
         effective.insert(
             cell.name.clone(),
             if declared.is_empty() {
@@ -3838,8 +3922,11 @@ fn apply_effect_inference(
     for cell in &cells {
         let inferred = infer_cell_effects(cell, table, &effective);
         let evidence = collect_cell_effect_evidence(cell, table, &effective);
-        let declared: BTreeSet<String> =
-            cell.declared.iter().map(|e| normalize_effect(e)).collect();
+        let declared: BTreeSet<String> = cell
+            .declared
+            .iter()
+            .map(|e| normalize_canonical_effect(e, table))
+            .collect();
         let final_effects = if declared.is_empty() {
             inferred.clone()
         } else {
@@ -3891,7 +3978,7 @@ fn enforce_effect_call_compatibility(
         let Some(info) = table.cells.get(&cell.name) else {
             continue;
         };
-        let caller_effects = normalized_non_pure_effects(&info.effects);
+        let caller_effects = normalized_non_pure_effects(&info.effects, table);
 
         let mut reqs = Vec::new();
         let empty_handled = HandledOps::new();
@@ -4072,23 +4159,13 @@ fn collect_required_trait_methods(trait_name: &str, table: &SymbolTable) -> Vec<
     out
 }
 
-fn collect_trait_defs(program: &Program) -> HashMap<String, &TraitDef> {
-    let mut defs = HashMap::new();
-    for item in &program.items {
-        if let Item::Trait(t) = item {
-            defs.entry(t.name.clone()).or_insert(t);
-        }
-    }
-    defs
-}
-
 fn collect_required_trait_method_defs<'a>(
     trait_name: &str,
-    trait_defs: &HashMap<String, &'a TraitDef>,
+    table: &'a SymbolTable,
 ) -> Vec<&'a CellDef> {
     fn walk<'a>(
         name: &str,
-        trait_defs: &HashMap<String, &'a TraitDef>,
+        table: &'a SymbolTable,
         visited: &mut HashSet<String>,
         seen_methods: &mut HashSet<String>,
         out: &mut Vec<&'a CellDef>,
@@ -4096,13 +4173,13 @@ fn collect_required_trait_method_defs<'a>(
         if !visited.insert(name.to_string()) {
             return;
         }
-        let Some(trait_def) = trait_defs.get(name).copied() else {
+        let Some(trait_info) = table.traits.get(name) else {
             return;
         };
-        for parent in &trait_def.parent_traits {
-            walk(parent, trait_defs, visited, seen_methods, out);
+        for parent in &trait_info.parent_traits {
+            walk(parent, table, visited, seen_methods, out);
         }
-        for method in &trait_def.methods {
+        for method in &trait_info.method_defs {
             if seen_methods.insert(method.name.clone()) {
                 out.push(method);
             }
@@ -4112,13 +4189,7 @@ fn collect_required_trait_method_defs<'a>(
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     let mut seen_methods = HashSet::new();
-    walk(
-        trait_name,
-        trait_defs,
-        &mut visited,
-        &mut seen_methods,
-        &mut out,
-    );
+    walk(trait_name, table, &mut visited, &mut seen_methods, &mut out);
     out
 }
 

@@ -527,5 +527,31 @@ end
         "non-lumen fences must not leak directives or nested blocks into LSP, got: {md_diags:?}"
     );
 
+    // 4. `pub const`, `pub effect`, and `pub trait` visibility syntax parity in LSP.
+    let pub_decls = r#"pub const ANSWER: Int = 42
+
+pub effect Logger
+  cell log(msg: String) -> String
+end
+
+pub trait Showable
+  cell show(self) -> String
+end
+
+cell main() -> String
+  let logged = handle
+    perform Logger.log("ok")
+  with
+    Logger.log(m) => resume(m)
+  end
+  return "{ANSWER}:{logged}"
+end
+"#;
+    let pub_diags = open_and_wait_diags(&mut c, "file:///pub_const_effect_trait.lm", pub_decls);
+    assert!(
+        pub_diags.is_empty(),
+        "pub const / pub effect / pub trait should produce 0 LSP diagnostics, got: {pub_diags:?}"
+    );
+
     c.assert_alive();
 }

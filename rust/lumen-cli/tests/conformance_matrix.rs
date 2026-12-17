@@ -2687,13 +2687,315 @@ end
 ```
 "#,
     );
-    let (ok, stdout, stderr) = check_file(&tmp.path().join("cycle_a.lm.md"), tmp.path());
-    assert!(!ok, "circular import must fail check");
+    // L10: Deterministic 2-way cycle chain across repeated invocations.
+    for _ in 0..3 {
+        let (ok, stdout, stderr) = check_file(&tmp.path().join("cycle_a.lm.md"), tmp.path());
+        assert!(!ok, "circular import must fail check");
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("circular import")
+                && combined.contains("cycle_a -> cycle_b -> cycle_a"),
+            "expected deterministic 'cycle_a -> cycle_b -> cycle_a', got:\n{combined}"
+        );
+    }
+
+    // L10: Deterministic 3-way cycle chain.
+    write_fixture(
+        tmp.path(),
+        "c1.lm.md",
+        "```lumen\nimport c2: f2\npub cell f1() -> Int\n  return f2()\nend\n```\n",
+    );
+    write_fixture(
+        tmp.path(),
+        "c2.lm.md",
+        "```lumen\nimport c3: f3\npub cell f2() -> Int\n  return f3()\nend\n```\n",
+    );
+    write_fixture(
+        tmp.path(),
+        "c3.lm.md",
+        "```lumen\nimport c1: f1\npub cell f3() -> Int\n  return f1()\nend\n```\n",
+    );
+    let (ok3, stdout3, stderr3) = check_file(&tmp.path().join("c1.lm.md"), tmp.path());
+    assert!(!ok3, "3-way circular import must fail check");
+    let combined3 = format!("{stdout3}\n{stderr3}");
+    assert!(
+        combined3.contains("circular import") && combined3.contains("c1 -> c2 -> c3 -> c1"),
+        "expected deterministic 'c1 -> c2 -> c3 -> c1', got:\n{combined3}"
+    );
+}
+
+#[test]
+fn modules_transitive_record_exports_diamond_and_lir_merge_remapping() {
+    // Promoted from L8 (SPEC.md §12) + LirModule::merge instruction remapping:
+    // Transitive imports (`main` -> `mid` -> `leaf`), diamond imports, non-leak of
+    // private transitive imports, `pub import` re-export, and cross-module string/lambda remapping.
+    let tmp = TempDir::new("conf-mod-transitive-merge");
+    write_fixture(
+        tmp.path(),
+        "leaf.lm.md",
+        r#"```lumen
+pub record Item
+  label: String
+end
+```
+"#,
+    );
+    write_fixture(
+        tmp.path(),
+        "mid.lm.md",
+        r#"```lumen
+import leaf: Item
+
+pub enum Kind
+  Alpha
+  Beta
+end
+
+pub cell make_item(s: String) -> Item
+  return Item(label: s)
+end
+
+pub cell is_alpha(k: Kind) -> Bool
+  let check = fn(v: Kind) => match v
+    Alpha -> true
+    Beta -> false
+  end
+  return check(k)
+end
+```
+"#,
+    );
+    write_fixture(
+        tmp.path(),
+        "side.lm.md",
+        r#"```lumen
+import leaf: Item
+
+pub cell wrap_item(s: String) -> String
+  return Item(label: s).label + "!"
+end
+```
+"#,
+    );
+    write_fixture(
+        tmp.path(),
+        "reexport.lm.md",
+        r#"```lumen
+pub import leaf: Item
+```
+"#,
+    );
+    // Main defines its own record + lambda before calling into `mid` and `side`
+    // to exercise string_remap (NewRecord/IsVariant/GetField) and colliding <lambda/0> remapping.
+    let entry = write_fixture(
+        tmp.path(),
+        "main.lm.md",
+        r#"```lumen
+import mid: make_item, Kind, is_alpha
+import side: wrap_item
+import reexport: Item
+
+record LocalDummy
+  first_field: String
+  second_field: Int
+end
+
+cell main() -> String
+  let d = LocalDummy(first_field: "d", second_field: 7)
+  let local_fn = fn(n: Int) => n + 1
+  let k: Kind = Alpha
+  let via_reexport = Item(label: "re")
+  return "{d.first_field}:{local_fn(4)}:{make_item("x").label}:{is_alpha(k)}:{wrap_item("y")}:{via_reexport.label}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&entry, tmp.path(), &["d:5:x:true:y!:re"]);
+
+    // Non-`pub` import of `Item` inside `mid` must NOT leak to `main`.
+    let leak_attempt = write_fixture(
+        tmp.path(),
+        "leak_check.lm.md",
+        r#"```lumen
+import mid: Item
+
+cell main() -> Int
+  return 0
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&leak_attempt, tmp.path());
+    assert!(
+        !ok,
+        "non-pub transitive import in mid must not leak to main"
+    );
     let combined = format!("{stdout}\n{stderr}");
     assert!(
-        combined.contains("circular import"),
-        "expected CircularImport diagnostic, got:\n{combined}"
+        combined.contains("Item") && combined.contains("not found"),
+        "expected ImportedSymbolNotFound for non-reexported Item, got:\n{combined}"
     );
+}
+
+#[test]
+fn modules_pub_const_pub_effect_and_pub_trait_imports_execute() {
+    // Promoted from L9 (SPEC.md §4.4, §12):
+    // Named, aliased, wildcard, and private visibility enforcement for
+    // `pub const`, `pub effect`, and `pub trait`.
+    let tmp = TempDir::new("conf-mod-l9");
+    write_fixture(
+        tmp.path(),
+        "defs.lm.md",
+        r#"```lumen
+const BASE: Int = 40
+pub const ANSWER: Int = BASE + 2
+const SECRET_CONST: Int = 99
+
+pub effect Logger
+  cell log(msg: String) -> String
+end
+
+effect SecretEff
+  cell hidden() -> Int
+end
+
+pub cell emit_log(msg: String) -> String / {Logger}
+  return perform Logger.log(msg)
+end
+
+pub trait BaseShow
+  cell tag(self) -> String
+end
+
+pub trait Pretty: BaseShow
+  cell render(self, prefix: String) -> String
+end
+
+trait SecretTrait
+  cell nope(self) -> Int
+end
+```
+"#,
+    );
+
+    // 1. Named + aliased `pub const`, aliased `pub effect` matching cross-module perform,
+    //    and `pub trait` (with supertrait `BaseShow` flattened) all work end-to-end (JIT on/off).
+    let ok_entry = write_fixture(
+        tmp.path(),
+        "main_ok.lm.md",
+        r#"```lumen
+import defs: ANSWER as A, Logger as MyLog, emit_log, Pretty
+
+record Card
+  title: String
+end
+
+impl Pretty for Card
+  cell tag(self) -> String
+    return "card"
+  end
+
+  cell render(self, prefix: String) -> String
+    return prefix + ":" + self.title
+  end
+end
+
+cell main() -> String
+  let BASE = 999
+  let logged = handle
+    emit_log("hi")
+  with
+    MyLog.log(m) => resume("logged:" + m)
+  end
+  let c = Card(title: "ok")
+  return "{A}:{BASE}:{logged}:{Card.tag(c)}:{Card.render(c, "p")}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(
+        &ok_entry,
+        tmp.path(),
+        &["42:999:logged:hi:card:p:ok"],
+    );
+
+    // 2. Wildcard import reaches `pub const`, `pub effect`, `pub trait`.
+    let wild_ok = write_fixture(
+        tmp.path(),
+        "wild_ok.lm.md",
+        r#"```lumen
+import defs: *
+
+cell main() -> String
+  let logged = handle
+    perform Logger.log("w")
+  with
+    Logger.log(m) => resume("[" + m + "]")
+  end
+  return "{ANSWER}:{logged}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&wild_ok, tmp.path(), &["42:[w]"]);
+
+    // 3. Private visibility & imported-trait signature/missing-method diagnostics.
+    let negative_cases: &[(&str, &str, &str)] = &[
+        (
+            "priv_const_named.lm.md",
+            "```lumen\nimport defs: SECRET_CONST\ncell main() -> Int\n  return SECRET_CONST\nend\n```\n",
+            "private",
+        ),
+        (
+            "priv_const_wild.lm.md",
+            "```lumen\nimport defs: *\ncell main() -> Int\n  return SECRET_CONST\nend\n```\n",
+            "private",
+        ),
+        (
+            "priv_eff_named.lm.md",
+            "```lumen\nimport defs: SecretEff\ncell main() -> Int\n  return 0\nend\n```\n",
+            "private",
+        ),
+        (
+            "priv_eff_wild.lm.md",
+            "```lumen\nimport defs: *\ncell main() -> Int\n  return handle\n    perform SecretEff.hidden()\n  with\n    SecretEff.hidden() => resume(1)\n  end\nend\n```\n",
+            "private",
+        ),
+        (
+            "priv_trait_named.lm.md",
+            "```lumen\nimport defs: SecretTrait\ncell main() -> Int\n  return 0\nend\n```\n",
+            "private",
+        ),
+        (
+            "priv_trait_wild.lm.md",
+            "```lumen\nimport defs: *\nrecord X\n  v: Int\nend\nimpl SecretTrait for X\n  cell nope(self) -> Int\n    return 1\n  end\nend\ncell main() -> Int\n  return 0\nend\n```\n",
+            "private",
+        ),
+        (
+            "imported_trait_missing_super_method.lm.md",
+            "```lumen\nimport defs: Pretty\nrecord Bad\n  v: Int\nend\nimpl Pretty for Bad\n  cell render(self, prefix: String) -> String\n    return prefix\n  end\nend\ncell main() -> Int\n  return 0\nend\n```\n",
+            "tag",
+        ),
+        (
+            "imported_trait_sig_mismatch.lm.md",
+            "```lumen\nimport defs: Pretty\nrecord BadSig\n  v: Int\nend\nimpl Pretty for BadSig\n  cell tag(self) -> String\n    return \"ok\"\n  end\n  cell render(self, prefix: Int) -> String\n    return \"bad\"\n  end\nend\ncell main() -> Int\n  return 0\nend\n```\n",
+            "render",
+        ),
+    ];
+
+    for (name, src, expected) in negative_cases {
+        let file = write_fixture(tmp.path(), name, src);
+        let (ok, stdout, stderr) = check_file(&file, tmp.path());
+        assert!(
+            !ok,
+            "{name} must fail check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.to_lowercase().contains(&expected.to_lowercase()),
+            "{name}: expected {expected:?}, got:\n{combined}"
+        );
+    }
 }
 
 // ============================================================================
@@ -2802,103 +3104,6 @@ end
     let combined = format!("{stdout}\n{stderr}");
     assert!(
         combined.contains("unhandled effect: database.query"),
-        "unexpected diagnostic:\n{combined}"
-    );
-}
-
-#[test]
-fn known_drift_transitive_import_drops_exports_when_mid_imports_record() {
-    // Documented in SPEC.md §12:
-    // When `mid` imports a record `Item` from `leaf` and exports `pub enum Kind`
-    // alongside `pub cell make_item() -> Item`, standalone `resolve(&mid)` in
-    // `lib.rs` fails on `Item` and silently drops all exports of `mid`.
-    let tmp = TempDir::new("conf-drift-transitive-rec");
-    write_fixture(
-        tmp.path(),
-        "leaf.lm.md",
-        r#"```lumen
-pub record Item
-  label: String
-end
-```
-"#,
-    );
-    write_fixture(
-        tmp.path(),
-        "mid.lm.md",
-        r#"```lumen
-import leaf: Item
-
-pub enum Kind
-  Alpha
-end
-
-pub cell make_item(s: String) -> Item
-  return Item(label: s)
-end
-```
-"#,
-    );
-    let entry = write_fixture(
-        tmp.path(),
-        "main.lm.md",
-        r#"```lumen
-import mid: make_item, Kind
-
-cell main() -> String
-  let _k: Kind = Alpha
-  return make_item("x").label
-end
-```
-"#,
-    );
-
-    let (ok, stdout, stderr) = check_file(&entry, tmp.path());
-    assert!(
-        !ok,
-        "expected known baseline transitive-import export drop (if fixed, promote to section 4)"
-    );
-    let combined = format!("{stdout}\n{stderr}");
-    assert!(
-        combined.contains("cannot find a type named `Kind`") || combined.contains("Kind"),
-        "unexpected diagnostic:\n{combined}"
-    );
-}
-
-#[test]
-fn known_drift_pub_const_import_not_found() {
-    // Documented in SPEC.md §4.4 & §12:
-    // `pub const` is not imported into `base_symbols` by `compile_with_imports_internal`.
-    let tmp = TempDir::new("conf-drift-pub-const");
-    write_fixture(
-        tmp.path(),
-        "consts.lm.md",
-        r#"```lumen
-pub const ANSWER: Int = 42
-```
-"#,
-    );
-    let entry = write_fixture(
-        tmp.path(),
-        "main.lm.md",
-        r#"```lumen
-import consts: ANSWER
-
-cell main() -> Int
-  return ANSWER
-end
-```
-"#,
-    );
-
-    let (ok, stdout, stderr) = check_file(&entry, tmp.path());
-    assert!(
-        !ok,
-        "expected known baseline pub const import failure (if fixed, promote to section 4)"
-    );
-    let combined = format!("{stdout}\n{stderr}");
-    assert!(
-        combined.contains("ANSWER") && combined.contains("not found"),
         "unexpected diagnostic:\n{combined}"
     );
 }

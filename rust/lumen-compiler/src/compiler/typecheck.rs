@@ -2872,27 +2872,35 @@ impl<'a> TypeChecker<'a> {
 
     /// Look up a declared `effect` operation by exact `(effect_name, operation)`.
     /// Reports mismatches when `effect_name` matches a declared effect with the wrong
-    /// casing or references an undeclared operation on that effect.
+    /// casing or references an undeclared operation on that effect, and reports uses
+    /// of private wildcard-imported effects as `UndefinedVar` so `split_private_uses`
+    /// surfaces them as `ResolveError::PrivateImport`.
     fn lookup_declared_effect_op(
         &mut self,
         effect_name: &str,
         operation: &str,
         line: usize,
     ) -> Option<crate::compiler::resolve::CellInfo> {
-        let declared_effect = self.symbols.effects.get(effect_name).or_else(|| {
-            self.symbols
+        let Some(declared_effect) = self.symbols.effects.get(effect_name) else {
+            if let Some((key, _)) = self
+                .symbols
                 .effects
-                .values()
-                .find(|e| e.name.eq_ignore_ascii_case(effect_name))
-        })?;
-        if declared_effect.name != effect_name {
-            self.errors.push(TypeError::Mismatch {
-                expected: format!("effect '{}'", declared_effect.name),
-                actual: format!("effect '{}'", effect_name),
-                line,
-            });
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(effect_name))
+            {
+                self.errors.push(TypeError::Mismatch {
+                    expected: format!("effect '{}'", key),
+                    actual: format!("effect '{}'", effect_name),
+                    line,
+                });
+            } else if self.symbols.private_imports.contains_key(effect_name) {
+                self.errors.push(TypeError::UndefinedVar {
+                    name: effect_name.to_string(),
+                    line,
+                });
+            }
             return None;
-        }
+        };
         let fq_name = format!("{}.{}", effect_name, operation);
         let op_info = if declared_effect.operations.iter().any(|op| op == operation) {
             self.symbols.cells.get(&fq_name).cloned()
@@ -2903,7 +2911,7 @@ impl<'a> TypeChecker<'a> {
             self.errors.push(TypeError::Mismatch {
                 expected: format!(
                     "operation of effect '{}' ({})",
-                    declared_effect.name,
+                    effect_name,
                     declared_effect.operations.join(", ")
                 ),
                 actual: fq_name,

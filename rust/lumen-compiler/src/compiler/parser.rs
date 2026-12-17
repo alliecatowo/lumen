@@ -741,7 +741,7 @@ impl Parser {
             TokenKind::Trait => Ok(Item::Trait(self.parse_trait_def(is_pub)?)),
             TokenKind::Impl => Ok(Item::Impl(self.parse_impl_def()?)),
             TokenKind::Import => Ok(Item::Import(self.parse_import(is_pub)?)),
-            TokenKind::Const => Ok(Item::ConstDecl(self.parse_const_decl()?)),
+            TokenKind::Const => Ok(Item::ConstDecl(self.parse_const_decl(is_pub)?)),
             TokenKind::Macro => Ok(Item::MacroDecl(self.parse_macro_decl()?)),
             TokenKind::Schema => {
                 let start = self.current().span;
@@ -785,7 +785,7 @@ impl Parser {
             }
             TokenKind::Ident(name) => match name.as_str() {
                 "agent" => Ok(Item::Agent(self.parse_agent_decl()?)),
-                "effect" => Ok(Item::Effect(self.parse_effect_decl()?)),
+                "effect" => Ok(Item::Effect(self.parse_effect_decl(is_pub)?)),
                 "handler" => Ok(Item::Handler(self.parse_handler_decl()?)),
                 "bind" => {
                     if matches!(self.peek_n_kind(1), Some(TokenKind::Ident(s)) if s == "effect") {
@@ -2712,7 +2712,7 @@ impl Parser {
         })
     }
 
-    fn parse_const_decl(&mut self) -> Result<ConstDeclDef, ParseError> {
+    fn parse_const_decl(&mut self, is_pub: bool) -> Result<ConstDeclDef, ParseError> {
         let start = self.expect(&TokenKind::Const)?.span;
         let name = self.expect_ident()?;
         let type_ann = if matches!(self.peek_kind(), TokenKind::Colon) {
@@ -2728,6 +2728,7 @@ impl Parser {
             name,
             type_ann,
             value,
+            is_pub,
             span,
         })
     }
@@ -3044,7 +3045,7 @@ impl Parser {
         })
     }
 
-    fn parse_effect_decl(&mut self) -> Result<EffectDecl, ParseError> {
+    fn parse_effect_decl(&mut self, is_pub: bool) -> Result<EffectDecl, ParseError> {
         let start = self.current().span;
         let kw = self.expect_ident()?;
         if kw != "effect" {
@@ -3101,6 +3102,7 @@ impl Parser {
         Ok(EffectDecl {
             name,
             operations,
+            is_pub,
             span: start.merge(end_span),
         })
     }

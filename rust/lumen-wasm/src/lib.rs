@@ -224,15 +224,24 @@ fn format_value_resolved(value: &Value, strings: &StringTable, quoted: bool) -> 
             }
         }
         Value::Union(u) => {
-            let tag = strings.resolve(u.tag).unwrap_or("<unknown>");
-            if matches!(*u.payload, Value::Null) {
-                tag.to_string()
-            } else {
-                format!(
+            let resolved_tag = strings.resolve(u.tag);
+            let tag = resolved_tag.unwrap_or("<unknown>");
+            match u.payload.as_ref() {
+                Value::Null => tag.to_string(),
+                // Named-field enum variants lower to `Value::Union` wrapping a synthetic
+                // `Value::Record` whose `type_name` equals the variant tag; format the inner
+                // record directly to avoid double-wrapping (e.g., `Circle(Circle(radius: 5.0))`).
+                // Matches `Value::as_string_resolved`: a positional enum variant whose tag matches
+                // a wrapped record's `type_name` shares this runtime representation until
+                // variant-kind metadata is tracked in LIR/VM.
+                Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                    format_value_resolved(&u.payload, strings, true)
+                }
+                payload => format!(
                     "{}({})",
                     tag,
-                    format_value_resolved(&u.payload, strings, true)
-                )
+                    format_value_resolved(payload, strings, true)
+                ),
             }
         }
         _ => value.display_pretty(),
@@ -2247,5 +2256,253 @@ end
             assert!(hr_res.is_err());
             assert!(hr_res.to_json().contains("host clock"));
         }
+    }
+
+    #[test]
+    fn test_run_formats_named_enum_variants_without_double_wrapping() {
+        let single_field = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> Shape
+  return Circle(radius: 5.0)
+end
+"#;
+        let res_single = run(single_field, None);
+        assert!(
+            res_single.is_ok(),
+            "single-field named enum failed: {}",
+            res_single.to_json()
+        );
+        let j_single: serde_json::Value = serde_json::from_str(&res_single.to_json()).unwrap();
+        assert_eq!(j_single["value"], "Circle(radius: 5.0)");
+        assert_eq!(j_single["ok"], "Circle(radius: 5.0)");
+        assert_ne!(j_single["value"], "Circle(Circle(radius: 5.0))");
+
+        let single_snippet = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell example() -> Shape
+  return Circle(radius: 5.0)
+end
+"#;
+        let res_snippet = run_snippet(single_snippet, None);
+        assert!(
+            res_snippet.is_ok(),
+            "run_snippet named enum failed: {}",
+            res_snippet.to_json()
+        );
+        let j_snippet: serde_json::Value = serde_json::from_str(&res_snippet.to_json()).unwrap();
+        assert_eq!(j_snippet["value"], "Circle(radius: 5.0)");
+        assert_eq!(j_snippet["ok"], "Circle(radius: 5.0)");
+        assert_eq!(j_snippet["entry"], "example");
+
+        let multi_field = r#"enum Event
+  Msg(code: Int, text: String)
+end
+
+cell main() -> Event
+  return Msg(code: 200, text: "hi")
+end
+"#;
+        let res_multi = run(multi_field, None);
+        assert!(
+            res_multi.is_ok(),
+            "multi-field named enum failed: {}",
+            res_multi.to_json()
+        );
+        let j_multi: serde_json::Value = serde_json::from_str(&res_multi.to_json()).unwrap();
+        assert_eq!(j_multi["value"], "Msg(code: 200, text: \"hi\")");
+        assert_eq!(j_multi["ok"], "Msg(code: 200, text: \"hi\")");
+
+        let recursive = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell main() -> Node
+  return Cons(value: 1, next: Cons(value: 2, next: Nil))
+end
+"#;
+        let res_rec = run(recursive, None);
+        assert!(
+            res_rec.is_ok(),
+            "recursive named enum failed: {}",
+            res_rec.to_json()
+        );
+        let j_rec: serde_json::Value = serde_json::from_str(&res_rec.to_json()).unwrap();
+        assert_eq!(
+            j_rec["value"],
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+        assert_eq!(
+            j_rec["ok"],
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+
+        let list_container = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> list[Shape]
+  return [Circle(radius: 5.0), Point]
+end
+"#;
+        let res_list = run(list_container, None);
+        assert!(
+            res_list.is_ok(),
+            "list container named enum failed: {}",
+            res_list.to_json()
+        );
+        let j_list: serde_json::Value = serde_json::from_str(&res_list.to_json()).unwrap();
+        assert_eq!(j_list["value"], "[Circle(radius: 5.0), Point]");
+        assert_eq!(j_list["ok"], "[Circle(radius: 5.0), Point]");
+
+        let tuple_container = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> tuple[Shape, Shape]
+  return (Circle(radius: 5.0), Point)
+end
+"#;
+        let res_tuple = run(tuple_container, None);
+        assert!(
+            res_tuple.is_ok(),
+            "tuple container named enum failed: {}",
+            res_tuple.to_json()
+        );
+        let j_tuple: serde_json::Value = serde_json::from_str(&res_tuple.to_json()).unwrap();
+        assert_eq!(j_tuple["value"], "(Circle(radius: 5.0), Point)");
+        assert_eq!(j_tuple["ok"], "(Circle(radius: 5.0), Point)");
+    }
+
+    #[test]
+    fn test_run_preserves_positional_record_enum_and_neighboring_controls() {
+        let positional_record = r#"record Pt
+  x: Int
+  y: Int
+end
+
+enum Holder
+  Wrap(Pt)
+end
+
+cell main() -> Holder
+  return Wrap(Pt(x: 1, y: 2))
+end
+"#;
+        let res_wrap = run(positional_record, None);
+        assert!(
+            res_wrap.is_ok(),
+            "positional record enum failed: {}",
+            res_wrap.to_json()
+        );
+        let j_wrap: serde_json::Value = serde_json::from_str(&res_wrap.to_json()).unwrap();
+        assert_eq!(j_wrap["value"], "Wrap(Pt(x: 1, y: 2))");
+        assert_eq!(j_wrap["ok"], "Wrap(Pt(x: 1, y: 2))");
+
+        let bare_record = r#"record Pt
+  x: Int
+  y: Int
+end
+
+cell main() -> Pt
+  return Pt(x: 1, y: 2)
+end
+"#;
+        let res_rec = run(bare_record, None);
+        assert!(
+            res_rec.is_ok(),
+            "bare record return failed: {}",
+            res_rec.to_json()
+        );
+        let j_rec: serde_json::Value = serde_json::from_str(&res_rec.to_json()).unwrap();
+        assert_eq!(j_rec["value"], "Pt(x: 1, y: 2)");
+        assert_eq!(j_rec["ok"], "Pt(x: 1, y: 2)");
+
+        let unit_variant = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> Shape
+  return Point
+end
+"#;
+        let res_unit = run(unit_variant, None);
+        assert!(
+            res_unit.is_ok(),
+            "unit enum variant failed: {}",
+            res_unit.to_json()
+        );
+        let j_unit: serde_json::Value = serde_json::from_str(&res_unit.to_json()).unwrap();
+        assert_eq!(j_unit["value"], "Point");
+        assert_eq!(j_unit["ok"], "Point");
+
+        let scalar_variant = r#"enum Switch
+  On(Int)
+  Off
+end
+
+cell main() -> Switch
+  return On(7)
+end
+"#;
+        let res_scalar = run(scalar_variant, None);
+        assert!(
+            res_scalar.is_ok(),
+            "scalar positional enum variant failed: {}",
+            res_scalar.to_json()
+        );
+        let j_scalar: serde_json::Value = serde_json::from_str(&res_scalar.to_json()).unwrap();
+        assert_eq!(j_scalar["value"], "On(7)");
+        assert_eq!(j_scalar["ok"], "On(7)");
+
+        let union_narrowing = r#"cell main() -> String
+  let x: Int | String = "hi"
+  match x
+    n: Int -> return to_string(n)
+    s: String -> return s
+  end
+end
+"#;
+        let res_union = run(union_narrowing, None);
+        assert!(
+            res_union.is_ok(),
+            "untagged union narrowing failed: {}",
+            res_union.to_json()
+        );
+        let j_union: serde_json::Value = serde_json::from_str(&res_union.to_json()).unwrap();
+        assert_eq!(j_union["value"], "hi");
+        assert_eq!(j_union["ok"], "hi");
+    }
+
+    #[test]
+    fn test_format_value_resolved_unresolved_union_tag_does_not_elide_unknown_record() {
+        let strings = StringTable::new();
+        assert_eq!(strings.resolve(9999), None);
+
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("x".to_string(), Value::Int(1));
+        let rec = Value::Record(std::sync::Arc::new(
+            lumen_runtime::vm::values::RecordValue {
+                type_name: "<unknown>".to_string(),
+                fields,
+            },
+        ));
+        let u = Value::Union(lumen_runtime::vm::values::UnionValue {
+            tag: 9999,
+            payload: std::sync::Arc::new(rec),
+        });
+        assert_eq!(
+            format_value_resolved(&u, &strings, false),
+            "<unknown>(<unknown>(x: 1))"
+        );
     }
 }

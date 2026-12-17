@@ -163,6 +163,29 @@ class TestReview(unittest.TestCase):
         self.assertRaises(ValueError, review.review, ENV)
         self.assertEqual(self.messages, 0)
 
+    def test_informational_note_on_pass(self):
+        self.verdict["findings"] = [dict(file="example.py", line=1, side="RIGHT", evidence="value = 2",
+            severity="info", category="correctness", title="Note", description="Check", recommendation="Verify")]
+        result, n, m = review.review(ENV)
+        self.assertTrue(review.clean_verdict(result))
+        self.assertIn("Note", review.report(result, n, m))
+        from dataclasses import replace
+        self.assertFalse(review.clean_verdict(replace(result, verdict="FAIL")))
+        self.assertFalse(review.clean_verdict(replace(result, findings=[replace(result.findings[0], severity="low")])))
+
+    def test_many_small_files(self):
+        count = 32
+        for pr in self.pr:
+            pr.update(changed_files=count, additions=count, deletions=count)
+        self.diff["files"] = [dict(DIFF["files"][0], filename=f"file{i}.py") for i in range(count)]
+        self.assertIn("Clean", review.report(*review.review(ENV)))
+        self.assertEqual(self.messages, 1)
+
+    def test_file_limit(self):
+        self.pr[0]["changed_files"] = review.MAX_FILES + 1
+        self.assertRaises(ValueError, review.review, ENV)
+        self.assertEqual(self.messages, 0)
+
     def test_large_patch(self):
         self.diff["files"][0]["patch"] += "x" * review.MAX_PATCH_BYTES
         self.assertRaises(ValueError, review.review, ENV)

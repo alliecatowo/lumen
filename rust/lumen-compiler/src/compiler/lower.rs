@@ -1771,10 +1771,11 @@ struct Lowerer<'a> {
     loop_stack: Vec<LoopContext>,
     lambda_cells: Vec<LirCell>,
     /// Defer blocks registered so far in the current function scope, each with the
-    /// register of its "has been registered at runtime" flag. Blocks are emitted in
-    /// LIFO order before returns, guarded by the flag, so a `defer` inside a branch
+    /// register of its "has been registered at runtime" flag and the lexical
+    /// variable-to-register bindings captured at the `defer` site. Blocks are emitted
+    /// in LIFO order before returns, guarded by the flag, so a `defer` inside a branch
     /// that was not taken does not run.
-    defer_stack: Vec<(u8, Vec<Stmt>)>,
+    defer_stack: Vec<(u8, Vec<Stmt>, HashMap<String, u16>)>,
     /// Flag registers allocated for the current function scope (zeroed at entry).
     defer_flags: Vec<u8>,
     /// Result register for the next `loop` statement (set when a `loop` is used as
@@ -2475,6 +2476,7 @@ impl<'a> Lowerer<'a> {
                 let jmp_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // Jump to else/end
 
+                let saved = ra.snapshot_bindings();
                 for s in &ifs.then_body {
                     self.lower_stmt(s, ra, consts, instrs);
                 }
@@ -2487,14 +2489,17 @@ impl<'a> Lowerer<'a> {
                     let offset = (else_start - jmp_idx - 1) as i32;
                     instrs[jmp_idx] = Instruction::sax(OpCode::Jmp, offset);
 
+                    ra.restore_bindings(saved.clone());
                     for s in else_body {
                         self.lower_stmt(s, ra, consts, instrs);
                     }
+                    ra.restore_bindings(saved);
 
                     let after_else = instrs.len();
                     let else_offset = (after_else - else_jmp_idx - 1) as i32;
                     instrs[else_jmp_idx] = Instruction::sax(OpCode::Jmp, else_offset);
                 } else {
+                    ra.restore_bindings(saved);
                     let after = instrs.len();
                     let offset = (after - jmp_idx - 1) as i32;
                     instrs[jmp_idx] = Instruction::sax(OpCode::Jmp, offset);
@@ -2506,6 +2511,7 @@ impl<'a> Lowerer<'a> {
                 let iter_reg = self.lower_expr(&fs.iter, ra, consts, instrs);
                 let idx_reg = ra.alloc_temp();
                 let len_reg = ra.alloc_temp();
+                let saved = ra.snapshot_bindings();
                 let elem_reg = ra.alloc_named(&fs.var);
 
                 // idx = 0
@@ -2575,6 +2581,8 @@ impl<'a> Lowerer<'a> {
                         self.lower_stmt(s, ra, consts, instrs);
                     }
                 }
+
+                ra.restore_bindings(saved);
 
                 // idx = idx + 1
                 // Continue jumps target this increment section (not loop_start)
@@ -2802,9 +2810,11 @@ impl<'a> Lowerer<'a> {
                 let cond_jmp = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0));
 
+                let saved = ra.snapshot_bindings();
                 for s in &ws.body {
                     self.lower_stmt(s, ra, consts, instrs);
                 }
+                ra.restore_bindings(saved);
 
                 let back_offset = loop_start as i32 - instrs.len() as i32 - 1;
                 instrs.push(Instruction::sax(OpCode::Jmp, back_offset));
@@ -2835,9 +2845,11 @@ impl<'a> Lowerer<'a> {
                     handle_scope_depth: self.active_handle_scopes.len(),
                 });
 
+                let saved = ra.snapshot_bindings();
                 for s in &ls.body {
                     self.lower_stmt(s, ra, consts, instrs);
                 }
+                ra.restore_bindings(saved);
                 let back_offset = loop_start as i32 - instrs.len() as i32 - 1;
                 instrs.push(Instruction::sax(OpCode::Jmp, back_offset));
 
@@ -2958,7 +2970,9 @@ impl<'a> Lowerer<'a> {
                 let flag = ra.alloc_named(&format!("__defer_{}", self.defer_flags.len()));
                 self.defer_flags.push(flag);
                 instrs.push(Instruction::abc(OpCode::LoadBool, flag, 1, 0));
-                self.defer_stack.push((flag, ds.body.clone()));
+                let defer_bindings = ra.snapshot_bindings();
+                self.defer_stack
+                    .push((flag, ds.body.clone(), defer_bindings));
             }
             Stmt::Yield(ys) => {
                 let val_reg = self.lower_expr(&ys.value, ra, consts, instrs);
@@ -3091,6 +3105,7 @@ impl<'a> Lowerer<'a> {
         let iter_reg = self.lower_expr(&fs.iter, ra, consts, instrs);
         let idx_reg = ra.alloc_temp();
         let len_reg = ra.alloc_temp();
+        let saved = ra.snapshot_bindings();
         let elem_reg = ra.alloc_named(&fs.var);
 
         // idx = 0
@@ -3165,6 +3180,8 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        ra.restore_bindings(saved);
+
         // Patch filter jump
         if let Some(fj) = filter_jmp {
             let body_end = instrs.len();
@@ -3205,19 +3222,29 @@ impl<'a> Lowerer<'a> {
         consts: &mut Vec<Constant>,
         instrs: &mut Vec<Instruction>,
     ) {
+        if self.defer_stack.is_empty() {
+            return;
+        }
         // Clone the defer stack so we can iterate in reverse without borrowing issues
-        let defers: Vec<(u8, Vec<Stmt>)> = self.defer_stack.clone();
-        for (flag, defer_body) in defers.iter().rev() {
+        let defers = self.defer_stack.clone();
+        // Pin live temps (such as a computed return value register) so per-statement
+        // temp recycling inside defer bodies cannot overwrite them before `Return`.
+        let saved_hw = ra.pin_live_temps();
+        let saved_at_ret = ra.snapshot_bindings();
+        for (flag, defer_body, defer_bindings) in defers.iter().rev() {
             // if !flag { skip body }   (Test with c = 0 skips the Jmp when truthy)
             instrs.push(Instruction::abc(OpCode::Test, *flag, 0, 0));
             let skip = instrs.len();
             instrs.push(Instruction::sax(OpCode::Jmp, 0));
+            ra.restore_bindings(defer_bindings.clone());
             for s in defer_body {
                 self.lower_stmt(s, ra, consts, instrs);
             }
             let end = instrs.len();
             instrs[skip] = Instruction::sax(OpCode::Jmp, (end - skip - 1) as i32);
         }
+        ra.restore_bindings(saved_at_ret);
+        ra.unpin_live_temps(saved_hw);
     }
 
     /// Insert `LoadBool flag, false` for each defer flag at the start of a
@@ -5564,10 +5591,12 @@ impl<'a> Lowerer<'a> {
                 let err_val = ra.alloc_temp();
                 instrs.push(Instruction::abc(OpCode::Unbox, err_val, ir, 0));
                 // Bind the error value to the error_binding name
+                let saved = ra.snapshot_bindings();
                 let binding_reg = ra.alloc_named(error_binding);
                 instrs.push(Instruction::abc(OpCode::Move, binding_reg, err_val, 0));
                 let hr = self.lower_expr(handler, ra, consts, instrs);
                 instrs.push(Instruction::abc(OpCode::Move, dest, hr, 0));
+                ra.restore_bindings(saved);
                 let jmp_end = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // placeholder: jump past ok path
                                                                // Patch jmp_ok to here (ok path)
@@ -5811,15 +5840,18 @@ impl<'a> Lowerer<'a> {
                 let jmp_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0));
 
+                let saved = ra.snapshot_bindings();
                 let then_reg = self.lower_expr(then_val, ra, consts, instrs);
                 instrs.push(Instruction::abc(OpCode::Move, dest, then_reg, 0));
                 let else_jmp = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0));
 
+                ra.restore_bindings(saved.clone());
                 let else_start = instrs.len();
                 instrs[jmp_idx] = Instruction::sax(OpCode::Jmp, (else_start - jmp_idx - 1) as i32);
                 let else_reg = self.lower_expr(else_val, ra, consts, instrs);
                 instrs.push(Instruction::abc(OpCode::Move, dest, else_reg, 0));
+                ra.restore_bindings(saved);
 
                 let after = instrs.len();
                 instrs[else_jmp] = Instruction::sax(OpCode::Jmp, (after - else_jmp - 1) as i32);
@@ -5877,6 +5909,7 @@ impl<'a> Lowerer<'a> {
 
                 // For each clause, emit: lower iter, init idx, compute len, loop header
                 // Track (loop_start, break_jmp, idx_reg) for each clause to patch later
+                let saved = ra.snapshot_bindings();
                 let mut loop_info: Vec<(usize, usize, u8)> = Vec::new();
                 for clause in &all_clauses {
                     let iter_reg = self.lower_expr(clause.iter, ra, consts, instrs);
@@ -5981,6 +6014,8 @@ impl<'a> Lowerer<'a> {
                     instrs[break_jmp] =
                         Instruction::sax(OpCode::Jmp, (after_loop - break_jmp - 1) as i32);
                 }
+
+                ra.restore_bindings(saved);
 
                 // For set comprehensions, convert the list to a set using ToSet intrinsic
                 if build_as_list {
@@ -6101,6 +6136,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::BlockExpr(stmts, _) => {
+                let saved = ra.snapshot_bindings();
                 let dest = ra.alloc_temp();
                 for (idx, s) in stmts.iter().enumerate() {
                     if idx == stmts.len() - 1 {
@@ -6144,6 +6180,7 @@ impl<'a> Lowerer<'a> {
                 if stmts.is_empty() {
                     instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                 }
+                ra.restore_bindings(saved);
                 dest
             }
             Expr::WhenExpr {
@@ -6151,6 +6188,7 @@ impl<'a> Lowerer<'a> {
             } => {
                 let dest = ra.alloc_temp();
                 let mut end_jumps = Vec::new();
+                let saved = ra.snapshot_bindings();
                 for arm in arms {
                     let cond_reg = self.lower_expr(&arm.condition, ra, consts, instrs);
                     instrs.push(Instruction::abc(OpCode::Test, cond_reg, 0, 0));
@@ -6158,6 +6196,7 @@ impl<'a> Lowerer<'a> {
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
                     let val = self.lower_expr(&arm.body, ra, consts, instrs);
                     instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
+                    ra.restore_bindings(saved.clone());
                     end_jumps.push(instrs.len());
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
                     let target = instrs.len() as i32 - jmp_idx as i32 - 1;
@@ -6169,6 +6208,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                 }
+                ra.restore_bindings(saved);
                 for idx in end_jumps {
                     let target = instrs.len() as i32 - idx as i32 - 1;
                     instrs[idx] = Instruction::sax(OpCode::Jmp, target);
@@ -6420,7 +6460,9 @@ impl<'a> Lowerer<'a> {
                     ra.restore_bindings(saved_outer_bindings.clone());
                     if let Some(base_reg) = param_base {
                         for (p_idx, param) in handler.params.iter().enumerate() {
-                            ra.bind(&param.name, base_reg + p_idx as u8);
+                            let param_reg = base_reg + p_idx as u8;
+                            ra.bind(&param.name, param_reg);
+                            ra.mark_permanent(param_reg);
                         }
                     }
 

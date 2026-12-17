@@ -630,3 +630,154 @@ end
 
     c.assert_alive();
 }
+
+#[test]
+fn lsp_diagnostics_parity_for_lexical_block_scoping() {
+    let mut c = Client::start();
+
+    let open_and_wait_diags = |c: &mut Client, uri: &str, text: &str| -> Vec<Value> {
+        c.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri, "languageId": "lumen", "version": 1, "text": text } }),
+        );
+        loop {
+            let msg =
+                c.rx.recv_timeout(Duration::from_secs(20))
+                    .expect("publishDiagnostics");
+            if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri {
+                return msg["params"]["diagnostics"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+    };
+
+    // 1. Valid shadowed program across if/else/while/for/loop/comprehension/outer let mut -> 0 diagnostics.
+    let valid_block_scoping = r#"cell main() -> String
+  let x = 10
+  if false
+    let x = "untaken"
+    print(x)
+  else if true
+    let x = "taken"
+    print(x)
+  else
+    let x = 3
+    print(x)
+  end
+
+  let mut wsum = 0
+  let mut i = 0
+  while i < 3
+    wsum = wsum + x
+    let x = 99
+    i = i + 1
+  end
+
+  let xs = [1, 2, 3]
+  let mut fsum = 0
+  for xs in xs
+    fsum = fsum + xs
+  end
+
+  let mut lsum = 0
+  let mut k = 0
+  loop
+    if k >= 3
+      break
+    end
+    k = k + 1
+    if k == 2
+      let x = 77
+      continue
+    end
+    lsum = lsum + x
+    let x = 99
+  end
+
+  let mut m = 10
+  if true
+    m = 25
+  end
+  if true
+    let mut m = 99
+    m = 100
+  end
+
+  let mut cx = 100
+  let doubled = [cx * 2 for cx in [1, 2, 3]]
+  cx = cx + 5
+
+  return "{x}|{wsum}|{len(xs)}:{fsum}|{lsum}|{m}|{len(doubled)}:{cx}"
+end
+"#;
+    let valid_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_valid.lm", valid_block_scoping);
+    assert!(
+        valid_diags.is_empty(),
+        "valid lexical block-scoping program should produce 0 LSP diagnostics, got: {valid_diags:?}"
+    );
+
+    // 2. Inner-variable escape after `if` -> diagnostic with E041 and `undefined variable`.
+    let if_escape = r"cell main() -> Int
+  if true
+    let only_inner = 1
+  end
+  return only_inner
+end
+";
+    let escape_diags = open_and_wait_diags(&mut c, "file:///block_scope_if_escape.lm", if_escape);
+    assert!(
+        escape_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E041")
+                && d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("undefined variable")
+                && d["message"].as_str().unwrap_or("").contains("only_inner")
+        }),
+        "inner-variable escape after if must emit E041 undefined variable diagnostic, got: {escape_diags:?}"
+    );
+
+    // 3. Immutable outer assignment inside `if` -> diagnostic with E049 and `immutable`.
+    let immut_outer = r"cell main() -> Int
+  let x = 10
+  if true
+    x = 20
+  end
+  return x
+end
+";
+    let immut_outer_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_immut_outer.lm", immut_outer);
+    assert!(
+        immut_outer_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E049")
+                && d["message"].as_str().unwrap_or("").contains("immutable")
+        }),
+        "immutable outer assignment inside if must emit E049 immutable diagnostic, got: {immut_outer_diags:?}"
+    );
+
+    // 4. Immutable inner shadow of outer `let mut` -> diagnostic with E049 and `immutable`.
+    let immut_inner = r"cell main() -> Int
+  let mut x = 10
+  if true
+    let x = 99
+    x = 100
+  end
+  return x
+end
+";
+    let immut_inner_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_immut_inner.lm", immut_inner);
+    assert!(
+        immut_inner_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E049")
+                && d["message"].as_str().unwrap_or("").contains("immutable")
+        }),
+        "immutable inner shadow assignment must emit E049 immutable diagnostic, got: {immut_inner_diags:?}"
+    );
+
+    c.assert_alive();
+}

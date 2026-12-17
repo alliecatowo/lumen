@@ -592,5 +592,41 @@ end
         "impossible union typed match arm must produce LSP diagnostic, got: {disjoint_diags:?}"
     );
 
+    // 6. Named-field enum variant payloads (L2) parity in LSP.
+    let named_enum_ok = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell sum(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum(rest)
+    Node.Nil -> return 0
+  end
+end
+
+cell main() -> Int
+  let xs = Cons(value: 10, next: Cons(next: Nil, value: 32))
+  return sum(xs)
+end
+"#;
+    let ne_diags = open_and_wait_diags(&mut c, "file:///named_enum_ok.lm", named_enum_ok);
+    assert!(
+        ne_diags.is_empty(),
+        "valid named-field enum should produce 0 LSP diagnostics, got: {ne_diags:?}"
+    );
+
+    let named_enum_bad = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
+    let ne_bad_diags = open_and_wait_diags(&mut c, "file:///named_enum_bad.lm", named_enum_bad);
+    let ne_bad_joined: String = ne_bad_diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !ne_bad_diags.is_empty() && ne_bad_joined.contains("expected Int, got String"),
+        "named-field enum type mismatch must produce LSP diagnostic, got: {ne_bad_diags:?}"
+    );
+
     c.assert_alive();
 }

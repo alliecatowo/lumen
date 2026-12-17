@@ -466,7 +466,18 @@ impl Formatter {
         self.push_indent();
         for variant in &enm.variants {
             let mut line = variant.name.clone();
-            if let Some(payload) = &variant.payload {
+            if !variant.fields.is_empty() {
+                line.push('(');
+                for (i, (field_name, field_ty)) in variant.fields.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    line.push_str(field_name);
+                    line.push_str(": ");
+                    line.push_str(&self.fmt_type(field_ty));
+                }
+                line.push(')');
+            } else if let Some(payload) = &variant.payload {
                 line.push('(');
                 line.push_str(&self.fmt_type(payload));
                 line.push(')');
@@ -2109,5 +2120,27 @@ end
             printed_priv.starts_with("effect Secret\n"),
             "expected `effect Secret`, got:\n{printed_priv}"
         );
+    }
+
+    #[test]
+    fn test_enum_named_field_variant_formatting() {
+        let input = "enum Node\n    Cons(value: Int, next: Node)\n    Nil\nend";
+        let expected = "enum Node\n  Cons(value: Int, next: Node)\n  Nil\nend\n";
+
+        let (printed, items) = pretty_print(input).expect("enum Node should parse");
+        assert_eq!(items, 1);
+        assert_eq!(printed, expected);
+
+        let output = format_lumen_code(input);
+        assert_eq!(output, expected);
+        assert_eq!(format_lumen_code(&output), expected);
+
+        // Verify unit, positional, and named-field variants all round-trip cleanly together.
+        let mixed =
+            "enum Entry\n    Empty\n    Wrapped(String)\n    Pair(key: String, count: Int)\nend";
+        let mixed_expected =
+            "enum Entry\n  Empty\n  Wrapped(String)\n  Pair(key: String, count: Int)\nend\n";
+        assert_eq!(format_lumen_code(mixed), mixed_expected);
+        assert_eq!(format_lumen_code(mixed_expected), mixed_expected);
     }
 }

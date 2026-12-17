@@ -283,6 +283,8 @@ struct ModuleExports {
     consts: HashMap<String, compiler::resolve::ConstInfo>,
     effects: HashMap<String, EffectExport>,
     traits: HashMap<String, compiler::resolve::TraitInfo>,
+    /// Methods from `impl Trait for Type` blocks keyed by exported type name.
+    impl_methods: HashMap<String, Vec<(String, compiler::resolve::CellInfo)>>,
 }
 
 /// Output of compiling a single module through the unified import-aware pipeline.
@@ -497,6 +499,20 @@ fn compile_with_imports_internal(
                         if import.is_pub {
                             reexports.types.insert(name.clone(), info.clone());
                         }
+                        if let Some(methods) = compiled.exports.impl_methods.get(&name) {
+                            if import.is_pub {
+                                let entry = reexports.impl_methods.entry(name.clone()).or_default();
+                                for (mname, minfo) in methods {
+                                    if !entry.iter().any(|(existing, _)| existing == mname) {
+                                        entry.push((mname.clone(), minfo.clone()));
+                                    }
+                                }
+                            }
+                            for (mname, minfo) in methods {
+                                base_symbols
+                                    .import_cell(format!("{}.{}", name, mname), minfo.clone());
+                            }
+                        }
                         base_symbols.import_type(name, info);
                     } else {
                         wildcard_private
@@ -616,12 +632,36 @@ fn compile_with_imports_internal(
                     }
 
                     if let Some(type_info) = compiled.exports.types.get(symbol_name) {
+                        // Preserve canonical `RecordDef.name` / `EnumDef.name` inside `type_info`
+                        // (matching `LirModule.types` and `NewRecord`) while keying
+                        // `base_symbols.types` and `reexports.types` under `local_name`.
                         if import.is_pub {
                             reexports
                                 .types
                                 .insert(local_name.clone(), type_info.clone());
                         }
                         base_symbols.import_type(local_name.clone(), type_info.clone());
+                        if let Some(methods) = compiled.exports.impl_methods.get(symbol_name) {
+                            if import.is_pub {
+                                let entry = reexports
+                                    .impl_methods
+                                    .entry(local_name.clone())
+                                    .or_default();
+                                for (mname, minfo) in methods {
+                                    if !entry.iter().any(|(existing, _)| existing == mname) {
+                                        entry.push((mname.clone(), minfo.clone()));
+                                    }
+                                }
+                            }
+                            for (mname, minfo) in methods {
+                                let local_fq = format!("{}.{}", local_name, mname);
+                                base_symbols.import_cell(local_fq.clone(), minfo.clone());
+                                if local_name != symbol_name {
+                                    cell_aliases
+                                        .push((format!("{}.{}", symbol_name, mname), local_fq));
+                                }
+                            }
+                        }
                         found = true;
                     }
 
@@ -815,6 +855,27 @@ fn build_module_exports(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Export `impl Trait for Type` methods for any type present in `exports.types`
+    // (including both locally declared types and `pub import` re-exported types).
+    for item in &program.items {
+        if let Item::Impl(imp) = item {
+            if exports.types.contains_key(&imp.target_type) {
+                let entry = exports
+                    .impl_methods
+                    .entry(imp.target_type.clone())
+                    .or_default();
+                for method in &imp.cells {
+                    let fq_name = format!("{}.{}", imp.target_type, method.name);
+                    if let Some(cell_info) = symbols.cells.get(&fq_name) {
+                        if !entry.iter().any(|(existing, _)| existing == &method.name) {
+                            entry.push((method.name.clone(), cell_info.clone()));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2302,6 +2363,203 @@ end
             format!("{err:?}").contains("PrivateImport")
                 && format!("{err:?}").contains("SecretEff"),
             "expected PrivateImport for SecretEff, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_named_field_enum_variant_compile_and_typecheck() {
+        // Named-field construction, dot access, record-style destructuring,
+        // positional destructuring, and qualified enum paths.
+        let src = r#"
+enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell sum_named(list: Node) -> Int
+  match list
+    Cons(value: v, next: rest) -> return v + sum_named(rest)
+    Nil -> return 0
+  end
+end
+
+cell sum_dot(list: Node) -> Int
+  match list
+    Cons -> return list.value + sum_dot(list.next)
+    Nil -> return 0
+  end
+end
+
+cell sum_qualified(list: Node) -> Int
+  match list
+    Node.Cons(h, t) -> return h + sum_qualified(t)
+    Node.Nil -> return 0
+  end
+end
+
+cell main() -> Int
+  let a = Cons(value: 1, next: Nil)
+  let b = Node.Cons(value: 2, next: a)
+  return sum_named(b) + sum_dot(b) + sum_qualified(b)
+end
+"#;
+        let module = compile_raw(src).expect("named-field enum program should compile");
+        let main_cell = module
+            .cells
+            .iter()
+            .find(|c| c.name == "main")
+            .expect("main cell");
+        let has_cons_record = main_cell.instructions.iter().any(|i| {
+            i.op == compiler::lir::OpCode::NewRecord
+                && module.strings.get(i.bx() as usize).map(String::as_str) == Some("Cons")
+        });
+        assert!(
+            has_cons_record,
+            "named-field variant Cons should emit NewRecord(\"Cons\") payload"
+        );
+
+        // Unknown field in named-field enum variant constructor
+        let bad_field = r#"
+enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell main() -> Node
+  return Cons(value: 1, bogus: Nil)
+end
+"#;
+        let err = compile_raw(bad_field).expect_err("unknown variant field should fail");
+        assert!(
+            format!("{err:?}").contains("UnknownField"),
+            "expected UnknownField, got: {err:?}"
+        );
+
+        // Wrong field type in named-field enum variant constructor
+        let bad_type = r#"
+enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell main() -> Node
+  return Cons(value: "oops", next: Nil)
+end
+"#;
+        let err = compile_raw(bad_type).expect_err("wrong variant field type should fail");
+        assert!(
+            format!("{err:?}").contains("Mismatch"),
+            "expected Mismatch, got: {err:?}"
+        );
+
+        // Unknown field in RecordDestructure match pattern on enum variant
+        let bad_destructure = r#"
+enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell f(n: Node) -> Int
+  match n
+    Cons(nope: v) -> return 1
+    Nil -> return 0
+  end
+end
+"#;
+        let err = compile_raw(bad_destructure).expect_err("unknown destructure field should fail");
+        assert!(
+            format!("{err:?}").contains("UnknownField"),
+            "expected UnknownField, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_aliased_record_constructor_and_reexport() {
+        let leaf = "pub record Boxed\n  v: Int\nend\n";
+        let mid = "pub import leaf: Boxed as ReBox\n";
+        let main = r#"import leaf: Boxed as MyBox
+import mid: ReBox
+
+cell main() -> Int
+  let a = MyBox(v: 40)
+  let b = ReBox(v: 2)
+  return a.v + b.v
+end
+"#;
+        let resolver = |name: &str| match name {
+            "leaf" => Some(leaf.to_string()),
+            "mid" => Some(mid.to_string()),
+            _ => None,
+        };
+        let module = compile_raw_with_imports(main, &resolver)
+            .expect("aliased record ctor and re-export should compile");
+        let main_cell = module
+            .cells
+            .iter()
+            .find(|c| c.name == "main")
+            .expect("main cell");
+        let boxed_new_records = main_cell
+            .instructions
+            .iter()
+            .filter(|i| {
+                i.op == compiler::lir::OpCode::NewRecord
+                    && module.strings.get(i.bx() as usize).map(String::as_str) == Some("Boxed")
+            })
+            .count();
+        assert_eq!(
+            boxed_new_records, 2,
+            "both MyBox and ReBox constructors should emit NewRecord(\"Boxed\")"
+        );
+    }
+
+    #[test]
+    fn test_cross_module_impl_methods_and_aliases() {
+        let cross_defs = r#"
+pub record Card
+  label: String
+end
+
+pub trait Pretty
+  cell fmt(c: Card, prefix: String) -> String
+end
+
+impl Pretty for Card
+  cell fmt(c: Card, prefix: String) -> String
+    return prefix + ":" + c.label
+  end
+end
+"#;
+        let reexp = "pub import cross_defs: Card as ReCard\n";
+        let main = r#"import cross_defs: Card, Pretty
+import cross_defs: Card as MyCard
+import reexp: ReCard
+
+cell main() -> String
+  let c1 = Card(label: "a")
+  let c2 = MyCard(label: "b")
+  let c3 = ReCard(label: "c")
+  return Card.fmt(c1, "q") + MyCard.fmt(c2, "r") + ReCard.fmt(c3, "s")
+end
+"#;
+        let resolver = |name: &str| match name {
+            "cross_defs" => Some(cross_defs.to_string()),
+            "reexp" => Some(reexp.to_string()),
+            _ => None,
+        };
+        let module = compile_raw_with_imports(main, &resolver)
+            .expect("cross-module impl methods should compile");
+        let cell_names: Vec<&str> = module.cells.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            cell_names.contains(&"Card.fmt"),
+            "expected Card.fmt in LIR cells: {cell_names:?}"
+        );
+        assert!(
+            cell_names.contains(&"MyCard.fmt"),
+            "expected MyCard.fmt alias in LIR cells: {cell_names:?}"
+        );
+        assert!(
+            cell_names.contains(&"ReCard.fmt"),
+            "expected ReCard.fmt alias in LIR cells: {cell_names:?}"
         );
     }
 }

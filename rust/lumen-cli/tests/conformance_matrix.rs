@@ -669,6 +669,132 @@ end
     }
 }
 
+#[test]
+fn types_named_enum_variant_payloads_and_qualified_patterns_execute() {
+    // Promoted from L2 (docs/reference/types.md:148-151 & declarations.md:76-96):
+    // Named-field enum variants construct, compare order-independently, destructure
+    // (named, shorthand, open `..`, positional, qualified `Node.Cons`/`Node.Nil`),
+    // support field dot access (`list.value`, `list.next`), and validate fields/types.
+    let tmp = TempDir::new("conf-types-named-enum");
+    let ok_file = write_fixture(
+        tmp.path(),
+        "named_enum_full.lm.md",
+        r#"```lumen
+enum MyRes
+  MyOk(value: Int)
+  MyErr(message: String)
+end
+
+enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell sum_dot(list: Node) -> Int
+  match list
+    Cons -> return list.value + sum_dot(list.next)
+    Nil -> return 0
+  end
+end
+
+cell sum_named(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum_named(rest)
+    Node.Nil -> return 0
+  end
+end
+
+cell sum_positional(list: Node) -> Int
+  match list
+    Cons(v, rest) -> return v + sum_positional(rest)
+    Nil -> return 0
+  end
+end
+
+cell head_open(list: Node) -> Int
+  match list
+    Cons(value: v, ..) -> return v
+    Nil -> return -1
+  end
+end
+
+cell main() -> String
+  let r = MyOk(value: 42)
+  let rv = match r
+    MyOk(value: v) -> v
+    MyErr(_) -> -1
+  end
+  let rv_short = match r
+    MyOk(value:) -> value
+    MyErr(_) -> -1
+  end
+  let rv_pos = match r
+    MyOk(v) -> v
+    MyErr(_) -> -1
+  end
+  let xs = Cons(value: 10, next: Cons(next: Nil, value: 20))
+  let ys = Node.Cons(value: 10, next: Node.Cons(value: 20, next: Node.Nil))
+  let eq_ok = xs == ys
+  return "{rv}:{rv_short}:{rv_pos}:{sum_dot(xs)}:{sum_named(xs)}:{sum_positional(xs)}:{head_open(xs)}:{eq_ok}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&ok_file, tmp.path(), &["42:42:42:30:30:30:10:true"]);
+
+    // Verify the real `examples/linked_list.lm.md` example executes end-to-end without crashing!
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let linked_list_example = repo_root.join("examples/linked_list.lm.md");
+    assert_check_and_run_both_modes_contains(
+        &linked_list_example,
+        &repo_root,
+        &["Length: 3", "Sum: 60"],
+    );
+
+    // Negative compile-time diagnostics: unknown field, missing field, wrong type,
+    // unknown destructured field, and missing variant exhaustiveness.
+    let bad_cases: &[(&str, &str, &str)] = &[
+        (
+            "bad_unknown_ctor_field.lm",
+            "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(nope: 1)\nend\n",
+            "nope",
+        ),
+        (
+            "bad_missing_ctor_field.lm",
+            "enum Node\n  Cons(value: Int, next: Node)\n  Nil\nend\ncell main() -> Node\n  return Cons(value: 1)\nend\n",
+            "next",
+        ),
+        (
+            "bad_wrong_ctor_type.lm",
+            "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"oops\")\nend\n",
+            "expected Int, got String",
+        ),
+        (
+            "bad_unknown_pat_field.lm",
+            "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> Int\n  let r = MyOk(value: 1)\n  match r\n    MyOk(nope: v) -> return v\n  end\nend\n",
+            "nope",
+        ),
+        (
+            "bad_nonexhaustive_named_enum.lm",
+            "enum MyRes\n  MyOk(value: Int)\n  MyErr(message: String)\nend\ncell main() -> Int\n  let r = MyOk(value: 1)\n  match r\n    MyOk(value: v) -> return v\n  end\nend\n",
+            "MyErr",
+        ),
+    ];
+    for (name, src, expected) in bad_cases {
+        let f = write_fixture(tmp.path(), name, src);
+        let (ok, stdout, stderr) = check_file(&f, tmp.path());
+        assert!(
+            !ok,
+            "{name} must fail check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains(expected),
+            "{name}: expected {expected:?}, got:\n{combined}"
+        );
+    }
+}
+
 // ============================================================================
 // 2. EFFECTS
 // ============================================================================
@@ -2931,18 +3057,21 @@ end
         "reexport.lm.md",
         r#"```lumen
 pub import leaf: Item
+pub import leaf: Item as ReItem
 ```
 "#,
     );
     // Main defines its own record + lambda before calling into `mid` and `side`
-    // to exercise string_remap (NewRecord/IsVariant/GetField) and colliding <lambda/0> remapping.
+    // to exercise string_remap (NewRecord/IsVariant/GetField), colliding <lambda/0> remapping,
+    // and direct + re-exported aliased record constructors (`Item as LocalItem`, `ReItem`).
     let entry = write_fixture(
         tmp.path(),
         "main.lm.md",
         r#"```lumen
+import leaf: Item as LocalItem
 import mid: make_item, Kind, is_alpha
 import side: wrap_item
-import reexport: Item
+import reexport: Item, ReItem
 
 record LocalDummy
   first_field: String
@@ -2954,12 +3083,14 @@ cell main() -> String
   let local_fn = fn(n: Int) => n + 1
   let k: Kind = Alpha
   let via_reexport = Item(label: "re")
-  return "{d.first_field}:{local_fn(4)}:{make_item("x").label}:{is_alpha(k)}:{wrap_item("y")}:{via_reexport.label}"
+  let via_alias = LocalItem(label: "al")
+  let via_re_alias = ReItem(label: "ra")
+  return "{d.first_field}:{local_fn(4)}:{make_item("x").label}:{is_alpha(k)}:{wrap_item("y")}:{via_reexport.label}:{via_alias.label}:{via_re_alias.label}"
 end
 ```
 "#,
     );
-    assert_check_and_run_both_modes_contains(&entry, tmp.path(), &["d:5:x:true:y!:re"]);
+    assert_check_and_run_both_modes_contains(&entry, tmp.path(), &["d:5:x:true:y!:re:al:ra"]);
 
     // Non-`pub` import of `Item` inside `mid` must NOT leak to `main`.
     let leak_attempt = write_fixture(
@@ -3020,6 +3151,20 @@ pub trait Pretty: BaseShow
   cell render(self, prefix: String) -> String
 end
 
+pub record RemoteCard
+  title: String
+end
+
+impl Pretty for RemoteCard
+  cell tag(self) -> String
+    return "remote"
+  end
+
+  cell render(self, prefix: String) -> String
+    return prefix + ":" + self.title
+  end
+end
+
 trait SecretTrait
   cell nope(self) -> Int
 end
@@ -3028,12 +3173,13 @@ end
     );
 
     // 1. Named + aliased `pub const`, aliased `pub effect` matching cross-module perform,
-    //    and `pub trait` (with supertrait `BaseShow` flattened) all work end-to-end (JIT on/off).
+    //    local `impl` of imported `pub trait`, and cross-module `impl` methods on imported
+    //    `RemoteCard` (both direct and aliased `RemoteCard as RCard`) all work end-to-end.
     let ok_entry = write_fixture(
         tmp.path(),
         "main_ok.lm.md",
         r#"```lumen
-import defs: ANSWER as A, Logger as MyLog, emit_log, Pretty
+import defs: ANSWER as A, Logger as MyLog, emit_log, Pretty, RemoteCard, RemoteCard as RCard
 
 record Card
   title: String
@@ -3057,7 +3203,9 @@ cell main() -> String
     MyLog.log(m) => resume("logged:" + m)
   end
   let c = Card(title: "ok")
-  return "{A}:{BASE}:{logged}:{Card.tag(c)}:{Card.render(c, "p")}"
+  let rc = RemoteCard(title: "rem")
+  let ac = RCard(title: "ali")
+  return "{A}:{BASE}:{logged}:{Card.tag(c)}:{Card.render(c, "p")}:{RemoteCard.tag(rc)}:{RCard.render(ac, "q")}"
 end
 ```
 "#,
@@ -3065,7 +3213,7 @@ end
     assert_check_and_run_both_modes_contains(
         &ok_entry,
         tmp.path(),
-        &["42:999:logged:hi:card:p:ok"],
+        &["42:999:logged:hi:card:p:ok:remote:q:ali"],
     );
 
     // 2. Wildcard import reaches `pub const`, `pub effect`, `pub trait`.
@@ -3154,39 +3302,6 @@ end
 // baseline `main` (tracked in #213 and `docs/research/CONFORMANCE_BASELINE.md`).
 // When a follow-on PR fixes the corresponding slice, update the test to assert
 // the conformant behavior and move it into the domain section above.
-
-#[test]
-fn known_drift_named_enum_variant_payload_evaluates_to_null() {
-    // Documented in docs/reference/types.md:148-151 & declarations.md:76-96:
-    // Named-field enum variants compile but match destructuring returns `null`.
-    let tmp = TempDir::new("conf-drift-named-enum");
-    let file = write_fixture(
-        tmp.path(),
-        "named_enum.lm.md",
-        r#"```lumen
-enum MyRes
-  MyOk(value: Int)
-  MyErr(message: String)
-end
-
-cell main() -> Int
-  let r = MyOk(value: 42)
-  match r
-    MyOk(value: v) -> return v
-    MyErr(_) -> return -1
-  end
-end
-```
-"#,
-    );
-
-    let (ok, stdout, stderr) = run_file(&file, tmp.path(), true);
-    assert!(ok, "expected baseline to run without error:\n{stderr}");
-    assert!(
-        stdout.contains("\nnull\n"),
-        "expected known baseline drift returning null (if fixed, promote to section 1):\n{stdout}"
-    );
-}
 
 #[test]
 fn known_drift_top_level_handler_unhandled_at_runtime() {

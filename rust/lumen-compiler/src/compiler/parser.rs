@@ -973,6 +973,7 @@ impl Parser {
             }
             let vs = self.current().span;
             let vname = self.expect_ident()?;
+            let mut named_fields: Vec<(String, TypeExpr)> = Vec::new();
             let payload = if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::RParen) {
@@ -992,11 +993,17 @@ impl Parser {
                             .is_some_and(|tok| matches!(tok.kind, TokenKind::Colon));
 
                         if is_named_field {
-                            // Named param: skip name and colon, parse type
-                            self.advance();
-                            self.advance();
+                            // Named param: capture field name, skip colon, parse type
+                            let field_name = match self.expect_ident() {
+                                Ok(n) => n,
+                                Err(_) => format!("{}", self.advance().kind),
+                            };
+                            self.advance(); // consume `:`
                             match self.parse_type() {
-                                Ok(ty) => types.push(ty),
+                                Ok(ty) => {
+                                    named_fields.push((field_name, ty.clone()));
+                                    types.push(ty);
+                                }
                                 Err(_) => {
                                     self.consume_variant_arg_tokens();
                                 }
@@ -1012,6 +1019,9 @@ impl Parser {
 
                         if matches!(self.peek_kind(), TokenKind::Comma) {
                             self.advance();
+                            if matches!(self.peek_kind(), TokenKind::RParen) {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -1035,6 +1045,7 @@ impl Parser {
             variants.push(EnumVariant {
                 name: vname,
                 payload,
+                fields: named_fields,
                 span: vs,
             });
             self.skip_newlines();

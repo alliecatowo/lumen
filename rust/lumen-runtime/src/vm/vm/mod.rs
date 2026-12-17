@@ -1025,8 +1025,13 @@ impl VM {
                 self.check_register_span(a + 1, b.saturating_mul(2), cell_registers)
             }
 
-            OpCode::GetField
-            | OpCode::GetIndex
+            OpCode::GetField => {
+                // `c` is a string-table index, not a register.
+                self.check_register(a, cell_registers)?;
+                self.check_register(b, cell_registers)
+            }
+
+            OpCode::GetIndex
             | OpCode::GetTuple
             | OpCode::Add
             | OpCode::Sub
@@ -1962,6 +1967,13 @@ impl VM {
                             r.fields.get(field_name).cloned().unwrap_or(Value::Null)
                         }
                         Value::Map(m) => m.get(field_name).cloned().unwrap_or(Value::Null),
+                        Value::Union(u) => match u.payload.as_ref() {
+                            Value::Record(r) => {
+                                r.fields.get(field_name).cloned().unwrap_or(Value::Null)
+                            }
+                            Value::Map(m) => m.get(field_name).cloned().unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        },
                         _ => Value::Null,
                     };
                     self.registers[base + a] = val;
@@ -2041,6 +2053,34 @@ impl VM {
                             }
                             Value::Int(bs[effective as usize] as i64)
                         }
+                        (Value::Union(u), Value::String(_)) => {
+                            let key = idx.as_str_with_table(&self.strings).unwrap_or("");
+                            match u.payload.as_ref() {
+                                Value::Record(r) => {
+                                    r.fields.get(key).cloned().unwrap_or(Value::Null)
+                                }
+                                Value::Map(m) => m.get(key).cloned().unwrap_or(Value::Null),
+                                _ => Value::Null,
+                            }
+                        }
+                        (Value::Union(u), Value::Int(i)) => match u.payload.as_ref() {
+                            Value::Tuple(t) => {
+                                let ii = *i;
+                                let len = t.len() as i64;
+                                let effective = if ii < 0 { ii + len } else { ii };
+                                if effective < 0 || effective >= len {
+                                    return Err(VmError::Runtime(format!(
+                                        "index {} out of bounds for tuple of length {}",
+                                        ii, len
+                                    )));
+                                }
+                                t[effective as usize].clone()
+                            }
+                            payload if *i == 0 && !matches!(payload, Value::Null) => {
+                                payload.clone()
+                            }
+                            _ => Value::Null,
+                        },
                         _ => Value::Null,
                     };
                     self.registers[base + a] = val;
@@ -8587,5 +8627,347 @@ end
             .expect("builtin hash [4,5,6]");
         assert_eq!(h_builtin_a, h_a);
         assert_eq!(h_builtin_b, h_b);
+    }
+
+    #[test]
+    fn test_union_record_and_map_get_field_and_get_index() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec!["value".into(), "next".into(), "missing".into()],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "get_field_value".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_field_next".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 1),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_field_missing".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 2),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_index".into(),
+                    params: vec![
+                        LirParam {
+                            name: "obj".into(),
+                            ty: "Any".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "idx".into(),
+                            ty: "Any".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Any".into()),
+                    registers: 3,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                        Instruction::abc(OpCode::Return, 2, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+
+        let nil_tag = vm.strings.intern("Nil");
+        let cons_tag = vm.strings.intern("Cons");
+        let map_tag = vm.strings.intern("WrappedMap");
+        let interned_value_key = vm.strings.intern("value");
+
+        let nil = Value::Union(UnionValue {
+            tag: nil_tag,
+            payload: Arc::new(Value::Null),
+        });
+
+        let mut tail_fields = BTreeMap::new();
+        tail_fields.insert("value".to_string(), Value::Int(20));
+        tail_fields.insert("next".to_string(), nil.clone());
+        let tail = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: tail_fields,
+            })),
+        });
+
+        let mut head_fields = BTreeMap::new();
+        head_fields.insert("value".to_string(), Value::Int(10));
+        head_fields.insert("next".to_string(), tail.clone());
+        let head = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: head_fields,
+            })),
+        });
+
+        // GetField on Union(Record)
+        assert_eq!(
+            vm.execute("get_field_value", vec![head.clone()])
+                .expect("GetField value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute("get_field_next", vec![head.clone()])
+                .expect("GetField next"),
+            tail
+        );
+        assert_eq!(
+            vm.execute("get_field_missing", vec![head.clone()])
+                .expect("GetField missing"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute("get_field_value", vec![nil.clone()])
+                .expect("GetField on unit union"),
+            Value::Null
+        );
+
+        // GetIndex with string key (owned and interned) on Union(Record)
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![
+                    head.clone(),
+                    Value::String(StringRef::Owned("value".into()))
+                ],
+            )
+            .expect("GetIndex owned value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![
+                    head.clone(),
+                    Value::String(StringRef::Interned(interned_value_key))
+                ],
+            )
+            .expect("GetIndex interned value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![head.clone(), Value::String(StringRef::Owned("next".into()))],
+            )
+            .expect("GetIndex next"),
+            tail
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![head, Value::String(StringRef::Owned("missing".into()))],
+            )
+            .expect("GetIndex missing"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![nil, Value::String(StringRef::Owned("value".into()))],
+            )
+            .expect("GetIndex on unit union"),
+            Value::Null
+        );
+
+        // GetField and GetIndex on Union(Map)
+        let mut map = BTreeMap::new();
+        map.insert("value".to_string(), Value::Int(99));
+        let wrapped_map = Value::Union(UnionValue {
+            tag: map_tag,
+            payload: Arc::new(Value::new_map(map)),
+        });
+        assert_eq!(
+            vm.execute("get_field_value", vec![wrapped_map.clone()])
+                .expect("GetField on Union(Map)"),
+            Value::Int(99)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![wrapped_map, Value::String(StringRef::Owned("value".into()))],
+            )
+            .expect("GetIndex on Union(Map)"),
+            Value::Int(99)
+        );
+    }
+
+    #[test]
+    fn test_union_int_get_index_single_and_tuple_payload() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![LirCell {
+                name: "get_index".into(),
+                params: vec![
+                    LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    },
+                    LirParam {
+                        name: "idx".into(),
+                        ty: "Any".into(),
+                        register: 1,
+                        variadic: false,
+                    },
+                ],
+                returns: Some("Any".into()),
+                registers: 3,
+                constants: vec![],
+                instructions: vec![
+                    Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                    Instruction::abc(OpCode::Return, 2, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module.clone());
+
+        let speed_tag = vm.strings.intern("Speed");
+        let waiting_tag = vm.strings.intern("Waiting");
+        let pair_tag = vm.strings.intern("Pair");
+
+        let speed = Value::Union(UnionValue {
+            tag: speed_tag,
+            payload: Arc::new(Value::Int(50)),
+        });
+        let waiting = Value::Union(UnionValue {
+            tag: waiting_tag,
+            payload: Arc::new(Value::Null),
+        });
+        let pair = Value::Union(UnionValue {
+            tag: pair_tag,
+            payload: Arc::new(Value::new_tuple(vec![
+                Value::Int(10),
+                Value::String(StringRef::Owned("hi".into())),
+            ])),
+        });
+
+        // Single-payload non-Null non-Tuple union: .0 returns payload, other indices return Null
+        assert_eq!(
+            vm.execute("get_index", vec![speed.clone(), Value::Int(0)])
+                .expect("Speed(50).0"),
+            Value::Int(50)
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![speed.clone(), Value::Int(1)])
+                .expect("Speed(50).1"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![speed, Value::Int(-1)])
+                .expect("Speed(50).-1"),
+            Value::Null
+        );
+
+        // Unit union (Null payload): .0 returns Null
+        assert_eq!(
+            vm.execute("get_index", vec![waiting, Value::Int(0)])
+                .expect("Waiting.0"),
+            Value::Null
+        );
+
+        // Tuple-payload union: positive and negative indexing
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(0)])
+                .expect("Pair.0"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(1)])
+                .expect("Pair.1"),
+            Value::String(StringRef::Owned("hi".into()))
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(-1)])
+                .expect("Pair.-1"),
+            Value::String(StringRef::Owned("hi".into()))
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(-2)])
+                .expect("Pair.-2"),
+            Value::Int(10)
+        );
+
+        // Tuple-payload out-of-bounds indexing returns runtime error
+        for (idx, label) in [(2, "Pair.2 should fail"), (-3, "Pair.-3 should fail")] {
+            let mut err_vm = VM::new();
+            err_vm.load(module.clone());
+            assert!(err_vm
+                .execute("get_index", vec![pair.clone(), Value::Int(idx)])
+                .expect_err(label)
+                .message_contains("out of bounds"));
+        }
     }
 }

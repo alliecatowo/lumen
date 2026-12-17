@@ -659,4 +659,54 @@ end
             chk.to_json()
         );
     }
+
+    #[test]
+    fn wasm_parity_named_enum_variant_payloads() {
+        let valid = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+cell sum_dot(list: Node) -> Int
+  match list
+    Cons -> return list.value + sum_dot(list.next)
+    Nil -> return 0
+  end
+end
+cell sum_named(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum_named(rest)
+    Node.Nil -> return 0
+  end
+end
+cell main() -> String
+  let xs = Cons(value: 10, next: Cons(next: Nil, value: 32))
+  return "{sum_dot(xs)}:{sum_named(xs)}"
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L2 named enum must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("42:42"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let bad_type = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
+        let chk_type = check(bad_type);
+        assert!(chk_type.is_err(), "wrong field type must fail check in WASM");
+        assert!(
+            chk_type.to_json().contains("expected Int, got String"),
+            "unexpected WASM diagnostic: {}",
+            chk_type.to_json()
+        );
+
+        let bad_field = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(nope: 1)\nend\n";
+        let chk_field = check(bad_field);
+        assert!(chk_field.is_err(), "unknown enum field must fail check in WASM");
+        assert!(
+            chk_field.to_json().contains("nope"),
+            "unexpected WASM diagnostic: {}",
+            chk_field.to_json()
+        );
+    }
 }

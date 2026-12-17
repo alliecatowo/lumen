@@ -217,6 +217,15 @@ fn effect_operation_name(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Split an optionally qualified enum variant name (`"Enum.Variant"` or `"Variant"`)
+/// into `(Some("Enum"), "Variant")` or `(None, "Variant")`.
+fn split_enum_variant(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((enum_name, variant_name)) => (Some(enum_name), variant_name),
+        None => (None, name),
+    }
+}
+
 fn desugar_pipe_application(input: &Expr, stage: &Expr, span: Span) -> Expr {
     match stage {
         Expr::Call(callee, args, call_span) => {
@@ -3317,6 +3326,233 @@ impl<'a> Lowerer<'a> {
         ));
     }
 
+    /// Resolve a possibly aliased local type name (e.g. `import leaf: Boxed as MyBox`)
+    /// to its canonical runtime type name (`"Boxed"`).
+    fn canonical_type_name<'b>(&'b self, name: &'b str) -> &'b str {
+        if let Some(ti) = self.symbols.types.get(name) {
+            match &ti.kind {
+                crate::compiler::resolve::TypeInfoKind::Record(r) => return &r.name,
+                crate::compiler::resolve::TypeInfoKind::Enum(e) => return &e.name,
+                crate::compiler::resolve::TypeInfoKind::Builtin => {}
+            }
+        }
+        name
+    }
+
+    /// Look up an `EnumVariant` in `self.symbols.types`.
+    ///
+    /// When `enum_opt` is `Some(enum_name)`, checks `self.symbols.types.get(enum_name)`
+    /// first (handling imported aliases like `MyNode`), then falls back to matching
+    /// canonical `EnumDef.name`. When `None`, searches all enums deterministically.
+    fn find_enum_variant(
+        &self,
+        enum_opt: Option<&str>,
+        variant_name: &str,
+    ) -> Option<&EnumVariant> {
+        if let Some(enum_name) = enum_opt {
+            if let Some(ti) = self.symbols.types.get(enum_name) {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(e) = &ti.kind {
+                    if let Some(v) = e.variants.iter().find(|v| v.name == variant_name) {
+                        return Some(v);
+                    }
+                }
+            }
+            for ti in self.symbols.types.values() {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(e) = &ti.kind {
+                    if e.name == enum_name {
+                        if let Some(v) = e.variants.iter().find(|v| v.name == variant_name) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        let mut matches: Vec<(&String, &EnumVariant)> = self
+            .symbols
+            .types
+            .iter()
+            .filter_map(|(k, ti)| {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(e) = &ti.kind {
+                    e.variants
+                        .iter()
+                        .find(|v| v.name == variant_name)
+                        .map(|v| (k, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matches.sort_by_key(|(k, _)| *k);
+        matches.into_iter().next().map(|(_, v)| v)
+    }
+
+    /// Look up an `EnumVariant` for a constructor call, disambiguating bare variant
+    /// names by argument shape when multiple enums declare the same variant name.
+    fn find_enum_variant_for_args(
+        &self,
+        enum_opt: Option<&str>,
+        variant_name: &str,
+        args: &[CallArg],
+    ) -> Option<&EnumVariant> {
+        if enum_opt.is_some() {
+            return self.find_enum_variant(enum_opt, variant_name);
+        }
+
+        let mut matches: Vec<(&String, &EnumVariant)> = self
+            .symbols
+            .types
+            .iter()
+            .filter_map(|(k, ti)| {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(e) = &ti.kind {
+                    e.variants
+                        .iter()
+                        .find(|v| v.name == variant_name)
+                        .map(|v| (k, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by_key(|(k, _)| *k);
+        if matches.len() == 1 {
+            return Some(matches[0].1);
+        }
+        let has_named = args.iter().any(|a| matches!(a, CallArg::Named(..)));
+        if has_named {
+            if let Some(&(_, v)) = matches.iter().find(|(_, v)| {
+                !v.fields.is_empty()
+                    && args.iter().all(|a| match a {
+                        CallArg::Named(fname, _, _) => v.fields.iter().any(|(n, _)| n == fname),
+                        CallArg::Positional(_) | CallArg::Role(..) => true,
+                    })
+            }) {
+                return Some(v);
+            }
+        } else if let Some(&(_, v)) = matches.iter().find(|(_, v)| {
+            let expected = if !v.fields.is_empty() {
+                v.fields.len()
+            } else {
+                match &v.payload {
+                    None => 0,
+                    Some(TypeExpr::Tuple(ts, _)) => ts.len(),
+                    Some(_) => 1,
+                }
+            };
+            expected == args.len()
+        }) {
+            return Some(v);
+        }
+        Some(matches[0].1)
+    }
+
+    /// Lower an enum (or built-in Result `ok`/`err`) variant constructor call.
+    ///
+    /// Named-field variants (`!variant.fields.is_empty()`) pack their fields into a
+    /// `Value::Record` payload (`NewRecord(variant_name)` + `SetIndex` per field) and
+    /// wrap it in `NewUnion(tag = variant_name, payload = record)`.
+    /// Unit and positional variants keep the existing Nil / raw value / NewTuple payload.
+    fn lower_enum_variant_ctor(
+        &mut self,
+        enum_name: Option<&str>,
+        variant_name: &str,
+        args: &[CallArg],
+        ra: &mut RegAlloc,
+        consts: &mut Vec<Constant>,
+        instrs: &mut Vec<Instruction>,
+    ) -> u8 {
+        let is_builtin_result =
+            enum_name.is_none() && (variant_name == "ok" || variant_name == "err");
+        let named_fields: Option<Vec<String>> = if is_builtin_result {
+            None
+        } else {
+            self.find_enum_variant_for_args(enum_name, variant_name, args)
+                .and_then(|v| {
+                    if v.fields.is_empty() {
+                        None
+                    } else {
+                        Some(v.fields.iter().map(|(n, _)| n.clone()).collect())
+                    }
+                })
+        };
+
+        let payload_reg = if let Some(field_names) = named_fields {
+            let rec_reg = ra.alloc_temp();
+            let type_idx = self.intern_string(variant_name);
+            instrs.push(Instruction::abx(OpCode::NewRecord, rec_reg, type_idx));
+            let mut pos_idx = 0usize;
+            for arg in args {
+                match arg {
+                    CallArg::Named(field, expr, _) => {
+                        let val_reg = self.lower_expr(expr, ra, consts, instrs);
+                        self.emit_set_field(rec_reg, field, val_reg, ra, consts, instrs);
+                    }
+                    CallArg::Positional(expr) | CallArg::Role(_, expr, _) => {
+                        let val_reg = self.lower_expr(expr, ra, consts, instrs);
+                        if let Some(field_name) = field_names.get(pos_idx) {
+                            self.emit_set_field(rec_reg, field_name, val_reg, ra, consts, instrs);
+                        }
+                        pos_idx += 1;
+                    }
+                }
+            }
+            rec_reg
+        } else if args.is_empty() {
+            let r = ra.alloc_temp();
+            instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
+            r
+        } else if args.len() == 1 {
+            match &args[0] {
+                CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
+                    self.lower_expr(e, ra, consts, instrs)
+                }
+            }
+        } else {
+            // Multiple args: pack into a tuple
+            let block_start = ra.alloc_block(1 + args.len() as u8);
+            let dest = block_start;
+            let mut elem_regs = Vec::new();
+            for arg in args.iter() {
+                match arg {
+                    CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
+                        elem_regs.push(self.lower_expr(e, ra, consts, instrs));
+                    }
+                }
+            }
+            for (i, er) in elem_regs.iter().enumerate() {
+                let target = dest + 1 + i as u8;
+                if *er != target {
+                    instrs.push(Instruction::abc(OpCode::Move, target, *er, 0));
+                }
+            }
+            instrs.push(Instruction::abc(
+                OpCode::NewTuple,
+                dest,
+                args.len() as u8,
+                0,
+            ));
+            dest
+        };
+
+        let dest = ra.alloc_temp();
+        let tag_reg = ra.alloc_temp();
+        let kidx = consts.len() as u16;
+        consts.push(Constant::String(variant_name.to_string()));
+        instrs.push(Instruction::abx(OpCode::LoadK, tag_reg, kidx));
+
+        instrs.push(Instruction::abc(
+            OpCode::NewUnion,
+            dest,
+            tag_reg,
+            payload_reg,
+        ));
+        dest
+    }
+
     /// Lower an irrefutable destructuring pattern in `let` position.
     ///
     /// Unlike match patterns, let-destructure patterns do not emit type
@@ -3546,7 +3782,8 @@ impl<'a> Lowerer<'a> {
                 if name == "Any" {
                     return None;
                 }
-                let ty_reg = self.push_const_string(name, ra, consts, instrs);
+                let canonical = self.canonical_type_name(name).to_string();
+                let ty_reg = self.push_const_string(&canonical, ra, consts, instrs);
                 let is_reg = ra.alloc_temp();
                 instrs.push(Instruction::abc(OpCode::Is, is_reg, value_reg, ty_reg));
                 Some(is_reg)
@@ -3620,7 +3857,8 @@ impl<'a> Lowerer<'a> {
                 fail_jumps.push(self.emit_jump_if_false(cmp_reg, instrs));
             }
             Pattern::Variant(tag, binding, _) => {
-                let tag_idx = self.intern_string(tag);
+                let (enum_opt, variant_name) = split_enum_variant(tag);
+                let tag_idx = self.intern_string(variant_name);
                 instrs.push(Instruction::abx(OpCode::IsVariant, value_reg, tag_idx));
                 let fail_jmp = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0));
@@ -3629,26 +3867,87 @@ impl<'a> Lowerer<'a> {
                     // Unbox variant payload and recursively match/bind it.
                     let payload_reg = ra.alloc_temp();
                     instrs.push(Instruction::abc(OpCode::Unbox, payload_reg, value_reg, 0));
-                    self.lower_match_pattern(
-                        inner_pattern,
-                        payload_reg,
-                        ra,
-                        consts,
-                        instrs,
-                        fail_jumps,
-                    );
+                    let named_fields: Option<Vec<String>> =
+                        if enum_opt.is_none() && (variant_name == "ok" || variant_name == "err") {
+                            None
+                        } else {
+                            self.find_enum_variant(enum_opt, variant_name)
+                                .and_then(|v| {
+                                    if v.fields.is_empty() {
+                                        None
+                                    } else {
+                                        Some(v.fields.iter().map(|(n, _)| n.clone()).collect())
+                                    }
+                                })
+                        };
+                    if let Some(field_names) = named_fields {
+                        if field_names.len() == 1 {
+                            let field_reg = ra.alloc_temp();
+                            self.emit_get_field(
+                                field_reg,
+                                payload_reg,
+                                &field_names[0],
+                                ra,
+                                consts,
+                                instrs,
+                            );
+                            self.lower_match_pattern(
+                                inner_pattern,
+                                field_reg,
+                                ra,
+                                consts,
+                                instrs,
+                                fail_jumps,
+                            );
+                        } else if let Pattern::TupleDestructure { elements, .. } =
+                            inner_pattern.as_ref()
+                        {
+                            for (i, ep) in elements.iter().enumerate() {
+                                if let Some(fname) = field_names.get(i) {
+                                    let field_reg = ra.alloc_temp();
+                                    self.emit_get_field(
+                                        field_reg,
+                                        payload_reg,
+                                        fname,
+                                        ra,
+                                        consts,
+                                        instrs,
+                                    );
+                                    self.lower_match_pattern(
+                                        ep, field_reg, ra, consts, instrs, fail_jumps,
+                                    );
+                                }
+                            }
+                        } else {
+                            self.lower_match_pattern(
+                                inner_pattern,
+                                payload_reg,
+                                ra,
+                                consts,
+                                instrs,
+                                fail_jumps,
+                            );
+                        }
+                    } else {
+                        self.lower_match_pattern(
+                            inner_pattern,
+                            payload_reg,
+                            ra,
+                            consts,
+                            instrs,
+                            fail_jumps,
+                        );
+                    }
                 }
             }
             Pattern::Wildcard(_) => {}
             Pattern::Ident(name, _) => {
-                // Check if this identifier is actually an enum variant name.
+                // Check if this identifier is actually an enum variant name
+                // (bare `Nil` or qualified `Node.Nil`).
                 // If so, emit an IsVariant check instead of binding as a variable.
-                let is_enum_variant = self.symbols.types.values().any(|t| {
-                    matches!(&t.kind, crate::compiler::resolve::TypeInfoKind::Enum(e)
-                        if e.variants.iter().any(|v| v.name == *name))
-                });
-                if is_enum_variant {
-                    let tag_idx = self.intern_string(name);
+                let (enum_opt, variant_name) = split_enum_variant(name);
+                if self.find_enum_variant(enum_opt, variant_name).is_some() {
+                    let tag_idx = self.intern_string(variant_name);
                     instrs.push(Instruction::abx(OpCode::IsVariant, value_reg, tag_idx));
                     let fail_jmp = instrs.len();
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
@@ -3797,21 +4096,51 @@ impl<'a> Lowerer<'a> {
             Pattern::RecordDestructure {
                 type_name, fields, ..
             } => {
-                let ty_reg = self.push_const_string(type_name, ra, consts, instrs);
-                let is_ty = ra.alloc_temp();
-                instrs.push(Instruction::abc(OpCode::Is, is_ty, value_reg, ty_reg));
-                fail_jumps.push(self.emit_jump_if_false(is_ty, instrs));
+                let (enum_opt, variant_name) = split_enum_variant(type_name);
+                let is_known_record = enum_opt.is_none()
+                    && matches!(
+                        self.symbols.types.get(type_name).map(|t| &t.kind),
+                        Some(crate::compiler::resolve::TypeInfoKind::Record(_))
+                    );
+                if !is_known_record && self.find_enum_variant(enum_opt, variant_name).is_some() {
+                    let tag_idx = self.intern_string(variant_name);
+                    instrs.push(Instruction::abx(OpCode::IsVariant, value_reg, tag_idx));
+                    let fail_jmp = instrs.len();
+                    instrs.push(Instruction::sax(OpCode::Jmp, 0));
+                    fail_jumps.push(fail_jmp);
 
-                for (field_name, pat) in fields {
-                    let field_reg = ra.alloc_temp();
-                    self.emit_get_field(field_reg, value_reg, field_name, ra, consts, instrs);
-                    if let Some(field_pat) = pat {
-                        self.lower_match_pattern(
-                            field_pat, field_reg, ra, consts, instrs, fail_jumps,
-                        );
-                    } else {
-                        let bind_reg = ra.alloc_named(field_name);
-                        instrs.push(Instruction::abc(OpCode::Move, bind_reg, field_reg, 0));
+                    let payload_reg = ra.alloc_temp();
+                    instrs.push(Instruction::abc(OpCode::Unbox, payload_reg, value_reg, 0));
+                    for (field_name, pat) in fields {
+                        let field_reg = ra.alloc_temp();
+                        self.emit_get_field(field_reg, payload_reg, field_name, ra, consts, instrs);
+                        if let Some(field_pat) = pat {
+                            self.lower_match_pattern(
+                                field_pat, field_reg, ra, consts, instrs, fail_jumps,
+                            );
+                        } else {
+                            let bind_reg = ra.alloc_named(field_name);
+                            instrs.push(Instruction::abc(OpCode::Move, bind_reg, field_reg, 0));
+                        }
+                    }
+                } else {
+                    let canonical = self.canonical_type_name(type_name).to_string();
+                    let ty_reg = self.push_const_string(&canonical, ra, consts, instrs);
+                    let is_ty = ra.alloc_temp();
+                    instrs.push(Instruction::abc(OpCode::Is, is_ty, value_reg, ty_reg));
+                    fail_jumps.push(self.emit_jump_if_false(is_ty, instrs));
+
+                    for (field_name, pat) in fields {
+                        let field_reg = ra.alloc_temp();
+                        self.emit_get_field(field_reg, value_reg, field_name, ra, consts, instrs);
+                        if let Some(field_pat) = pat {
+                            self.lower_match_pattern(
+                                field_pat, field_reg, ra, consts, instrs, fail_jumps,
+                            );
+                        } else {
+                            let bind_reg = ra.alloc_named(field_name);
+                            instrs.push(Instruction::abc(OpCode::Move, bind_reg, field_reg, 0));
+                        }
                     }
                 }
             }
@@ -4183,8 +4512,9 @@ impl<'a> Lowerer<'a> {
                 dest
             }
             Expr::RecordLit(name, fields, _) => {
+                let canonical = self.canonical_type_name(name).to_string();
                 let dest = ra.alloc_temp();
-                let type_idx = self.intern_string(name);
+                let type_idx = self.intern_string(&canonical);
                 instrs.push(Instruction::abx(OpCode::NewRecord, dest, type_idx));
                 // Now set each field
                 for (field_name, val) in fields {
@@ -4425,17 +4755,29 @@ impl<'a> Lowerer<'a> {
                         return self.lower_tool_call(Some(name.as_str()), args, ra, consts, instrs);
                     }
 
+                    let is_local = ra.lookup(name).is_some();
+                    let is_cell = self.symbols.cells.contains_key(name);
                     let is_agent_ctor = self.symbols.agents.contains_key(name);
                     let is_process_ctor = self.symbols.processes.values().any(|p| p.name == *name);
-                    // Check Result/Enum constructors
+                    // Check Result/Enum/Record constructors
                     // "ok" / "err"
                     let is_result = name == "ok" || name == "err";
-                    let is_enum = self.symbols.types.values().any(|t| matches!(&t.kind, crate::compiler::resolve::TypeInfoKind::Enum(e) if e.variants.iter().any(|v| v.name == *name)));
-                    let is_record = self.symbols.types.values().any(|t| matches!(&t.kind, crate::compiler::resolve::TypeInfoKind::Record(r) if r.name == *name));
+                    let is_enum =
+                        !is_local && !is_cell && self.find_enum_variant(None, name).is_some();
+                    let record_canonical_name = if !is_local && !is_agent_ctor && !is_process_ctor {
+                        self.symbols.types.get(name).and_then(|t| match &t.kind {
+                            crate::compiler::resolve::TypeInfoKind::Record(r) => {
+                                Some(r.name.clone())
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
 
-                    if is_record && !is_agent_ctor && !is_process_ctor {
+                    if let Some(canonical_name) = record_canonical_name {
                         let dest = ra.alloc_temp();
-                        let type_idx = self.intern_string(name);
+                        let type_idx = self.intern_string(&canonical_name);
                         instrs.push(Instruction::abx(OpCode::NewRecord, dest, type_idx));
 
                         for arg in args {
@@ -4555,70 +4897,7 @@ impl<'a> Lowerer<'a> {
                     }
 
                     if is_result || is_enum {
-                        // Build the payload register:
-                        //  - 0 args -> Nil payload
-                        //  - 1 arg  -> single value
-                        //  - >1 args -> wrap in a tuple
-                        let payload_reg = if args.is_empty() {
-                            let r = ra.alloc_temp();
-                            instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                            r
-                        } else if args.len() == 1 {
-                            match &args[0] {
-                                CallArg::Positional(e) | CallArg::Named(_, e, _) => {
-                                    self.lower_expr(e, ra, consts, instrs)
-                                }
-                                _ => {
-                                    let r = ra.alloc_temp();
-                                    instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                                    r
-                                }
-                            }
-                        } else {
-                            // Multiple args: pack into a tuple
-                            let block_start = ra.alloc_block(1 + args.len() as u8);
-                            let dest = block_start;
-                            let mut elem_regs = Vec::new();
-                            for arg in args.iter() {
-                                match arg {
-                                    CallArg::Positional(e) | CallArg::Named(_, e, _) => {
-                                        elem_regs.push(self.lower_expr(e, ra, consts, instrs));
-                                    }
-                                    _ => {
-                                        let r = ra.alloc_temp();
-                                        instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                                        elem_regs.push(r);
-                                    }
-                                }
-                            }
-                            for (i, er) in elem_regs.iter().enumerate() {
-                                let target = dest + 1 + i as u8;
-                                if *er != target {
-                                    instrs.push(Instruction::abc(OpCode::Move, target, *er, 0));
-                                }
-                            }
-                            instrs.push(Instruction::abc(
-                                OpCode::NewTuple,
-                                dest,
-                                args.len() as u8,
-                                0,
-                            ));
-                            dest
-                        };
-
-                        let dest = ra.alloc_temp();
-                        let tag_reg = ra.alloc_temp();
-                        let kidx = consts.len() as u16;
-                        consts.push(Constant::String(name.clone()));
-                        instrs.push(Instruction::abx(OpCode::LoadK, tag_reg, kidx));
-
-                        instrs.push(Instruction::abc(
-                            OpCode::NewUnion,
-                            dest,
-                            tag_reg,
-                            payload_reg,
-                        ));
-                        return dest;
+                        return self.lower_enum_variant_ctor(None, name, args, ra, consts, instrs);
                     }
 
                     // Only treat as intrinsic if it's not a defined cell
@@ -4671,79 +4950,25 @@ impl<'a> Lowerer<'a> {
 
                 // Normal call (including agent-style method calls via dot access).
                 let mut implicit_self_arg: Option<u8> = None;
+                let mut qualified_callee_name: Option<String> = None;
                 let callee_reg = if let Expr::DotAccess(obj, field, _) = callee.as_ref() {
                     if let Expr::Ident(agent_name, _) = obj.as_ref() {
                         // Check if this is a local variable (not a process/agent type constructor)
                         let is_local_var = ra.lookup(agent_name).is_some();
 
                         // Check if this is an Enum.Variant(payload) constructor call
-                        let is_enum_dot_variant = !is_local_var && self.symbols.types.values().any(|t| {
-                            matches!(&t.kind, crate::compiler::resolve::TypeInfoKind::Enum(e)
-                                if e.name == *agent_name && e.variants.iter().any(|v| v.name == *field))
-                        });
+                        let is_enum_dot_variant = !is_local_var
+                            && self.find_enum_variant(Some(agent_name), field).is_some();
 
                         if is_enum_dot_variant {
-                            // Emit inline NewUnion for Enum.Variant(payload) constructor
-                            let payload_reg = if args.is_empty() {
-                                let r = ra.alloc_temp();
-                                instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                                r
-                            } else if args.len() == 1 {
-                                match &args[0] {
-                                    CallArg::Positional(e) | CallArg::Named(_, e, _) => {
-                                        self.lower_expr(e, ra, consts, instrs)
-                                    }
-                                    _ => {
-                                        let r = ra.alloc_temp();
-                                        instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                                        r
-                                    }
-                                }
-                            } else {
-                                // Multiple args: pack into a tuple
-                                let block_start = ra.alloc_block(1 + args.len() as u8);
-                                let dest = block_start;
-                                let mut elem_regs = Vec::new();
-                                for arg in args.iter() {
-                                    match arg {
-                                        CallArg::Positional(e) | CallArg::Named(_, e, _) => {
-                                            elem_regs.push(self.lower_expr(e, ra, consts, instrs));
-                                        }
-                                        _ => {
-                                            let r = ra.alloc_temp();
-                                            instrs.push(Instruction::abc(OpCode::LoadNil, r, 0, 0));
-                                            elem_regs.push(r);
-                                        }
-                                    }
-                                }
-                                for (i, er) in elem_regs.iter().enumerate() {
-                                    let target = dest + 1 + i as u8;
-                                    if *er != target {
-                                        instrs.push(Instruction::abc(OpCode::Move, target, *er, 0));
-                                    }
-                                }
-                                instrs.push(Instruction::abc(
-                                    OpCode::NewTuple,
-                                    dest,
-                                    args.len() as u8,
-                                    0,
-                                ));
-                                dest
-                            };
-
-                            let dest = ra.alloc_temp();
-                            let tag_reg = ra.alloc_temp();
-                            let kidx = consts.len() as u16;
-                            consts.push(Constant::String(field.clone()));
-                            instrs.push(Instruction::abx(OpCode::LoadK, tag_reg, kidx));
-
-                            instrs.push(Instruction::abc(
-                                OpCode::NewUnion,
-                                dest,
-                                tag_reg,
-                                payload_reg,
-                            ));
-                            return dest;
+                            return self.lower_enum_variant_ctor(
+                                Some(agent_name),
+                                field,
+                                args,
+                                ra,
+                                consts,
+                                instrs,
+                            );
                         }
 
                         let is_ctor_target = !is_local_var
@@ -4776,9 +5001,11 @@ impl<'a> Lowerer<'a> {
                                 .contains_key(&format!("{}.{}", agent_name, field))
                         {
                             // Qualified impl/type method call: Card.tag(c) -> call cell "Card.tag"
+                            let fq = format!("{}.{}", agent_name, field);
+                            qualified_callee_name = Some(fq.clone());
                             let dest = ra.alloc_temp();
                             let kidx = consts.len() as u16;
-                            consts.push(Constant::String(format!("{}.{}", agent_name, field)));
+                            consts.push(Constant::String(fq));
                             instrs.push(Instruction::abx(OpCode::LoadK, dest, kidx));
                             dest
                         } else if is_local_var {
@@ -4901,7 +5128,7 @@ impl<'a> Lowerer<'a> {
                 let callee_name = if let Expr::Ident(ref name, _) = **callee {
                     Some(name.as_str())
                 } else {
-                    None
+                    qualified_callee_name.as_deref()
                 };
                 // Bind named arguments by name and fill in defaults for calls to
                 // known top-level cells (a local variable of the same name wins).
@@ -4932,10 +5159,8 @@ impl<'a> Lowerer<'a> {
             Expr::DotAccess(obj, field, _) => {
                 // Check for Enum.Variant access (bare, no call)
                 if let Expr::Ident(enum_name, _) = obj.as_ref() {
-                    let is_enum_dot_variant = self.symbols.types.values().any(|t| {
-                        matches!(&t.kind, crate::compiler::resolve::TypeInfoKind::Enum(e)
-                            if e.name == *enum_name && e.variants.iter().any(|v| v.name == *field))
-                    });
+                    let is_enum_dot_variant = ra.lookup(enum_name).is_none()
+                        && self.find_enum_variant(Some(enum_name), field).is_some();
                     if is_enum_dot_variant {
                         // Emit NewUnion with nil payload (no-payload variant)
                         let dest = ra.alloc_temp();

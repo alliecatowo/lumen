@@ -183,9 +183,10 @@ cell main() -> Result
 end
 "#,
     );
+    // Updated: the typechecker now catches enum variant field type mismatches at construction.
     assert!(
-        compiles,
-        "Expected: enum variant type checking at construction not yet implemented"
+        !compiles,
+        "Typechecker now catches enum variant field type mismatches at construction (previously a gap)"
     );
 }
 

@@ -1704,6 +1704,495 @@ mod tests {
     }
 
     #[test]
+    fn wasm_parity_algebraic_effects_two_op_with_and_without_outer() {
+        let with_outer = r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  let mut log = ""
+  let v = handle
+    handle
+      let s = perform IO.read()
+      perform IO.write("out:" + s)
+      s
+    with
+      IO.read() => resume("hello")
+    end
+  with
+    IO.write(msg) =>
+      log = msg
+      resume(null)
+  end
+  return v + "|" + log
+end
+```
+"#;
+        let chk = check(with_outer);
+        assert!(chk.is_ok(), "check failed: {}", chk.to_json());
+        let res = run(with_outer, None);
+        assert!(res.is_ok(), "run failed: {}", res.to_json());
+        assert!(
+            res.to_json().contains("hello|out:hello"),
+            "unexpected run output: {}",
+            res.to_json()
+        );
+
+        let partial_strict_err = r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  return handle
+    let s = perform IO.read()
+    perform IO.write(s)
+    s
+  with
+    IO.read() => resume("hello")
+  end
+end
+```
+"#;
+        let chk = check(partial_strict_err);
+        assert!(chk.is_err(), "partial handler must fail check");
+        assert!(
+            chk.to_json().contains("IO.write"),
+            "expected IO.write in diagnostic: {}",
+            chk.to_json()
+        );
+
+        let partial_runtime_err = r#"```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {IO}
+  return handle
+    let s = perform IO.read()
+    perform IO.write(s)
+    s
+  with
+    IO.read() => resume("hello")
+  end
+end
+```
+"#;
+        let res = run(partial_runtime_err, None);
+        assert!(res.is_err(), "escaping IO.write must fail at runtime");
+        assert!(
+            res.to_json().contains("unhandled effect: IO.write"),
+            "unexpected runtime error: {}",
+            res.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_wrong_abort_resume_arity_signature_and_where_constraint() {
+        let compile_fail_cases: &[(&str, &str, &str)] = &[
+            (
+                "wrong_abort",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 42\n  end\nend\n",
+                "expected String, got Int",
+            ),
+            (
+                "wrong_resume",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(42)\n  end\nend\n",
+                "expected String, got Int",
+            ),
+            (
+                "perform_arity",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "clause_signature",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a: String, b: Int) => resume(b)\n  end\nend\n",
+                "expected Int, got String",
+            ),
+            (
+                "stray_resume",
+                "cell main() -> Int\n  resume(99)\n  return 0\nend\n",
+                "outside of effect handler",
+            ),
+            (
+                "where_method_constraint",
+                "record User\n  email: String where email.contains(\"@\")\nend\ncell main() -> String\n  return User(email: \"a@b.com\").email\nend\n",
+                "unsupported call target in constraint",
+            ),
+            (
+                "annotated_lambda_resume",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  let f = handle\n    let s = perform Ask.get()\n    fn() -> String => s\n  with\n    Ask.get() =>\n      let g = fn() -> String => resume(\"x\")\n      g\n  end\n  return f()\nend\n",
+                "outside of effect handler",
+            ),
+            (
+                "nontail_resume",
+                "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 1 + resume(5)\n  end\nend\n",
+                "non-tail resume(...)",
+            ),
+            (
+                "duplicate_clause",
+                "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(1)\n    Ask.get() => resume(2)\n  end\nend\n",
+                "duplicate handler clause",
+            ),
+            (
+                "wrong_casing",
+                "effect IO\n  cell read() -> String\nend\ncell main() -> String\n  return handle\n    perform IO.read()\n  with\n    io.read() => resume(\"x\")\n  end\nend\n",
+                "expected effect 'IO', got effect 'io'",
+            ),
+            (
+                "unknown_op",
+                "effect IO\n  cell read() -> String\nend\ncell main() -> String\n  return handle\n    perform IO.nope()\n  with\n    IO.read() => resume(\"x\")\n  end\nend\n",
+                "IO.nope",
+            ),
+            (
+                "perform_too_many_args",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2, 3)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "clause_too_few_params",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a) => resume(a)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "local_record_where_arity",
+                "cell main() -> String\n  record Bad\n    name: String where contains(name)\n  end\n  return Bad(name: \"hi\").name\nend\n",
+                "expects 2 argument(s), got 1",
+            ),
+            (
+                "malformed_effect_syntax",
+                "cell main() -> Int\n  return perform E.\nend\n",
+                "expecting",
+            ),
+        ];
+
+        for (label, src, expected) in compile_fail_cases {
+            let chk = check(src);
+            assert!(chk.is_err(), "{label}: check should fail");
+            assert!(
+                chk.to_json().contains(expected),
+                "{label}: expected {expected:?} in check error, got: {}",
+                chk.to_json()
+            );
+            let res = run(src, None);
+            assert!(res.is_err(), "{label}: run should fail");
+            assert!(
+                res.to_json().contains(expected),
+                "{label}: expected {expected:?} in run error, got: {}",
+                res.to_json()
+            );
+        }
+
+        // Runtime VM arity guard (too few and too many) + HOF boundary + positive hardening parity.
+        let runtime_arity_few = r#"cell main() -> Int
+  return handle
+    perform Ghost.ping()
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#;
+        let res = run(runtime_arity_few, None);
+        assert!(res.is_err(), "undeclared effect too-few arity must fail");
+        assert!(
+            res.to_json().contains("effect arity mismatch"),
+            "unexpected error: {}",
+            res.to_json()
+        );
+
+        let runtime_arity_many = r#"cell main() -> Int
+  return handle
+    perform Ghost.ping(1, 2)
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#;
+        let res_many = run(runtime_arity_many, None);
+        assert!(res_many.is_err(), "undeclared effect too-many arity must fail");
+        assert!(
+            res_many.to_json().contains("effect arity mismatch"),
+            "unexpected error: {}",
+            res_many.to_json()
+        );
+
+        let hof_boundary = r#"effect Abort
+  cell fail(v: Int) -> Int
+end
+cell main() -> list[Int]
+  return handle
+    map([1, 2, 3], fn(x: Int) => if x == 2 then perform Abort.fail(99) else x * 2)
+  with
+    Abort.fail(v) => [v]
+  end
+end
+"#;
+        let res_hof = run(hof_boundary, None);
+        assert!(res_hof.is_err(), "HOF boundary perform must fail cleanly");
+        assert!(
+            res_hof
+                .to_json()
+                .contains("cannot perform effect 'Abort.fail' across native higher-order builtin boundary"),
+            "unexpected error: {}",
+            res_hof.to_json()
+        );
+
+        // Positive runtime parity: B1 live temps, B2 tail call, B4 closure handle, M4 State.set, L3 contains().
+        let hardening_ok = r#"effect State
+  cell get() -> Int
+  cell set(v: Int) -> Null
+end
+record User
+  email: String where contains(email, "@")
+end
+cell read_state() -> Int / {State}
+  return perform State.get()
+end
+cell main() -> String
+  let mut s = 0
+  let v = handle
+    perform State.set(42)
+    100 + read_state()
+  with
+    State.get() =>
+      1 + 1
+      resume(s)
+    State.set(x) =>
+      s = x
+      resume(null)
+  end
+  let u = User(email: "a@b.com")
+  let f = fn() =>
+    handle
+      perform State.get()
+    with
+      State.get() => resume(v)
+    end
+  return "{f()}:{u.email}"
+end
+"#;
+        let res_ok = run(hardening_ok, None);
+        assert!(res_ok.is_ok(), "hardening parity should pass: {}", res_ok.to_json());
+        assert!(
+            res_ok.to_json().contains("142:a@b.com"),
+            "unexpected output: {}",
+            res_ok.to_json()
+        );
+
+        let where_violated = r#"record User
+  email: String where contains(email, "@")
+end
+cell main() -> String
+  return User(email: "invalid").email
+end
+"#;
+        let res_viol = run(where_violated, None);
+        assert!(res_viol.is_err(), "violated contains() must halt at runtime");
+        assert!(
+            res_viol.to_json().contains("Constraint failed for field 'email'"),
+            "unexpected error: {}",
+            res_viol.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_markdown_non_lumen_fence_isolation() {
+        let isolated = r#"# Doc
+
+```python
+@deterministic true
+def f():
+    pass
+```
+
+````markdown
+```lumen
+cell broken() -> Int
+  return "ignored"
+end
+```
+````
+
+~~~yaml
+@strict true
+~~~
+
+```lumen
+cell main() -> String
+  let id = uuid()
+  return "ok:{length(id) > 0}"
+end
+```
+"#;
+        let chk = check(isolated);
+        assert!(
+            chk.is_ok(),
+            "non-lumen fences must not leak directives or nested blocks: {}",
+            chk.to_json()
+        );
+        let res = run(isolated, None);
+        assert!(res.is_ok(), "isolated markdown doc must run: {}", res.to_json());
+        assert!(
+            res.to_json().contains("ok:true"),
+            "unexpected output: {}",
+            res.to_json()
+        );
+
+        let pub_decls = r#"pub const ANSWER: Int = 42
+pub effect Logger
+  cell log(msg: String) -> String
+end
+pub trait Showable
+  cell show(self) -> String
+end
+cell main() -> String
+  let logged = handle
+    perform Logger.log("ok")
+  with
+    Logger.log(m) => resume(m)
+  end
+  return "{ANSWER}:{logged}"
+end
+"#;
+        let pub_res = run(pub_decls, None);
+        assert!(
+            pub_res.is_ok() && pub_res.to_json().contains("42:ok"),
+            "pub const/effect/trait must run cleanly in WASM: {}",
+            pub_res.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_union_typed_match_and_bytes_literals() {
+        let valid = r#"enum Color
+  Red
+  Blue
+end
+cell describe(v: Int | String | Color | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "i:{n}"
+    s: String -> return "s:{s}"
+    c: Color -> return "c:{c is Color}"
+    b: Bytes -> return "b:{length(b)}:{b[0]}:{b == b"4869"}"
+  end
+end
+cell main() -> String
+  return describe(null) + "|" + describe(7) + "|" + describe("x") + "|" + describe(Red) + "|" + describe(b"4869")
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L1+L4 valid program must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("null|i:7|s:x|c:true|b:2:72:true"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let disjoint = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
+        let chk = check(disjoint);
+        assert!(chk.is_err(), "impossible union match arm must fail check in WASM");
+        assert!(
+            chk.to_json().contains("Bool"),
+            "unexpected WASM diagnostic: {}",
+            chk.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_named_enum_variant_payloads() {
+        let valid = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+enum Either
+  Left(Int)
+  Right(String)
+end
+effect Ask
+  cell get() -> Int
+end
+cell sum_dot(list: Node) -> Int
+  match list
+    Cons -> return list.value + sum_dot(list.next)
+    Nil -> return 0
+  end
+end
+cell sum_named(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum_named(rest)
+    Node.Nil -> return 0
+  end
+end
+cell sum_pair(list: Node) -> Int
+  match list
+    Cons(pair) ->
+      let (v, rest) = pair
+      return v + sum_pair(rest)
+    Nil -> return 0
+  end
+end
+cell run_when(abort_now: Bool) -> Int
+  return handle
+    perform Ask.get() + 10
+  with
+    Ask.get() =>
+      when
+        abort_now -> 99
+        _ -> resume(5)
+      end
+  end
+end
+cell main() -> String
+  let n = 10
+  let xs = Cons(n, Cons(32, Nil))
+  let e = Left(n)
+  let ev = match e
+    Left(v) -> v
+    Right(_) -> 0
+  end
+  return "{sum_dot(xs)}:{sum_named(xs)}:{sum_pair(xs)}:{ev}:{run_when(true)}:{run_when(false)}"
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L2+when must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("42:42:42:10:99:15"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let bad_type = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
+        let chk_type = check(bad_type);
+        assert!(chk_type.is_err(), "wrong field type must fail check in WASM");
+        assert!(
+            chk_type.to_json().contains("expected Int, got String"),
+            "unexpected WASM diagnostic: {}",
+            chk_type.to_json()
+        );
+
+        let bad_field = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(nope: 1)\nend\n";
+        let chk_field = check(bad_field);
+        assert!(chk_field.is_err(), "unknown enum field must fail check in WASM");
+        assert!(
+            chk_field.to_json().contains("nope"),
+            "unexpected WASM diagnostic: {}",
+            chk_field.to_json()
+        );
+    }
+
+    #[test]
     fn test_host_clock_builtins_match_target_capabilities() {
         let ts_src = "```lumen\ncell main() -> Float\n  return timestamp()\nend\n```";
         let hr_src = "```lumen\ncell main() -> Int\n  return hrtime()\nend\n```";

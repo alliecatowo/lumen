@@ -3,7 +3,7 @@
 use crate::compiler::ast::*;
 use crate::compiler::resolve::SymbolTable;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 /// Check if a name is a built-in function
@@ -576,6 +576,38 @@ fn unify_for_inference_inner(
     }
 }
 
+/// Split an optionally qualified enum variant name (`"Enum.Variant"` or `"Variant"`)
+/// into `(Some("Enum"), "Variant")` or `(None, "Variant")`.
+fn split_enum_variant(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((enum_name, variant_name)) => (Some(enum_name), variant_name),
+        None => (None, name),
+    }
+}
+
+/// Look up an imported type in `symbols.types` by its canonical AST name
+/// (e.g. `"Boxed"` when imported as `import leaf: Boxed as MyBox`).
+fn find_type_by_canonical_name<'a>(
+    symbols: &'a SymbolTable,
+    canonical_name: &str,
+) -> Option<(&'a str, &'a crate::compiler::resolve::TypeInfo)> {
+    use crate::compiler::resolve::TypeInfoKind;
+    let mut matches: Vec<(&str, &crate::compiler::resolve::TypeInfo)> = symbols
+        .types
+        .iter()
+        .filter_map(|(k, ti)| {
+            let is_match = match &ti.kind {
+                TypeInfoKind::Record(r) => r.name == canonical_name,
+                TypeInfoKind::Enum(e) => e.name == canonical_name,
+                TypeInfoKind::Builtin => false,
+            };
+            is_match.then_some((k.as_str(), ti))
+        })
+        .collect();
+    matches.sort_by_key(|(k, _)| *k);
+    matches.into_iter().next()
+}
+
 /// Resolve a type expression to a concrete type, applying substitutions for generic parameters
 pub fn resolve_type_expr(ty: &TypeExpr, symbols: &SymbolTable) -> Type {
     resolve_type_expr_with_subst(ty, symbols, &HashMap::new())
@@ -599,15 +631,23 @@ fn resolve_type_expr_with_subst(ty: &TypeExpr, symbols: &SymbolTable, subst: &Ty
                 "Any" => Type::Any,
                 "Null" => Type::Null,
                 _ => {
-                    if symbols.types.contains_key(name) {
+                    if let Some(ti) = symbols.types.get(name) {
                         use crate::compiler::resolve::TypeInfoKind;
-                        match &symbols.types[name].kind {
+                        match &ti.kind {
                             TypeInfoKind::Record(_) => Type::Record(name.clone()),
                             TypeInfoKind::Enum(_) => Type::Enum(name.clone()),
                             TypeInfoKind::Builtin => Type::Record(name.clone()),
                         }
                     } else if let Some(alias_target) = symbols.type_aliases.get(name) {
                         resolve_type_expr_with_subst(alias_target, symbols, subst)
+                    } else if let Some((local_key, ti)) = find_type_by_canonical_name(symbols, name)
+                    {
+                        use crate::compiler::resolve::TypeInfoKind;
+                        match &ti.kind {
+                            TypeInfoKind::Record(_) => Type::Record(local_key.to_string()),
+                            TypeInfoKind::Enum(_) => Type::Enum(local_key.to_string()),
+                            TypeInfoKind::Builtin => Type::Record(local_key.to_string()),
+                        }
                     } else {
                         Type::Any
                     }
@@ -650,29 +690,18 @@ fn resolve_type_expr_with_subst(ty: &TypeExpr, symbols: &SymbolTable, subst: &Ty
             Type::Fn(param_types, Box::new(ret_type))
         }
         TypeExpr::Generic(name, args, _) => {
-            // Build substitution map for this generic instantiation
-            if let Some(type_info) = symbols.types.get(name) {
-                let generic_params = &type_info.generic_params;
+            // Resolve argument types with current substitution
+            let arg_types: Vec<_> = args
+                .iter()
+                .map(|t| resolve_type_expr_with_subst(t, symbols, subst))
+                .collect();
 
-                // Resolve argument types with current substitution
-                let arg_types: Vec<_> = args
-                    .iter()
-                    .map(|t| resolve_type_expr_with_subst(t, symbols, subst))
-                    .collect();
-
-                // Create a new substitution map for the generic type's fields
-                if generic_params.len() == arg_types.len() {
-                    Type::TypeRef(name.clone(), arg_types)
-                } else {
-                    // Arity mismatch should have been caught in resolve phase
-                    Type::TypeRef(name.clone(), arg_types)
-                }
+            if symbols.types.contains_key(name) {
+                Type::TypeRef(name.clone(), arg_types)
+            } else if let Some((local_key, _)) = find_type_by_canonical_name(symbols, name) {
+                Type::TypeRef(local_key.to_string(), arg_types)
             } else {
                 // Unknown type - should have been caught in resolve
-                let arg_types: Vec<_> = args
-                    .iter()
-                    .map(|t| resolve_type_expr_with_subst(t, symbols, subst))
-                    .collect();
                 Type::TypeRef(name.clone(), arg_types)
             }
         }
@@ -694,13 +723,20 @@ struct TypeChecker<'a> {
     loop_frames: Vec<(Option<String>, bool)>,
     /// Top-level cell whose body is being checked; gates access to its local cells.
     current_owner: Option<String>,
+    /// Declared return type of the cell currently being checked (for `return` inside `handle`).
+    current_return_type: Option<Type>,
+    /// Stack of expected `resume(val)` argument types for enclosing `with` handler clauses.
+    resume_type_stack: Vec<Type>,
     errors: Vec<TypeError>,
 }
 
 #[derive(Debug)]
 enum CheckedCallArg {
     Positional(Type, usize),
-    Named(String, Type, usize),
+    /// `(field_name, arg_type, line, is_parser_shorthand)` where `is_parser_shorthand`
+    /// is true when the parser rewrote a bare identifier argument (`Foo(x)`) into
+    /// `CallArg::Named("x", Expr::Ident("x"))` without an explicit `:`.
+    Named(String, Type, usize, bool),
 }
 
 impl<'a> TypeChecker<'a> {
@@ -713,6 +749,8 @@ impl<'a> TypeChecker<'a> {
             scopes: Vec::new(),
             loop_frames: Vec::new(),
             current_owner: None,
+            current_return_type: None,
+            resume_type_stack: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -819,6 +857,7 @@ impl<'a> TypeChecker<'a> {
         self.mutables.clear();
         self.scopes.clear();
         self.loop_frames.clear();
+        self.resume_type_stack.clear();
         for p in &cell.params {
             let ty = resolve_type_expr(&p.ty, self.symbols);
             // Variadic params are seen as List[T] inside the function body
@@ -835,12 +874,14 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let saved_return = std::mem::replace(&mut self.current_return_type, return_type.clone());
 
         let body_len = cell.body.len();
         for (i, stmt) in cell.body.iter().enumerate() {
             let is_tail = body_len > 0 && i == body_len - 1;
             self.check_stmt(stmt, return_type.as_ref(), is_tail);
         }
+        self.current_return_type = saved_return;
     }
 
     /// Typecheck the bodies of local cells declared inside `body` (they are lifted to module
@@ -885,6 +926,7 @@ impl<'a> TypeChecker<'a> {
         self.mutables.clear();
         self.scopes.clear();
         self.loop_frames.clear();
+        self.resume_type_stack.clear();
         self.locals.insert("self".into(), Type::Any);
         self.mutables.insert("self".into(), true);
         for p in &cell.params {
@@ -905,9 +947,11 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let saved_return = std::mem::replace(&mut self.current_return_type, return_type.clone());
         for stmt in &cell.body {
             self.check_stmt(stmt, return_type.as_ref(), false);
         }
+        self.current_return_type = saved_return;
     }
 
     /// Report required (non-variadic, no default) parameters that the call
@@ -932,7 +976,7 @@ impl<'a> TypeChecker<'a> {
             required += 1;
             let named = args
                 .iter()
-                .any(|a| matches!(a, CheckedCallArg::Named(n, _, _) if n == pname));
+                .any(|a| matches!(a, CheckedCallArg::Named(n, _, _, _) if n == pname));
             if i >= positional && !named {
                 missing = true;
             }
@@ -986,7 +1030,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     positional_idx += 1;
                 }
-                CheckedCallArg::Named(name, actual_ty, arg_line) => {
+                CheckedCallArg::Named(name, actual_ty, arg_line, _) => {
                     if let Some((_, expected_expr, _)) = params.iter().find(|(p, _, _)| p == name) {
                         let expected_ty = resolve_type_expr(expected_expr, self.symbols);
                         self.check_compat(&expected_ty, actual_ty, *arg_line);
@@ -1046,7 +1090,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     positional_idx += 1;
                 }
-                CheckedCallArg::Named(name, actual_ty, arg_line) => {
+                CheckedCallArg::Named(name, actual_ty, arg_line, _) => {
                     if let Some((_, expected_expr, _)) = params.iter().find(|(p, _, _)| p == name) {
                         let expected_ty =
                             resolve_type_expr_with_subst(expected_expr, self.symbols, subst);
@@ -1067,16 +1111,26 @@ impl<'a> TypeChecker<'a> {
         match stmt {
             Stmt::Let(ls) => {
                 let val_type = self.infer_expr(&ls.value);
-                if let Some(ref ann) = ls.ty {
+                let bound_type = if let Some(ref ann) = ls.ty {
                     let expected = resolve_type_expr(ann, self.symbols);
+                    let prev_errors = self.errors.len();
                     self.check_compat(&expected, &val_type, ls.span.line);
-                }
+                    if self.errors.len() == prev_errors
+                        && matches!(expected, Type::Union(_) | Type::Any)
+                    {
+                        expected
+                    } else {
+                        val_type
+                    }
+                } else {
+                    val_type
+                };
                 if let Some(ref pattern) = ls.pattern {
                     // Destructuring let — register all bound names from the pattern
-                    self.bind_let_pattern(pattern, &val_type, ls.span.line);
+                    self.bind_let_pattern(pattern, &bound_type, ls.span.line);
                 } else {
                     // `let` bindings are immutable; only `let mut` may be reassigned.
-                    self.bind(ls.name.clone(), val_type, ls.mutable);
+                    self.bind(ls.name.clone(), bound_type, ls.mutable);
                 }
             }
             Stmt::If(ifs) => {
@@ -1170,32 +1224,13 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // Exhaustiveness Check for Enums
-                if let Type::Enum(ref name) = subject_type {
-                    if !has_catchall {
-                        if let Some(ti) = self.symbols.types.get(name) {
-                            if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
-                                let missing: Vec<_> = def
-                                    .variants
-                                    .iter()
-                                    .filter(|v| !covered_variants.contains(&v.name))
-                                    .map(|v| v.name.clone())
-                                    .collect();
-                                if !missing.is_empty() {
-                                    self.errors.push(TypeError::IncompleteMatch {
-                                        enum_name: name.clone(),
-                                        missing,
-                                        line: ms.span.line,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // T049: Exhaustiveness check for integer refinement ranges
-                if subject_type == Type::Int && !has_catchall {
-                    check_int_match_exhaustiveness(&ms.arms, ms.span.line, &mut self.errors);
-                }
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    &ms.arms,
+                    &covered_variants,
+                    has_catchall,
+                    ms.span.line,
+                );
             }
             Stmt::Return(rs) => {
                 let val_type = self.infer_expr(&rs.value);
@@ -1463,24 +1498,38 @@ impl<'a> TypeChecker<'a> {
                 let mut payload_type = Type::Any;
                 let mut expects_payload = false;
 
-                if let Type::Enum(ref name) = subject_type {
-                    if let Some(ti) = self.symbols.types.get(name) {
-                        if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
-                            if let Some(variant) = def.variants.iter().find(|v| v.name == *tag) {
-                                valid_variant = true;
-                                covered_variants.push(tag.clone());
-                                if let Some(payload) = &variant.payload {
-                                    expects_payload = true;
-                                    payload_type = resolve_type_expr(payload, self.symbols);
-                                } else {
-                                    payload_type = Type::Null;
+                let enum_subject = self.resolve_enum_subject(subject_type);
+                if let Some((enum_name, subst)) = enum_subject {
+                    let (prefix_opt, variant_name) = split_enum_variant(tag);
+                    let prefix_matches = match prefix_opt {
+                        None => true,
+                        Some(p) => p == enum_name || self.same_canonical_type(p, enum_name),
+                    };
+                    if prefix_matches {
+                        if let Some(ti) = self.symbols.types.get(enum_name) {
+                            if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
+                                if let Some(variant) =
+                                    def.variants.iter().find(|v| v.name == variant_name)
+                                {
+                                    valid_variant = true;
+                                    covered_variants.push(variant.name.clone());
+                                    if let Some(payload) = &variant.payload {
+                                        expects_payload = true;
+                                        payload_type = resolve_type_expr_with_subst(
+                                            payload,
+                                            self.symbols,
+                                            &subst,
+                                        );
+                                    } else {
+                                        payload_type = Type::Null;
+                                    }
                                 }
                             }
                         }
                     }
                     if !valid_variant {
                         self.errors.push(TypeError::Mismatch {
-                            expected: format!("variant of {}", name),
+                            expected: format!("variant of {}", enum_name),
                             actual: tag.clone(),
                             line,
                         });
@@ -1522,17 +1571,33 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Pattern::Ident(name, _) => {
-                // Check if this identifier is actually an enum variant without payload
+                // Check if this identifier (bare `Nil` or qualified `Node.Nil`)
+                // is actually an enum variant.
                 let mut is_variant = false;
-                if let Type::Enum(ref enum_name) = subject_type {
-                    if let Some(ti) = self.symbols.types.get(enum_name) {
-                        if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
-                            if def.variants.iter().any(|v| v.name == *name) {
-                                // This is a variant pattern, not a binding
-                                covered_variants.push(name.clone());
-                                is_variant = true;
+                let (prefix_opt, variant_name) = split_enum_variant(name);
+                if let Some((enum_name, _)) = self.resolve_enum_subject(subject_type) {
+                    let prefix_matches = match prefix_opt {
+                        None => true,
+                        Some(p) => p == enum_name || self.same_canonical_type(p, enum_name),
+                    };
+                    if prefix_matches {
+                        if let Some(ti) = self.symbols.types.get(enum_name) {
+                            if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
+                                if def.variants.iter().any(|v| v.name == variant_name) {
+                                    // This is a variant pattern, not a binding
+                                    covered_variants.push(variant_name.to_string());
+                                    is_variant = true;
+                                }
                             }
                         }
+                    }
+                    if !is_variant && prefix_opt.is_some() {
+                        self.errors.push(TypeError::Mismatch {
+                            expected: format!("variant of {}", enum_name),
+                            actual: name.clone(),
+                            line,
+                        });
+                        is_variant = true;
                     }
                 }
 
@@ -1617,33 +1682,118 @@ impl<'a> TypeChecker<'a> {
             Pattern::RecordDestructure {
                 type_name, fields, ..
             } => {
-                if let Type::Record(actual_name) = subject_type {
-                    if actual_name != type_name {
+                if let Some((enum_name, subst)) = self.resolve_enum_subject(subject_type) {
+                    let (prefix_opt, variant_name) = split_enum_variant(type_name);
+                    if let Some(prefix) = prefix_opt {
+                        if prefix != enum_name && !self.same_canonical_type(prefix, enum_name) {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: enum_name.to_string(),
+                                actual: prefix.to_string(),
+                                line,
+                            });
+                        }
+                    }
+                    let matched_variant = self.symbols.types.get(enum_name).and_then(|ti| {
+                        if let crate::compiler::resolve::TypeInfoKind::Enum(ed) = &ti.kind {
+                            ed.variants.iter().find(|v| v.name == variant_name).cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(variant) = matched_variant {
+                        covered_variants.push(variant.name.clone());
+                        for (field_name, field_pat) in fields {
+                            let field_ty = if let Some((_, fty_expr)) =
+                                variant.fields.iter().find(|(n, _)| n == field_name)
+                            {
+                                resolve_type_expr_with_subst(fty_expr, self.symbols, &subst)
+                            } else {
+                                let field_names: Vec<&str> =
+                                    variant.fields.iter().map(|(n, _)| n.as_str()).collect();
+                                let suggestions = suggest_similar(field_name, &field_names, 2);
+                                self.errors.push(TypeError::UnknownField {
+                                    field: field_name.clone(),
+                                    ty: variant.name.clone(),
+                                    line,
+                                    suggestions,
+                                });
+                                Type::Any
+                            };
+                            if let Some(p) = field_pat {
+                                let mut inner_covered = Vec::new();
+                                let mut inner_catchall = false;
+                                self.bind_match_pattern(
+                                    p,
+                                    &field_ty,
+                                    &mut inner_covered,
+                                    &mut inner_catchall,
+                                    line,
+                                );
+                            } else {
+                                self.bind(field_name.clone(), field_ty, true);
+                            }
+                        }
+                    } else {
                         self.errors.push(TypeError::Mismatch {
-                            expected: type_name.clone(),
-                            actual: actual_name.clone(),
+                            expected: format!("variant of {}", enum_name),
+                            actual: type_name.clone(),
                             line,
                         });
                     }
-                }
-                for (field_name, field_pat) in fields {
-                    let field_ty = if let Some(ti) = self.symbols.types.get(type_name) {
-                        if let crate::compiler::resolve::TypeInfoKind::Record(def) = &ti.kind {
-                            if let Some(field) = def.fields.iter().find(|f| f.name == *field_name) {
-                                resolve_type_expr(&field.ty, self.symbols)
+                } else {
+                    if let Type::Record(actual_name) = subject_type {
+                        if actual_name != type_name
+                            && !self.same_canonical_type(actual_name, type_name)
+                        {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: type_name.clone(),
+                                actual: actual_name.clone(),
+                                line,
+                            });
+                        }
+                    }
+                    let (enum_opt, variant_name) = split_enum_variant(type_name);
+                    let fallback_variant = if !self.symbols.types.contains_key(type_name) {
+                        self.find_enum_variant_for_call(enum_opt, variant_name, &[])
+                            .map(|(_, _, v)| v.clone())
+                    } else {
+                        None
+                    };
+                    for (field_name, field_pat) in fields {
+                        let field_ty = if let Some(ti) = self.symbols.types.get(type_name) {
+                            if let crate::compiler::resolve::TypeInfoKind::Record(def) = &ti.kind {
+                                if let Some(field) =
+                                    def.fields.iter().find(|f| f.name == *field_name)
+                                {
+                                    resolve_type_expr(&field.ty, self.symbols)
+                                } else {
+                                    Type::Any
+                                }
+                            } else {
+                                Type::Any
+                            }
+                        } else if let Some(ref variant) = fallback_variant {
+                            if let Some((_, fty_expr)) =
+                                variant.fields.iter().find(|(n, _)| n == field_name)
+                            {
+                                resolve_type_expr(fty_expr, self.symbols)
                             } else {
                                 Type::Any
                             }
                         } else {
                             Type::Any
+                        };
+                        if let Some(p) = field_pat {
+                            self.bind_match_pattern(
+                                p,
+                                &field_ty,
+                                covered_variants,
+                                has_catchall,
+                                line,
+                            );
+                        } else {
+                            self.bind(field_name.clone(), field_ty, true);
                         }
-                    } else {
-                        Type::Any
-                    };
-                    if let Some(p) = field_pat {
-                        self.bind_match_pattern(p, &field_ty, covered_variants, has_catchall, line);
-                    } else {
-                        self.bind(field_name.clone(), field_ty, true);
                     }
                 }
             }
@@ -1651,7 +1801,13 @@ impl<'a> TypeChecker<'a> {
                 name, type_expr, ..
             } => {
                 let expected = resolve_type_expr(type_expr, self.symbols);
-                self.check_compat(&expected, subject_type, line);
+                if !self.types_overlap(subject_type, &expected) {
+                    self.errors.push(TypeError::Mismatch {
+                        expected: format!("{}", expected),
+                        actual: format!("{}", subject_type),
+                        line,
+                    });
+                }
                 self.bind(name.clone(), expected, true);
             }
             Pattern::Literal(_) => {}
@@ -1742,6 +1898,7 @@ impl<'a> TypeChecker<'a> {
                             Expr::IntLit(_, _) => Type::Int,
                             Expr::FloatLit(_, _) => Type::Float,
                             Expr::StringLit(_, _) | Expr::StringInterp(_, _) => Type::String,
+                            Expr::BytesLit(_, _) => Type::Bytes,
                             Expr::BoolLit(_, _) => Type::Bool,
                             Expr::NullLit(_) => Type::Null,
                             Expr::ListLit(_, _) => Type::List(Box::new(Type::Any)),
@@ -1996,12 +2153,17 @@ impl<'a> TypeChecker<'a> {
                             let ty = self.infer_expr(e);
                             checked_args.push(CheckedCallArg::Positional(ty, e.span().line));
                         }
-                        CallArg::Named(name, e, _) => {
+                        CallArg::Named(name, e, arg_span) => {
                             let ty = self.infer_expr(e);
+                            let is_shorthand = matches!(
+                                e,
+                                Expr::Ident(ident, id_span) if ident == name && *id_span == *arg_span
+                            );
                             checked_args.push(CheckedCallArg::Named(
                                 name.clone(),
                                 ty,
                                 e.span().line,
+                                is_shorthand,
                             ));
                         }
                         CallArg::Role(_, _, _) => {}
@@ -2024,89 +2186,18 @@ impl<'a> TypeChecker<'a> {
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     // Check if it's a cell/function call
                     if let Some(ci) = self.symbols.cells.get(name).cloned() {
-                        if !ci.generic_params.is_empty() {
-                            // Generic cell: infer type arguments from actual arguments
-                            let generic_set: std::collections::HashSet<&str> =
-                                ci.generic_params.iter().map(|s| s.as_str()).collect();
-                            let mut inferred: HashMap<String, Type> = HashMap::new();
-
-                            // Unify positional args with parameter types
-                            let mut positional_idx = 0usize;
-                            for checked_arg in &checked_args {
-                                match checked_arg {
-                                    CheckedCallArg::Positional(arg_ty, _) => {
-                                        if let Some((_, param_ty_expr, _)) =
-                                            ci.params.get(positional_idx)
-                                        {
-                                            unify_for_inference_with_params(
-                                                param_ty_expr,
-                                                arg_ty,
-                                                self.symbols,
-                                                &mut inferred,
-                                                &generic_set,
-                                            );
-                                        }
-                                        positional_idx += 1;
-                                    }
-                                    CheckedCallArg::Named(pname, arg_ty, _) => {
-                                        if let Some((_, param_ty_expr, _)) =
-                                            ci.params.iter().find(|(n, _, _)| n == pname)
-                                        {
-                                            unify_for_inference_with_params(
-                                                param_ty_expr,
-                                                arg_ty,
-                                                self.symbols,
-                                                &mut inferred,
-                                                &generic_set,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            let generic_args: Vec<Type> = ci
-                                .generic_params
-                                .iter()
-                                .map(|p| inferred.get(p).cloned().unwrap_or(Type::Any))
-                                .collect();
-                            let subst = build_subst(&ci.generic_params, &generic_args);
-
-                            // Check call with substituted param types
-                            let substituted_params: Vec<(String, TypeExpr, bool)> =
-                                ci.params.clone();
-                            self.check_call_against_signature_with_subst(
-                                &substituted_params,
-                                &ci.param_defaults,
-                                &checked_args,
-                                span.line,
-                                &subst,
-                            );
-
-                            if let Some(ref rt) = ci.return_type {
-                                return resolve_type_expr_with_subst(rt, self.symbols, &subst);
-                            }
-                        } else {
-                            // Non-generic cell: use standard checking
-                            self.check_call_against_signature(
-                                &ci.params,
-                                &ci.param_defaults,
-                                &checked_args,
-                                span.line,
-                            );
-                            if let Some(ref rt) = ci.return_type {
-                                return resolve_type_expr(rt, self.symbols);
-                            }
-                        }
+                        return self.check_cell_call(&ci, &checked_args, span.line);
                     }
                     // Check if it's a record construction
-                    else if let Some(ti) = self.symbols.types.get(name) {
+                    if let Some(ti) = self.symbols.types.get(name) {
                         if let crate::compiler::resolve::TypeInfoKind::Record(def) = &ti.kind {
                             // Infer generic type arguments from constructor arguments
                             let generic_args = if !ti.generic_params.is_empty() {
                                 // Build inference map from named arguments
                                 let mut inferred: HashMap<String, Type> = HashMap::new();
                                 for checked_arg in &checked_args {
-                                    if let CheckedCallArg::Named(fname, arg_ty, _) = checked_arg {
+                                    if let CheckedCallArg::Named(fname, arg_ty, _, _) = checked_arg
+                                    {
                                         if let Some(field_def) =
                                             def.fields.iter().find(|f| f.name == *fname)
                                         {
@@ -2133,7 +2224,7 @@ impl<'a> TypeChecker<'a> {
 
                             // Check constructor arguments match record fields
                             for checked_arg in &checked_args {
-                                if let CheckedCallArg::Named(fname, arg_ty, line) = checked_arg {
+                                if let CheckedCallArg::Named(fname, arg_ty, line, _) = checked_arg {
                                     if let Some(field_def) =
                                         def.fields.iter().find(|f| f.name == *fname)
                                     {
@@ -2167,7 +2258,7 @@ impl<'a> TypeChecker<'a> {
                                 if field_def.default_value.is_none()
                                     && i >= positional
                                     && !checked_args.iter().any(|a| {
-                                        matches!(a, CheckedCallArg::Named(n, _, _) if *n == field_def.name)
+                                        matches!(a, CheckedCallArg::Named(n, _, _, _) if *n == field_def.name)
                                     })
                                 {
                                     self.errors.push(TypeError::Mismatch {
@@ -2193,11 +2284,43 @@ impl<'a> TypeChecker<'a> {
                             .iter()
                             .map(|a| match a {
                                 CheckedCallArg::Positional(ty, _) => ty.clone(),
-                                CheckedCallArg::Named(_, ty, _) => ty.clone(),
+                                CheckedCallArg::Named(_, ty, _, _) => ty.clone(),
                             })
                             .collect();
                         if let Some(ret_ty) = builtin_return_type(name, &arg_types) {
                             return ret_ty;
+                        }
+                        return Type::Any;
+                    }
+
+                    // Built-in `Result` constructors (`ok` / `err`) stay separate from
+                    // user-defined enums.
+                    if !self.locals.contains_key(name) && name != "ok" && name != "err" {
+                        if let Some(ret_ty) =
+                            self.check_enum_variant_call(None, name, &checked_args, span.line)
+                        {
+                            return ret_ty;
+                        }
+                    }
+                } else if let Expr::DotAccess(obj, method_or_variant, _) = callee.as_ref() {
+                    if let Expr::Ident(owner, _) = obj.as_ref() {
+                        if !self.locals.contains_key(owner) {
+                            if let Some(ret_ty) = self.check_enum_variant_call(
+                                Some(owner),
+                                method_or_variant,
+                                &checked_args,
+                                span.line,
+                            ) {
+                                return ret_ty;
+                            }
+                            let is_agent_or_process = self.symbols.agents.contains_key(owner)
+                                || self.symbols.processes.values().any(|p| p.name == *owner);
+                            if !self.symbols.effects.contains_key(owner) && !is_agent_or_process {
+                                let fq = format!("{}.{}", owner, method_or_variant);
+                                if let Some(ci) = self.symbols.cells.get(&fq).cloned() {
+                                    return self.check_cell_call(&ci, &checked_args, span.line);
+                                }
+                            }
                         }
                     }
                 }
@@ -2215,6 +2338,18 @@ impl<'a> TypeChecker<'a> {
                 Type::Any
             }
             Expr::DotAccess(obj, field, _span) => {
+                // Qualified unit enum variant access: `EnumName.Variant`
+                if let Expr::Ident(enum_name, _) = obj.as_ref() {
+                    if !self.locals.contains_key(enum_name) {
+                        if let Some(ti) = self.symbols.types.get(enum_name) {
+                            if let crate::compiler::resolve::TypeInfoKind::Enum(ref ed) = ti.kind {
+                                if ed.variants.iter().any(|v| v.name == *field) {
+                                    return Type::Enum(enum_name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 let ot = self.infer_expr(obj);
                 match &ot {
                     Type::Record(ref name) => {
@@ -2227,19 +2362,38 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                     }
+                    Type::Enum(ref name) => {
+                        if let Some(ti) = self.symbols.types.get(name) {
+                            if let crate::compiler::resolve::TypeInfoKind::Enum(ref ed) = ti.kind {
+                                if let Some(ty) =
+                                    self.enum_field_access_type(ed, field, &HashMap::new())
+                                {
+                                    return ty;
+                                }
+                            }
+                        }
+                    }
                     Type::TypeRef(ref name, ref args) => {
                         // Generic type instantiation - apply substitution
                         if let Some(ti) = self.symbols.types.get(name) {
                             let subst = build_subst(&ti.generic_params, args);
-                            if let crate::compiler::resolve::TypeInfoKind::Record(ref rd) = ti.kind
-                            {
-                                if let Some(f) = rd.fields.iter().find(|f| f.name == *field) {
-                                    return resolve_type_expr_with_subst(
-                                        &f.ty,
-                                        self.symbols,
-                                        &subst,
-                                    );
+                            match &ti.kind {
+                                crate::compiler::resolve::TypeInfoKind::Record(ref rd) => {
+                                    if let Some(f) = rd.fields.iter().find(|f| f.name == *field) {
+                                        return resolve_type_expr_with_subst(
+                                            &f.ty,
+                                            self.symbols,
+                                            &subst,
+                                        );
+                                    }
                                 }
+                                crate::compiler::resolve::TypeInfoKind::Enum(ref ed) => {
+                                    if let Some(ty) = self.enum_field_access_type(ed, field, &subst)
+                                    {
+                                        return ty;
+                                    }
+                                }
+                                crate::compiler::resolve::TypeInfoKind::Builtin => {}
                             }
                         }
                     }
@@ -2253,6 +2407,7 @@ impl<'a> TypeChecker<'a> {
                 match ot {
                     Type::List(inner) => *inner,
                     Type::Map(_, v) => *v,
+                    Type::Bytes => Type::Int,
                     _ => Type::Any,
                 }
             }
@@ -2278,8 +2433,10 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let saved_locals = self.locals.clone();
                 let saved_mutables = self.mutables.clone();
-                // `break`/`continue` cannot reach loops outside the lambda.
+                // `break`/`continue` and `resume` cannot escape into a lambda body.
                 let saved_loops = std::mem::take(&mut self.loop_frames);
+                let saved_resumes = std::mem::take(&mut self.resume_type_stack);
+                let saved_return = self.current_return_type.take();
                 self.push_scope();
                 let mut param_types = Vec::new();
                 for p in params {
@@ -2291,20 +2448,32 @@ impl<'a> TypeChecker<'a> {
                     self.mutables.insert(p.name.clone(), true);
                     param_types.push(pt);
                 }
-                let ret = if let Some(ref rt) = return_type {
-                    resolve_type_expr(rt, self.symbols)
-                } else {
-                    match body {
-                        LambdaBody::Expr(e) => self.infer_expr(e),
-                        LambdaBody::Block(stmts) => {
-                            for s in stmts {
-                                self.check_stmt(s, None, false);
-                            }
-                            Type::Any
+                let annotated_ret = return_type
+                    .as_ref()
+                    .map(|rt| resolve_type_expr(rt, self.symbols));
+                self.current_return_type = annotated_ret.clone();
+                let ret = match body {
+                    LambdaBody::Expr(e) => {
+                        let body_ty = self.infer_expr(e);
+                        if let Some(ref expected) = annotated_ret {
+                            self.check_compat(expected, &body_ty, e.span().line);
+                            expected.clone()
+                        } else {
+                            body_ty
                         }
+                    }
+                    LambdaBody::Block(stmts) => {
+                        let body_len = stmts.len();
+                        for (i, s) in stmts.iter().enumerate() {
+                            let is_tail = body_len > 0 && i == body_len - 1;
+                            self.check_stmt(s, annotated_ret.as_ref(), is_tail);
+                        }
+                        annotated_ret.unwrap_or(Type::Any)
                     }
                 };
                 self.pop_scope();
+                self.current_return_type = saved_return;
+                self.resume_type_stack = saved_resumes;
                 self.loop_frames = saved_loops;
                 self.locals = saved_locals;
                 self.mutables = saved_mutables;
@@ -2477,7 +2646,18 @@ impl<'a> TypeChecker<'a> {
                 // Validate that the target type exists
                 let is_known_type = matches!(
                     type_name.as_str(),
-                    "Int" | "Float" | "String" | "Bool" | "Bytes" | "Json" | "Null"
+                    "Int"
+                        | "Float"
+                        | "String"
+                        | "Bool"
+                        | "Bytes"
+                        | "Json"
+                        | "Null"
+                        | "List"
+                        | "Map"
+                        | "Set"
+                        | "Tuple"
+                        | "Result"
                 ) || self.symbols.types.contains_key(type_name)
                     || self.symbols.type_aliases.contains_key(type_name);
                 if !is_known_type && !self.allow_placeholders {
@@ -2586,9 +2766,11 @@ impl<'a> TypeChecker<'a> {
                 let subject_type = self.infer_expr(subject);
                 let mut covered_variants = Vec::new();
                 let mut has_catchall = false;
-                let mut result_type = Type::Any;
+                let mut result_type: Option<Type> = None;
+                let ret_ty = self.current_return_type.clone();
 
                 for arm in arms {
+                    self.push_scope();
                     self.bind_match_pattern(
                         &arm.pattern,
                         &subject_type,
@@ -2596,46 +2778,44 @@ impl<'a> TypeChecker<'a> {
                         &mut has_catchall,
                         arm.span.line,
                     );
-                    for s in &arm.body {
-                        self.check_stmt(s, None, false);
-                    }
-                    // Infer type from last expression in arm body
-                    if let Some(Stmt::Expr(es)) = arm.body.last() {
-                        result_type = self.infer_expr(&es.expr);
-                    } else if let Some(Stmt::Return(rs)) = arm.body.last() {
-                        result_type = self.infer_expr(&rs.value);
-                    }
-                }
-
-                // Exhaustiveness check for enums
-                if let Type::Enum(ref name) = subject_type {
-                    if !has_catchall {
-                        if let Some(ti) = self.symbols.types.get(name) {
-                            if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
-                                let missing: Vec<_> = def
-                                    .variants
-                                    .iter()
-                                    .filter(|v| !covered_variants.contains(&v.name))
-                                    .map(|v| v.name.clone())
-                                    .collect();
-                                if !missing.is_empty() {
-                                    self.errors.push(TypeError::IncompleteMatch {
-                                        enum_name: name.clone(),
-                                        missing,
-                                        line: span.line,
-                                    });
+                    let arm_ty = if let Some((last, init)) = arm.body.split_last() {
+                        for s in init {
+                            self.check_stmt(s, ret_ty.as_ref(), false);
+                        }
+                        match last {
+                            Stmt::Expr(es) => Some(self.infer_expr(&es.expr)),
+                            Stmt::Return(rs) => {
+                                let rt = self.infer_expr(&rs.value);
+                                if let Some(ref expected) = ret_ty {
+                                    self.check_compat(expected, &rt, rs.span.line);
                                 }
+                                None
+                            }
+                            other => {
+                                self.check_stmt(other, ret_ty.as_ref(), false);
+                                None
                             }
                         }
+                    } else {
+                        None
+                    };
+                    self.pop_scope();
+
+                    if let Some(ty) = arm_ty {
+                        result_type = Some(Self::unify_match_arm_type(result_type, ty));
                     }
                 }
 
-                // T049: Exhaustiveness check for integer refinement ranges
-                if subject_type == Type::Int && !has_catchall {
-                    check_int_match_exhaustiveness(arms, span.line, &mut self.errors);
-                }
+                // Exhaustiveness check for enums and integer refinement ranges
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    arms,
+                    &covered_variants,
+                    has_catchall,
+                    span.line,
+                );
 
-                result_type
+                result_type.unwrap_or(Type::Any)
             }
             Expr::BlockExpr(stmts, _) => {
                 for s in stmts {
@@ -2662,32 +2842,964 @@ impl<'a> TypeChecker<'a> {
                 result_type
             }
             Expr::ComptimeExpr(inner, _) => self.infer_expr(inner),
-            Expr::Perform { args, .. } => {
+            Expr::Perform {
+                effect_name,
+                operation,
+                args,
+                span,
+            } => {
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
-                    self.infer_expr(arg);
+                    arg_types.push(self.infer_expr(arg));
                 }
-                Type::Any
+                let op_info = self.lookup_declared_effect_op(effect_name, operation, span.line);
+                if let Some(info) = op_info {
+                    if args.len() != info.params.len() {
+                        self.errors.push(TypeError::ArgCount {
+                            expected: info.params.len(),
+                            actual: args.len(),
+                            line: span.line,
+                        });
+                    }
+                    for (idx, arg_ty) in arg_types.iter().enumerate() {
+                        if let Some((_, param_ty_expr, _)) = info.params.get(idx) {
+                            let expected = resolve_type_expr(param_ty_expr, self.symbols);
+                            self.check_compat(&expected, arg_ty, span.line);
+                        }
+                    }
+                    info.return_type
+                        .as_ref()
+                        .map(|rt| resolve_type_expr(rt, self.symbols))
+                        .unwrap_or(Type::Any)
+                } else {
+                    Type::Any
+                }
             }
-            Expr::HandleExpr { body, handlers, .. } => {
-                for stmt in body {
-                    self.check_stmt(stmt, None, false);
-                }
-                for handler in handlers {
-                    for stmt in &handler.body {
-                        self.check_stmt(stmt, None, false);
+            Expr::HandleExpr {
+                body,
+                handlers,
+                span,
+            } => {
+                self.push_scope();
+                let mut body_tails = Vec::new();
+                self.check_block_and_collect_tails(body, span.line, false, &mut body_tails);
+                self.pop_scope();
+
+                let mut handle_ty: Option<Type> = None;
+                for (tail_ty, tail_line) in body_tails {
+                    match &handle_ty {
+                        None | Some(Type::Any) => handle_ty = Some(tail_ty),
+                        Some(expected) => {
+                            if !self.compat(expected, &tail_ty) {
+                                self.errors.push(TypeError::Mismatch {
+                                    expected: format!("{}", expected),
+                                    actual: format!("{}", tail_ty),
+                                    line: tail_line,
+                                });
+                            }
+                        }
                     }
                 }
-                Type::Any
+
+                let mut seen_clauses: HashSet<(String, String)> = HashSet::new();
+                for handler in handlers {
+                    let canonical_effect = self
+                        .symbols
+                        .effects
+                        .get(&handler.effect_name)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| handler.effect_name.clone());
+                    if !seen_clauses.insert((canonical_effect, handler.operation.clone())) {
+                        self.errors.push(TypeError::Mismatch {
+                            expected: format!(
+                                "unique handler clause for '{}.{}'",
+                                handler.effect_name, handler.operation
+                            ),
+                            actual: format!(
+                                "duplicate handler clause for '{}.{}'",
+                                handler.effect_name, handler.operation
+                            ),
+                            line: handler.span.line,
+                        });
+                    }
+                    let op_info = self.lookup_declared_effect_op(
+                        &handler.effect_name,
+                        &handler.operation,
+                        handler.span.line,
+                    );
+                    if let Some(ref info) = op_info {
+                        if handler.params.len() != info.params.len() {
+                            self.errors.push(TypeError::ArgCount {
+                                expected: info.params.len(),
+                                actual: handler.params.len(),
+                                line: handler.span.line,
+                            });
+                        }
+                    }
+
+                    self.push_scope();
+                    for (idx, param) in handler.params.iter().enumerate() {
+                        let annotated = resolve_type_expr(&param.ty, self.symbols);
+                        let param_ty = if let Some((_, declared_expr, _)) =
+                            op_info.as_ref().and_then(|info| info.params.get(idx))
+                        {
+                            let declared = resolve_type_expr(declared_expr, self.symbols);
+                            if !matches!(annotated, Type::Any) {
+                                if !self.compat(&annotated, &declared) {
+                                    self.errors.push(TypeError::Mismatch {
+                                        expected: format!("{}", declared),
+                                        actual: format!("{}", annotated),
+                                        line: param.span.line,
+                                    });
+                                }
+                                annotated
+                            } else {
+                                declared
+                            }
+                        } else {
+                            annotated
+                        };
+                        self.bind(param.name.clone(), param_ty, false);
+                    }
+
+                    let expected_resume = op_info
+                        .as_ref()
+                        .and_then(|info| info.return_type.as_ref())
+                        .map(|rt| resolve_type_expr(rt, self.symbols))
+                        .unwrap_or(Type::Any);
+                    self.resume_type_stack.push(expected_resume);
+
+                    let mut aborts = Vec::new();
+                    self.check_block_and_collect_tails(
+                        &handler.body,
+                        handler.span.line,
+                        true,
+                        &mut aborts,
+                    );
+
+                    self.resume_type_stack.pop();
+                    self.pop_scope();
+
+                    for (abort_ty, abort_line) in aborts {
+                        match &handle_ty {
+                            None => handle_ty = Some(abort_ty),
+                            Some(Type::Any) => handle_ty = Some(abort_ty),
+                            Some(expected) => {
+                                if !self.compat(expected, &abort_ty) {
+                                    self.errors.push(TypeError::Mismatch {
+                                        expected: format!("{}", expected),
+                                        actual: format!("{}", abort_ty),
+                                        line: abort_line,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                handle_ty.unwrap_or(Type::Any)
             }
-            Expr::ResumeExpr(inner, _) => {
-                self.infer_expr(inner);
+            Expr::ResumeExpr(inner, span) => {
+                let actual_ty = self.infer_expr(inner);
+                match self.resume_type_stack.last().cloned() {
+                    Some(expected_ty) => {
+                        self.check_compat(&expected_ty, &actual_ty, span.line);
+                        if !self.allow_placeholders {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: "tail position of effect handler clause".to_string(),
+                                actual: "non-tail resume(...) (VM resume is tail-resumptive)"
+                                    .to_string(),
+                                line: span.line,
+                            });
+                        }
+                    }
+                    None => {
+                        if !self.allow_placeholders {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: "effect handler clause (`with Effect.op(...) => ...`)"
+                                    .to_string(),
+                                actual: "resume(...) outside of effect handler".to_string(),
+                                line: span.line,
+                            });
+                        }
+                    }
+                }
                 Type::Any
             }
         }
     }
 
+    /// Look up a declared `effect` operation by exact `(effect_name, operation)`.
+    /// Reports mismatches when `effect_name` matches a declared effect with the wrong
+    /// casing or references an undeclared operation on that effect, and reports uses
+    /// of private wildcard-imported effects as `UndefinedVar` so `split_private_uses`
+    /// surfaces them as `ResolveError::PrivateImport`.
+    fn lookup_declared_effect_op(
+        &mut self,
+        effect_name: &str,
+        operation: &str,
+        line: usize,
+    ) -> Option<crate::compiler::resolve::CellInfo> {
+        let Some(declared_effect) = self.symbols.effects.get(effect_name) else {
+            if let Some((key, _)) = self
+                .symbols
+                .effects
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(effect_name))
+            {
+                self.errors.push(TypeError::Mismatch {
+                    expected: format!("effect '{}'", key),
+                    actual: format!("effect '{}'", effect_name),
+                    line,
+                });
+            } else if self.symbols.private_imports.contains_key(effect_name) {
+                self.errors.push(TypeError::UndefinedVar {
+                    name: effect_name.to_string(),
+                    line,
+                });
+            }
+            return None;
+        };
+        let fq_name = format!("{}.{}", effect_name, operation);
+        let op_info = if declared_effect.operations.iter().any(|op| op == operation) {
+            self.symbols.cells.get(&fq_name).cloned()
+        } else {
+            None
+        };
+        if op_info.is_none() {
+            self.errors.push(TypeError::Mismatch {
+                expected: format!(
+                    "operation of effect '{}' ({})",
+                    effect_name,
+                    declared_effect.operations.join(", ")
+                ),
+                actual: fq_name,
+                line,
+            });
+            return None;
+        }
+        op_info
+    }
+
+    /// Check a call against a resolved `CellInfo`, inferring generic arguments when present.
+    fn check_cell_call(
+        &mut self,
+        ci: &crate::compiler::resolve::CellInfo,
+        checked_args: &[CheckedCallArg],
+        line: usize,
+    ) -> Type {
+        if !ci.generic_params.is_empty() {
+            let generic_set: HashSet<&str> = ci.generic_params.iter().map(|s| s.as_str()).collect();
+            let mut inferred: HashMap<String, Type> = HashMap::new();
+
+            let mut positional_idx = 0usize;
+            for checked_arg in checked_args {
+                match checked_arg {
+                    CheckedCallArg::Positional(arg_ty, _) => {
+                        if let Some((_, param_ty_expr, _)) = ci.params.get(positional_idx) {
+                            unify_for_inference_with_params(
+                                param_ty_expr,
+                                arg_ty,
+                                self.symbols,
+                                &mut inferred,
+                                &generic_set,
+                            );
+                        }
+                        positional_idx += 1;
+                    }
+                    CheckedCallArg::Named(pname, arg_ty, _, _) => {
+                        if let Some((_, param_ty_expr, _)) =
+                            ci.params.iter().find(|(n, _, _)| n == pname)
+                        {
+                            unify_for_inference_with_params(
+                                param_ty_expr,
+                                arg_ty,
+                                self.symbols,
+                                &mut inferred,
+                                &generic_set,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let generic_args: Vec<Type> = ci
+                .generic_params
+                .iter()
+                .map(|p| inferred.get(p).cloned().unwrap_or(Type::Any))
+                .collect();
+            let subst = build_subst(&ci.generic_params, &generic_args);
+
+            self.check_call_against_signature_with_subst(
+                &ci.params,
+                &ci.param_defaults,
+                checked_args,
+                line,
+                &subst,
+            );
+
+            if let Some(ref rt) = ci.return_type {
+                return resolve_type_expr_with_subst(rt, self.symbols, &subst);
+            }
+        } else {
+            self.check_call_against_signature(&ci.params, &ci.param_defaults, checked_args, line);
+            if let Some(ref rt) = ci.return_type {
+                return resolve_type_expr(rt, self.symbols);
+            }
+        }
+        Type::Any
+    }
+
+    /// Resolve an enum match subject (`Type::Enum` or enum `Type::TypeRef`) into
+    /// `(enum_key, generic_subst)`.
+    fn resolve_enum_subject<'b>(&self, subject_type: &'b Type) -> Option<(&'b str, TypeSubst)> {
+        match subject_type {
+            Type::Enum(ref name) => Some((name.as_str(), HashMap::new())),
+            Type::TypeRef(ref name, ref args) => self.symbols.types.get(name).and_then(|ti| {
+                if matches!(ti.kind, crate::compiler::resolve::TypeInfoKind::Enum(_)) {
+                    Some((name.as_str(), build_subst(&ti.generic_params, args)))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    /// Resolve a type name in `self.symbols.types` to its canonical AST name,
+    /// or return `name` unchanged if it is not a declared record/enum.
+    fn canonical_type_name<'b>(&'b self, name: &'b str) -> &'b str {
+        if let Some(ti) = self.symbols.types.get(name) {
+            match &ti.kind {
+                crate::compiler::resolve::TypeInfoKind::Record(r) => return &r.name,
+                crate::compiler::resolve::TypeInfoKind::Enum(e) => return &e.name,
+                crate::compiler::resolve::TypeInfoKind::Builtin => {}
+            }
+        }
+        name
+    }
+
+    /// Return `true` when two type names refer to the same canonical record or enum
+    /// definition (e.g. `Boxed` and `import leaf: Boxed as MyBox`).
+    fn same_canonical_type(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.symbols.types.get(a), self.symbols.types.get(b)) {
+            (Some(ti_a), Some(ti_b)) => {
+                use crate::compiler::resolve::TypeInfoKind;
+                match (&ti_a.kind, &ti_b.kind) {
+                    (TypeInfoKind::Record(ra), TypeInfoKind::Record(rb)) => ra.name == rb.name,
+                    (TypeInfoKind::Enum(ea), TypeInfoKind::Enum(eb)) => ea.name == eb.name,
+                    _ => false,
+                }
+            }
+            _ => self.canonical_type_name(a) == self.canonical_type_name(b),
+        }
+    }
+
+    /// Look up an enum variant constructor `(type_key, type_info, variant)`.
+    ///
+    /// When `enum_name` is `Some`, looks up that specific enum (by local key or
+    /// canonical name). When `None`, searches all enums deterministically.
+    fn find_enum_variant_for_call(
+        &self,
+        enum_name: Option<&str>,
+        variant_name: &str,
+        checked_args: &[CheckedCallArg],
+    ) -> Option<(String, &crate::compiler::resolve::TypeInfo, &EnumVariant)> {
+        if let Some(en) = enum_name {
+            if let Some(ti) = self.symbols.types.get(en) {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(ed) = &ti.kind {
+                    if let Some(v) = ed.variants.iter().find(|v| v.name == variant_name) {
+                        return Some((en.to_string(), ti, v));
+                    }
+                }
+            }
+            let mut canonical_matches: Vec<(
+                &String,
+                &crate::compiler::resolve::TypeInfo,
+                &EnumVariant,
+            )> = self
+                .symbols
+                .types
+                .iter()
+                .filter_map(|(k, ti)| {
+                    if let crate::compiler::resolve::TypeInfoKind::Enum(ed) = &ti.kind {
+                        if ed.name == en {
+                            return ed
+                                .variants
+                                .iter()
+                                .find(|v| v.name == variant_name)
+                                .map(|v| (k, ti, v));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            canonical_matches.sort_by_key(|(k, _, _)| *k);
+            return canonical_matches
+                .into_iter()
+                .next()
+                .map(|(k, ti, v)| (k.clone(), ti, v));
+        }
+
+        let mut candidates: Vec<(&String, &crate::compiler::resolve::TypeInfo, &EnumVariant)> =
+            self.symbols
+                .types
+                .iter()
+                .filter_map(|(k, ti)| {
+                    if let crate::compiler::resolve::TypeInfoKind::Enum(ed) = &ti.kind {
+                        ed.variants
+                            .iter()
+                            .find(|v| v.name == variant_name)
+                            .map(|v| (k, ti, v))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|(k, _, _)| *k);
+        if candidates.len() == 1 {
+            let (k, ti, v) = candidates[0];
+            return Some((k.clone(), ti, v));
+        }
+        let has_explicit_named = checked_args
+            .iter()
+            .any(|a| matches!(a, CheckedCallArg::Named(_, _, _, false)));
+        if has_explicit_named {
+            if let Some(&(k, ti, v)) = candidates.iter().find(|(_, _, v)| {
+                !v.fields.is_empty()
+                    && checked_args.iter().all(|a| match a {
+                        CheckedCallArg::Named(fname, _, _, false) => {
+                            v.fields.iter().any(|(n, _)| n == fname)
+                        }
+                        _ => true,
+                    })
+            }) {
+                return Some((k.clone(), ti, v));
+            }
+        } else if let Some(&(k, ti, v)) = candidates.iter().find(|(_, _, v)| {
+            let expected = if !v.fields.is_empty() {
+                v.fields.len()
+            } else {
+                match &v.payload {
+                    None => 0,
+                    Some(TypeExpr::Tuple(ts, _)) => ts.len(),
+                    Some(_) => 1,
+                }
+            };
+            expected == checked_args.len()
+        }) {
+            return Some((k.clone(), ti, v));
+        }
+        let (k, ti, v) = candidates[0];
+        Some((k.clone(), ti, v))
+    }
+
+    /// Typecheck an enum variant constructor call (`Variant(...)` or `Enum.Variant(...)`).
+    ///
+    /// Returns `Some(enum_type)` if the callee resolves to an enum variant, or `None`
+    /// if no matching enum variant exists.
+    fn check_enum_variant_call(
+        &mut self,
+        enum_name: Option<&str>,
+        variant_name: &str,
+        checked_args: &[CheckedCallArg],
+        line: usize,
+    ) -> Option<Type> {
+        let (enum_key, generic_params, variant) = {
+            let (k, ti, v) =
+                self.find_enum_variant_for_call(enum_name, variant_name, checked_args)?;
+            (k, ti.generic_params.clone(), v.clone())
+        };
+
+        let generic_set: HashSet<&str> = generic_params.iter().map(|s| s.as_str()).collect();
+        let mut inferred: HashMap<String, Type> = HashMap::new();
+
+        if !variant.fields.is_empty() {
+            let has_positional_or_nonfield_shorthand = checked_args.iter().any(|a| match a {
+                CheckedCallArg::Positional(..) => true,
+                CheckedCallArg::Named(fname, _, _, true) => {
+                    !variant.fields.iter().any(|(n, _)| n == fname)
+                }
+                CheckedCallArg::Named(_, _, _, false) => false,
+            });
+            let treat_as_named = |fname: &str, is_shorthand: bool| -> bool {
+                !is_shorthand
+                    || (!has_positional_or_nonfield_shorthand
+                        && variant.fields.iter().any(|(n, _)| n == fname))
+            };
+
+            if !generic_params.is_empty() {
+                let mut pos_idx = 0usize;
+                for arg in checked_args {
+                    match arg {
+                        CheckedCallArg::Named(fname, arg_ty, _, is_shorthand)
+                            if treat_as_named(fname, *is_shorthand) =>
+                        {
+                            if let Some((_, field_ty_expr)) =
+                                variant.fields.iter().find(|(n, _)| n == fname)
+                            {
+                                unify_for_inference_with_params(
+                                    field_ty_expr,
+                                    arg_ty,
+                                    self.symbols,
+                                    &mut inferred,
+                                    &generic_set,
+                                );
+                            }
+                        }
+                        CheckedCallArg::Named(_, arg_ty, _, _)
+                        | CheckedCallArg::Positional(arg_ty, _) => {
+                            if let Some((_, field_ty_expr)) = variant.fields.get(pos_idx) {
+                                unify_for_inference_with_params(
+                                    field_ty_expr,
+                                    arg_ty,
+                                    self.symbols,
+                                    &mut inferred,
+                                    &generic_set,
+                                );
+                            }
+                            pos_idx += 1;
+                        }
+                    }
+                }
+            }
+
+            let generic_args: Vec<Type> = generic_params
+                .iter()
+                .map(|p| inferred.get(p).cloned().unwrap_or(Type::Any))
+                .collect();
+            let subst = build_subst(&generic_params, &generic_args);
+
+            let positional_count = checked_args
+                .iter()
+                .filter(|a| match a {
+                    CheckedCallArg::Positional(..) => true,
+                    CheckedCallArg::Named(fname, _, _, is_shorthand) => {
+                        !treat_as_named(fname, *is_shorthand)
+                    }
+                })
+                .count();
+            if positional_count > variant.fields.len() {
+                self.errors.push(TypeError::ArgCount {
+                    expected: variant.fields.len(),
+                    actual: positional_count,
+                    line,
+                });
+            }
+
+            let mut provided: HashSet<String> = HashSet::new();
+            let mut pos_idx = 0usize;
+            for arg in checked_args {
+                match arg {
+                    CheckedCallArg::Named(fname, arg_ty, arg_line, is_shorthand)
+                        if treat_as_named(fname, *is_shorthand) =>
+                    {
+                        if let Some((_, field_ty_expr)) =
+                            variant.fields.iter().find(|(n, _)| n == fname)
+                        {
+                            if !provided.insert(fname.clone()) {
+                                self.errors.push(TypeError::Mismatch {
+                                    expected: format!("unique field '{}'", fname),
+                                    actual: format!("duplicate field '{}'", fname),
+                                    line: *arg_line,
+                                });
+                            }
+                            let expected =
+                                resolve_type_expr_with_subst(field_ty_expr, self.symbols, &subst);
+                            self.check_compat(&expected, arg_ty, *arg_line);
+                        } else {
+                            let field_names: Vec<&str> =
+                                variant.fields.iter().map(|(n, _)| n.as_str()).collect();
+                            let suggestions = suggest_similar(fname, &field_names, 2);
+                            self.errors.push(TypeError::UnknownField {
+                                field: fname.clone(),
+                                ty: variant.name.clone(),
+                                line: *arg_line,
+                                suggestions,
+                            });
+                        }
+                    }
+                    CheckedCallArg::Named(_, arg_ty, arg_line, _)
+                    | CheckedCallArg::Positional(arg_ty, arg_line) => {
+                        if let Some((fname, field_ty_expr)) = variant.fields.get(pos_idx) {
+                            if !provided.insert(fname.clone()) {
+                                self.errors.push(TypeError::Mismatch {
+                                    expected: format!("unique field '{}'", fname),
+                                    actual: format!("duplicate field '{}'", fname),
+                                    line: *arg_line,
+                                });
+                            }
+                            let expected =
+                                resolve_type_expr_with_subst(field_ty_expr, self.symbols, &subst);
+                            self.check_compat(&expected, arg_ty, *arg_line);
+                        }
+                        pos_idx += 1;
+                    }
+                }
+            }
+
+            for (fname, _) in &variant.fields {
+                if !provided.contains(fname) {
+                    self.errors.push(TypeError::Mismatch {
+                        expected: format!("field '{}'", fname),
+                        actual: "missing".into(),
+                        line,
+                    });
+                }
+            }
+
+            return Some(if !generic_args.is_empty() {
+                Type::TypeRef(enum_key, generic_args)
+            } else {
+                Type::Enum(enum_key)
+            });
+        }
+
+        // Unit or positional variant (`variant.fields.is_empty()`).
+        // Parser shorthand bare idents (`Left(x)`) are positional args for positional variants.
+        let expected_types: &[TypeExpr] = match &variant.payload {
+            None => &[],
+            Some(TypeExpr::Tuple(elems, _)) => elems.as_slice(),
+            Some(single) => std::slice::from_ref(single),
+        };
+
+        let single_tuple_arg = matches!(
+            (&variant.payload, checked_args),
+            (
+                Some(TypeExpr::Tuple(elems, _)),
+                [CheckedCallArg::Positional(Type::Tuple(actual_elems), _)
+                    | CheckedCallArg::Named(_, Type::Tuple(actual_elems), _, true)]
+            ) if elems.len() == actual_elems.len()
+        );
+
+        if !generic_params.is_empty() {
+            if single_tuple_arg {
+                if let Some(
+                    CheckedCallArg::Positional(Type::Tuple(actual_elems), _)
+                    | CheckedCallArg::Named(_, Type::Tuple(actual_elems), _, true),
+                ) = checked_args.first()
+                {
+                    for (exp_expr, actual_ty) in expected_types.iter().zip(actual_elems.iter()) {
+                        unify_for_inference_with_params(
+                            exp_expr,
+                            actual_ty,
+                            self.symbols,
+                            &mut inferred,
+                            &generic_set,
+                        );
+                    }
+                }
+            } else {
+                let mut pos_idx = 0usize;
+                for arg in checked_args {
+                    if let CheckedCallArg::Positional(arg_ty, _)
+                    | CheckedCallArg::Named(_, arg_ty, _, true) = arg
+                    {
+                        if let Some(exp_expr) = expected_types.get(pos_idx) {
+                            unify_for_inference_with_params(
+                                exp_expr,
+                                arg_ty,
+                                self.symbols,
+                                &mut inferred,
+                                &generic_set,
+                            );
+                        }
+                        pos_idx += 1;
+                    }
+                }
+            }
+        }
+
+        let generic_args: Vec<Type> = generic_params
+            .iter()
+            .map(|p| inferred.get(p).cloned().unwrap_or(Type::Any))
+            .collect();
+        let subst = build_subst(&generic_params, &generic_args);
+
+        for arg in checked_args {
+            if let CheckedCallArg::Named(fname, _, arg_line, false) = arg {
+                self.errors.push(TypeError::Mismatch {
+                    expected: format!("positional argument for variant '{}'", variant.name),
+                    actual: format!("named argument '{}'", fname),
+                    line: *arg_line,
+                });
+            }
+        }
+
+        if single_tuple_arg {
+            if let Some(
+                CheckedCallArg::Positional(Type::Tuple(actual_elems), arg_line)
+                | CheckedCallArg::Named(_, Type::Tuple(actual_elems), arg_line, true),
+            ) = checked_args.first()
+            {
+                for (exp_expr, actual_ty) in expected_types.iter().zip(actual_elems.iter()) {
+                    let expected = resolve_type_expr_with_subst(exp_expr, self.symbols, &subst);
+                    self.check_compat(&expected, actual_ty, *arg_line);
+                }
+            }
+        } else {
+            if checked_args.len() != expected_types.len() {
+                self.errors.push(TypeError::ArgCount {
+                    expected: expected_types.len(),
+                    actual: checked_args.len(),
+                    line,
+                });
+            }
+            let mut pos_idx = 0usize;
+            for arg in checked_args {
+                if let CheckedCallArg::Positional(arg_ty, arg_line)
+                | CheckedCallArg::Named(_, arg_ty, arg_line, true) = arg
+                {
+                    if let Some(exp_expr) = expected_types.get(pos_idx) {
+                        let expected = resolve_type_expr_with_subst(exp_expr, self.symbols, &subst);
+                        self.check_compat(&expected, arg_ty, *arg_line);
+                    }
+                    pos_idx += 1;
+                }
+            }
+        }
+
+        Some(if !generic_args.is_empty() {
+            Type::TypeRef(enum_key, generic_args)
+        } else {
+            Type::Enum(enum_key)
+        })
+    }
+
+    /// Resolve the type of accessing named field `field` on an enum value of `ed`.
+    ///
+    /// Returns `Some(T)` if all variants declaring `field` resolve to the same type `T`,
+    /// `Some(Type::Union(...))` if multiple distinct types exist, or `None` if no variant
+    /// declares `field`.
+    fn enum_field_access_type(&self, ed: &EnumDef, field: &str, subst: &TypeSubst) -> Option<Type> {
+        let mut found_types: Vec<Type> = Vec::new();
+        for variant in &ed.variants {
+            for (fname, fty) in &variant.fields {
+                if fname == field {
+                    let resolved = resolve_type_expr_with_subst(fty, self.symbols, subst);
+                    if !found_types.contains(&resolved) {
+                        found_types.push(resolved);
+                    }
+                }
+            }
+        }
+        match found_types.len() {
+            0 => None,
+            1 => found_types.into_iter().next(),
+            _ => Some(Type::Union(found_types)),
+        }
+    }
+
+    /// Check enum and integer range exhaustiveness for a `match` statement/expression.
+    fn check_match_exhaustiveness(
+        &mut self,
+        subject_type: &Type,
+        arms: &[MatchArm],
+        covered_variants: &[String],
+        has_catchall: bool,
+        line: usize,
+    ) {
+        if has_catchall {
+            return;
+        }
+        if let Some((name, _)) = self.resolve_enum_subject(subject_type) {
+            if let Some(ti) = self.symbols.types.get(name) {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
+                    let missing: Vec<_> = def
+                        .variants
+                        .iter()
+                        .filter(|v| !covered_variants.contains(&v.name))
+                        .map(|v| v.name.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.errors.push(TypeError::IncompleteMatch {
+                            enum_name: name.to_string(),
+                            missing,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        if *subject_type == Type::Int {
+            check_int_match_exhaustiveness(arms, line, &mut self.errors);
+        }
+    }
+
+    /// Check a `handle` body or handler clause body and collect `(tail_type, line)` for
+    /// every path that yields a value (excluding `return`, `halt`, `break`, `continue`,
+    /// and — when `skip_resume` is true — handler `resume(...)` tails).
+    fn check_block_and_collect_tails(
+        &mut self,
+        stmts: &[Stmt],
+        fallback_line: usize,
+        skip_resume: bool,
+        tails: &mut Vec<(Type, usize)>,
+    ) {
+        let ret_ty = self.current_return_type.clone();
+        if stmts.is_empty() {
+            tails.push((Type::Null, fallback_line));
+            return;
+        }
+        for stmt in &stmts[..stmts.len() - 1] {
+            self.check_stmt(stmt, ret_ty.as_ref(), false);
+        }
+        let last = &stmts[stmts.len() - 1];
+        match last {
+            Stmt::Return(_) | Stmt::Halt(_) | Stmt::Break(_) | Stmt::Continue(_) => {
+                self.check_stmt(last, ret_ty.as_ref(), false);
+            }
+            Stmt::Expr(es) => {
+                self.check_tail_expr(&es.expr, skip_resume, tails);
+            }
+            Stmt::If(if_stmt) => {
+                let ct = self.infer_expr(&if_stmt.condition);
+                self.check_compat(&Type::Bool, &ct, if_stmt.condition.span().line);
+                self.push_scope();
+                self.check_block_and_collect_tails(
+                    &if_stmt.then_body,
+                    if_stmt.span.line,
+                    skip_resume,
+                    tails,
+                );
+                self.pop_scope();
+                if let Some(ref eb) = if_stmt.else_body {
+                    self.push_scope();
+                    self.check_block_and_collect_tails(eb, if_stmt.span.line, skip_resume, tails);
+                    self.pop_scope();
+                } else {
+                    tails.push((Type::Null, if_stmt.span.line));
+                }
+            }
+            Stmt::Match(match_stmt) => {
+                let subject_type = self.infer_expr(&match_stmt.subject);
+                let mut covered_variants = Vec::new();
+                let mut has_catchall = false;
+                if match_stmt.arms.is_empty() {
+                    tails.push((Type::Null, match_stmt.span.line));
+                }
+                for arm in &match_stmt.arms {
+                    self.push_scope();
+                    self.bind_match_pattern(
+                        &arm.pattern,
+                        &subject_type,
+                        &mut covered_variants,
+                        &mut has_catchall,
+                        arm.span.line,
+                    );
+                    self.check_block_and_collect_tails(
+                        &arm.body,
+                        arm.span.line,
+                        skip_resume,
+                        tails,
+                    );
+                    self.pop_scope();
+                }
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    &match_stmt.arms,
+                    &covered_variants,
+                    has_catchall,
+                    match_stmt.span.line,
+                );
+            }
+            _ => {
+                self.check_stmt(last, ret_ty.as_ref(), false);
+                tails.push((Type::Null, last.span().line));
+            }
+        }
+    }
+
+    fn check_tail_expr(&mut self, expr: &Expr, skip_resume: bool, tails: &mut Vec<(Type, usize)>) {
+        match expr {
+            Expr::ResumeExpr(inner, span) if skip_resume => {
+                let actual_ty = self.infer_expr(inner);
+                if let Some(expected_ty) = self.resume_type_stack.last().cloned() {
+                    self.check_compat(&expected_ty, &actual_ty, span.line);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                let ct = self.infer_expr(cond);
+                self.check_compat(&Type::Bool, &ct, cond.span().line);
+                self.check_tail_expr(then_val, skip_resume, tails);
+                self.check_tail_expr(else_val, skip_resume, tails);
+            }
+            Expr::MatchExpr {
+                subject,
+                arms,
+                span,
+            } => {
+                let subject_type = self.infer_expr(subject);
+                let mut covered_variants = Vec::new();
+                let mut has_catchall = false;
+                if arms.is_empty() {
+                    tails.push((Type::Null, span.line));
+                }
+                for arm in arms {
+                    self.push_scope();
+                    self.bind_match_pattern(
+                        &arm.pattern,
+                        &subject_type,
+                        &mut covered_variants,
+                        &mut has_catchall,
+                        arm.span.line,
+                    );
+                    self.check_block_and_collect_tails(
+                        &arm.body,
+                        arm.span.line,
+                        skip_resume,
+                        tails,
+                    );
+                    self.pop_scope();
+                }
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    arms,
+                    &covered_variants,
+                    has_catchall,
+                    span.line,
+                );
+            }
+            Expr::WhenExpr {
+                arms,
+                else_body,
+                span,
+            } => {
+                for arm in arms {
+                    let ct = self.infer_expr(&arm.condition);
+                    self.check_compat(&Type::Bool, &ct, arm.condition.span().line);
+                    self.check_tail_expr(&arm.body, skip_resume, tails);
+                }
+                if let Some(eb) = else_body {
+                    self.check_tail_expr(eb, skip_resume, tails);
+                } else {
+                    tails.push((Type::Null, span.line));
+                }
+            }
+            Expr::BlockExpr(stmts, span) => {
+                self.push_scope();
+                self.check_block_and_collect_tails(stmts, span.line, skip_resume, tails);
+                self.pop_scope();
+            }
+            _ => {
+                let ty = self.infer_expr(expr);
+                tails.push((ty, expr.span().line));
+            }
+        }
+    }
+
     fn check_compat(&mut self, expected: &Type, actual: &Type, line: usize) {
-        if !Self::compat(expected, actual) {
+        if !self.compat(expected, actual) {
             self.errors.push(TypeError::Mismatch {
                 expected: format!("{}", expected),
                 actual: format!("{}", actual),
@@ -2701,7 +3813,7 @@ impl<'a> TypeChecker<'a> {
     /// * a union `actual` is assignable only if **every** member is assignable
     ///   (a `Null` member is tolerated while `?`-narrowing is not tracked);
     /// * a union `expected` accepts `actual` if **some** member accepts it.
-    fn compat(expected: &Type, actual: &Type) -> bool {
+    fn compat(&self, expected: &Type, actual: &Type) -> bool {
         if *expected == Type::Any || *actual == Type::Any {
             return true;
         }
@@ -2718,10 +3830,10 @@ impl<'a> TypeChecker<'a> {
             return types
                 .iter()
                 .filter(|t| **t != Type::Null || matches!(expected, Type::Union(_)))
-                .all(|t| Self::compat(expected, t));
+                .all(|t| self.compat(expected, t));
         }
         if let Type::Union(types) = expected {
-            if types.iter().any(|t| Self::compat(t, actual)) {
+            if types.iter().any(|t| self.compat(t, actual)) {
                 return true;
             }
         }
@@ -2737,14 +3849,30 @@ impl<'a> TypeChecker<'a> {
                 return true;
             }
         }
+
+        // Allow aliased record/enum imports to match their canonical type name.
+        if let (Type::Record(n1), Type::Record(n2)) | (Type::Enum(n1), Type::Enum(n2)) =
+            (expected, actual)
+        {
+            if self.same_canonical_type(n1, n2) {
+                return true;
+            }
+        }
+
         // Generic type refs are compatible if the base name matches and args are compatible
         if let (Type::TypeRef(n1, args1), Type::TypeRef(n2, args2)) = (expected, actual) {
-            if n1 == n2 {
+            if self.same_canonical_type(n1, n2) {
                 if args1.len() == args2.len() {
-                    let all_compat = args1
-                        .iter()
-                        .zip(args2.iter())
-                        .all(|(a1, a2)| a1 == a2 || *a1 == Type::Any || *a2 == Type::Any);
+                    let all_compat = args1.iter().zip(args2.iter()).all(|(a1, a2)| {
+                        a1 == a2
+                            || *a1 == Type::Any
+                            || *a2 == Type::Any
+                            || matches!(
+                                (a1, a2),
+                                (Type::Record(x), Type::Record(y)) | (Type::Enum(x), Type::Enum(y))
+                                    if self.same_canonical_type(x, y)
+                            )
+                    });
                     if all_compat {
                         return true;
                     }
@@ -2754,19 +3882,115 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // Allow TypeRef to be compatible with its base Record type
-        if let (Type::Record(name1), Type::TypeRef(name2, _)) = (expected, actual) {
-            if name1 == name2 {
-                return true;
-            }
-        }
-        if let (Type::TypeRef(name1, _), Type::Record(name2)) = (expected, actual) {
-            if name1 == name2 {
+        // Allow TypeRef to be compatible with its base Record or Enum type
+        if let (Type::Record(name1), Type::TypeRef(name2, _))
+        | (Type::TypeRef(name1, _), Type::Record(name2))
+        | (Type::Enum(name1), Type::TypeRef(name2, _))
+        | (Type::TypeRef(name1, _), Type::Enum(name2)) = (expected, actual)
+        {
+            if self.same_canonical_type(name1, name2) {
                 return true;
             }
         }
 
         false
+    }
+
+    /// Whether a value of type `subject` can possibly match a runtime type check
+    /// against `target` (used for `Pattern::TypeCheck` match arms).
+    ///
+    /// Unlike [`Self::compat`], overlap is checked across union members on either
+    /// side and does not widen `Int` to `Float` because runtime `OpCode::Is`
+    /// distinguishes `"Int"` and `"Float"`.
+    fn types_overlap(&self, subject: &Type, target: &Type) -> bool {
+        if *subject == Type::Any || *target == Type::Any {
+            return true;
+        }
+        if let Type::Union(members) = subject {
+            return members.iter().any(|m| self.types_overlap(m, target));
+        }
+        if let Type::Union(members) = target {
+            return members.iter().any(|m| self.types_overlap(subject, m));
+        }
+        if subject == target {
+            return true;
+        }
+        match (subject, target) {
+            (Type::List(a), Type::List(b)) | (Type::Set(a), Type::Set(b)) => {
+                self.types_overlap(a, b)
+            }
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                self.types_overlap(k1, k2) && self.types_overlap(v1, v2)
+            }
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| self.types_overlap(x, y))
+            }
+            (Type::Result(o1, e1), Type::Result(o2, e2)) => {
+                self.types_overlap(o1, o2) && self.types_overlap(e1, e2)
+            }
+            (Type::Fn(p1, r1), Type::Fn(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(x, y)| self.types_overlap(x, y))
+                    && self.types_overlap(r1, r2)
+            }
+            (Type::Record(n1), Type::Record(n2))
+            | (Type::Enum(n1), Type::Enum(n2))
+            | (Type::Record(n1), Type::TypeRef(n2, _))
+            | (Type::TypeRef(n1, _), Type::Record(n2))
+            | (Type::Enum(n1), Type::TypeRef(n2, _))
+            | (Type::TypeRef(n1, _), Type::Enum(n2)) => self.same_canonical_type(n1, n2),
+            (Type::TypeRef(n1, a1), Type::TypeRef(n2, a2)) => {
+                self.same_canonical_type(n1, n2)
+                    && (a1.len() != a2.len()
+                        || a1
+                            .iter()
+                            .zip(a2.iter())
+                            .all(|(x, y)| self.types_overlap(x, y)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify an arm's inferred expression type into the accumulated `MatchExpr`
+    /// result type, flattening unions and deduplicating members.
+    fn unify_match_arm_type(acc: Option<Type>, ty: Type) -> Type {
+        match acc {
+            None => ty,
+            Some(prev) if prev == ty => prev,
+            Some(Type::Any) => Type::Any,
+            Some(_) if ty == Type::Any => Type::Any,
+            Some(prev) => {
+                let mut members = match prev {
+                    Type::Union(ms) => ms,
+                    other => vec![other],
+                };
+                match ty {
+                    Type::Union(ms) => {
+                        for m in ms {
+                            if !members.contains(&m) {
+                                members.push(m);
+                            }
+                        }
+                    }
+                    other => {
+                        if !members.contains(&other) {
+                            members.push(other);
+                        }
+                    }
+                }
+                if members.len() == 1 {
+                    members.into_iter().next().unwrap_or(Type::Any)
+                } else {
+                    Type::Union(members)
+                }
+            }
+        }
     }
 }
 
@@ -3208,5 +4432,67 @@ mod tests {
         // The key assertion: it doesn't crash and doesn't produce a Record("ValidationError") type
         // without a definition in the symbol table
         let _ = err;
+    }
+
+    #[test]
+    fn test_union_typed_match_arms_overlap() {
+        typecheck_src(
+            "cell describe(v: Int | String | Null) -> String\n  match v\n    n: Int -> return to_string(n + 1)\n    s: String -> return s\n    u: Null -> return \"none\"\n  end\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_union_let_preserves_union_type_for_match() {
+        typecheck_src(
+            "cell main() -> String\n  let v: Int | String = 9\n  match v\n    n: Int -> return to_string(n)\n    s: String -> return s\n  end\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_typed_match_rejects_disjoint_and_int_float() {
+        let err = typecheck_src(
+            "cell bad(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend",
+        )
+        .unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| matches!(e, TypeError::Mismatch { expected, .. } if expected == "Bool")));
+
+        let err2 = typecheck_src(
+            "cell bad_float(v: Int) -> Int\n  match v\n    f: Float -> return 1\n    _ -> return 0\n  end\nend",
+        )
+        .unwrap_err();
+        assert!(err2
+            .iter()
+            .any(|e| matches!(e, TypeError::Mismatch { expected, .. } if expected == "Float")));
+    }
+
+    #[test]
+    fn test_match_expr_arm_scoping_no_leak() {
+        let err = typecheck_src(
+            "cell f(v: Int | String) -> Int\n  let r = match v\n    n: Int -> n + 1\n    s: String -> n\n  end\n  return r\nend",
+        )
+        .unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| matches!(e, TypeError::UndefinedVar { name, .. } if name == "n")));
+    }
+
+    #[test]
+    fn test_is_type_accepts_collection_and_result_names() {
+        typecheck_src(
+            "cell check(x: Any) -> Bool\n  let a = x is List\n  let b = x is Map\n  let c = x is Set\n  let d = x is Tuple\n  let e = x is Result\n  return a and b and c and d and e\nend",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_bytes_const_inference_and_index_access() {
+        typecheck_src(
+            "const MAGIC = b\"4869\"\n\ncell first_byte() -> Int\n  let b: Bytes = MAGIC\n  return b[0]\nend",
+        )
+        .unwrap();
     }
 }

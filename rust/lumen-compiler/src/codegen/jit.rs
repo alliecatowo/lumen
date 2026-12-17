@@ -696,10 +696,18 @@ impl JitEngine {
 // ---------------------------------------------------------------------------
 
 /// Returns `true` if every instruction in the cell uses an opcode the JIT can
-/// compile. Cells containing unsupported opcodes (e.g. Intrinsic, ToolCall,
-/// NewList, etc.) are filtered out before compilation so we never emit traps
-/// for unsupported operations.
+/// compile and the cell does not reference unsupported constant kinds (such as
+/// `Constant::Bytes`). Cells containing unsupported opcodes (e.g. Intrinsic,
+/// ToolCall, NewList, etc.) or constants are filtered out before compilation so
+/// we never emit traps or wrong placeholder values.
 fn is_cell_jit_compilable(cell: &LirCell) -> bool {
+    if cell
+        .constants
+        .iter()
+        .any(|c| matches!(c, Constant::Bytes(_)))
+    {
+        return false;
+    }
     cell.instructions.iter().all(|instr| {
         matches!(
             instr.op,
@@ -2463,6 +2471,7 @@ fn lower_constant(
         Constant::Null => builder.ins().iconst(types::I64, 0),
         Constant::String(_) => builder.ins().iconst(types::I64, 0),
         Constant::BigInt(_) => builder.ins().iconst(types::I64, 0),
+        Constant::Bytes(_) => builder.ins().iconst(types::I64, 0),
     };
 
     Ok(val)

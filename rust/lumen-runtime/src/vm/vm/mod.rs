@@ -294,21 +294,36 @@ pub enum FutureSchedule {
 pub(crate) struct EffectScope {
     pub handler_ip: usize,
     pub frame_idx: usize,
-    #[allow(dead_code)]
     pub base_register: usize,
-    #[allow(dead_code)]
     pub cell_idx: usize,
     /// The effect name this handler matches (e.g. "Console")
     pub effect_name: String,
     /// The operation name this handler matches (e.g. "log")
     pub operation: String,
+    /// Number of parameters expected by this handler clause
+    pub param_count: u8,
+    /// Base register inside the handler cell for perform arguments
+    pub param_base: Option<u8>,
+    /// Stack depth of `effect_handlers` before this `handle` group was pushed
+    pub scope_base: usize,
+    /// Stack depth of `suspended_continuations` when this `handle` was installed
+    pub suspended_cont_base: usize,
 }
 
 /// A suspended continuation for algebraic effects (one-shot).
 #[derive(Debug, Clone)]
 pub(crate) struct SuspendedContinuation {
     pub frames: Vec<CallFrame>,
-    pub registers: Vec<Value>,
+    /// Snapshot of callee registers (`restore_from .. saved_register_top`).
+    /// Preserves mutations to handler-frame locals while restoring inner frames.
+    pub saved_callee_registers: Vec<Value>,
+    pub restore_from: usize,
+    pub saved_register_top: usize,
+    pub effect_handlers: Vec<EffectScope>,
+    pub handler_frame_idx: usize,
+    /// Stack depth of `suspended_continuations` when the owning `handle` was installed.
+    /// Used on abort (`HandlePop(1)`) to drop any inner continuations pushed since then.
+    pub suspended_cont_base: usize,
     #[allow(dead_code)]
     pub resume_ip: usize,
     #[allow(dead_code)]
@@ -343,7 +358,7 @@ pub struct VM {
     pub(crate) process_configs: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) await_fuel: u32,
     pub(crate) effect_handlers: Vec<EffectScope>,
-    pub(crate) suspended_continuation: Option<SuspendedContinuation>,
+    pub(crate) suspended_continuations: Vec<SuspendedContinuation>,
     pub(crate) max_instructions: u64,
     pub(crate) instruction_count: u64,
     /// Optional fuel counter. Each instruction decrements fuel by 1.
@@ -398,7 +413,7 @@ impl VM {
             process_configs: BTreeMap::new(),
             await_fuel: MAX_AWAIT_RETRIES,
             effect_handlers: Vec::new(),
-            suspended_continuation: None,
+            suspended_continuations: Vec::new(),
             max_instructions: DEFAULT_MAX_INSTRUCTIONS,
             instruction_count: 0,
             fuel: None,
@@ -544,6 +559,7 @@ impl VM {
             "Map" | "map" => matches!(val, Value::Map(_)),
             "Tuple" | "tuple" => matches!(val, Value::Tuple(_)),
             "Set" | "set" => matches!(val, Value::Set(_)),
+            "Bytes" | "bytes" => matches!(val, Value::Bytes(_)),
             "Any" | "any" => true,
             "Null" | "null" => matches!(val, Value::Null),
             _ => match val {
@@ -636,7 +652,7 @@ impl VM {
         self.machine_graphs.clear();
         self.await_fuel = MAX_AWAIT_RETRIES;
         self.effect_handlers.clear();
-        self.suspended_continuation = None;
+        self.suspended_continuations.clear();
         self.instruction_count = 0;
         self.cell_index_cache.clear();
         let mut machine_initials: BTreeMap<String, String> = BTreeMap::new();
@@ -1009,8 +1025,13 @@ impl VM {
                 self.check_register_span(a + 1, b.saturating_mul(2), cell_registers)
             }
 
-            OpCode::GetField
-            | OpCode::GetIndex
+            OpCode::GetField => {
+                // `c` is a string-table index, not a register.
+                self.check_register(a, cell_registers)?;
+                self.check_register(b, cell_registers)
+            }
+
+            OpCode::GetIndex
             | OpCode::GetTuple
             | OpCode::Add
             | OpCode::Sub
@@ -1108,6 +1129,16 @@ impl VM {
         )
     }
 
+    /// Remove any effect handler scopes and suspended continuations owned by
+    /// frames at or above `popped_frame_idx` when a call frame exits.
+    #[inline]
+    fn cleanup_frame_effects(&mut self, popped_frame_idx: usize) {
+        self.effect_handlers
+            .retain(|h| h.frame_idx < popped_frame_idx);
+        self.suspended_continuations
+            .retain(|c| c.handler_frame_idx < popped_frame_idx);
+    }
+
     fn current_future_id(&self) -> Option<u64> {
         self.frames.last().and_then(|f| f.future_id)
     }
@@ -1116,7 +1147,10 @@ impl VM {
         let Some(fid) = self.current_future_id() else {
             return false;
         };
-        let _ = self.frames.pop();
+        if self.frames.pop().is_some() {
+            let popped_frame_idx = self.frames.len();
+            self.cleanup_frame_effects(popped_frame_idx);
+        }
         self.future_states.insert(fid, FutureState::Error(message));
         true
     }
@@ -1479,7 +1513,10 @@ impl VM {
         loop {
             // Check if IP is past end of instructions (implicit return)
             if ip >= cell.instructions.len() {
-                self.frames.pop();
+                if self.frames.pop().is_some() {
+                    let popped_frame_idx = self.frames.len();
+                    self.cleanup_frame_effects(popped_frame_idx);
+                }
                 if self.frames.len() <= limit {
                     return Ok(Value::Null);
                 }
@@ -1729,6 +1766,8 @@ impl VM {
                                     })?;
 
                                     self.shrink_registers(frame.base_register);
+                                    let popped_frame_idx = self.frames.len();
+                                    self.cleanup_frame_effects(popped_frame_idx);
 
                                     if let Some(fid) = frame.future_id {
                                         self.future_states
@@ -1824,6 +1863,7 @@ impl VM {
                         Constant::BigInt(v) => Value::BigInt(v.clone()),
                         Constant::Float(v) => Value::Float(*v),
                         Constant::String(v) => Value::String(StringRef::Owned(v.clone())),
+                        Constant::Bytes(v) => Value::Bytes(v.clone()),
                     };
                     self.registers[base + a] = val;
                 }
@@ -1927,6 +1967,13 @@ impl VM {
                             r.fields.get(field_name).cloned().unwrap_or(Value::Null)
                         }
                         Value::Map(m) => m.get(field_name).cloned().unwrap_or(Value::Null),
+                        Value::Union(u) => match u.payload.as_ref() {
+                            Value::Record(r) => {
+                                r.fields.get(field_name).cloned().unwrap_or(Value::Null)
+                            }
+                            Value::Map(m) => m.get(field_name).cloned().unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        },
                         _ => Value::Null,
                     };
                     self.registers[base + a] = val;
@@ -1994,6 +2041,46 @@ impl VM {
                                 .cloned()
                                 .unwrap_or(Value::Null)
                         }
+                        (Value::Bytes(bs), Value::Int(i)) => {
+                            let ii = *i;
+                            let len = bs.len() as i64;
+                            let effective = if ii < 0 { ii + len } else { ii };
+                            if effective < 0 || effective >= len {
+                                return Err(VmError::Runtime(format!(
+                                    "index {} out of bounds for bytes of length {}",
+                                    ii, len
+                                )));
+                            }
+                            Value::Int(bs[effective as usize] as i64)
+                        }
+                        (Value::Union(u), Value::String(_)) => {
+                            let key = idx.as_str_with_table(&self.strings).unwrap_or("");
+                            match u.payload.as_ref() {
+                                Value::Record(r) => {
+                                    r.fields.get(key).cloned().unwrap_or(Value::Null)
+                                }
+                                Value::Map(m) => m.get(key).cloned().unwrap_or(Value::Null),
+                                _ => Value::Null,
+                            }
+                        }
+                        (Value::Union(u), Value::Int(i)) => match u.payload.as_ref() {
+                            Value::Tuple(t) => {
+                                let ii = *i;
+                                let len = t.len() as i64;
+                                let effective = if ii < 0 { ii + len } else { ii };
+                                if effective < 0 || effective >= len {
+                                    return Err(VmError::Runtime(format!(
+                                        "index {} out of bounds for tuple of length {}",
+                                        ii, len
+                                    )));
+                                }
+                                t[effective as usize].clone()
+                            }
+                            payload if *i == 0 && !matches!(payload, Value::Null) => {
+                                payload.clone()
+                            }
+                            _ => Value::Null,
+                        },
                         _ => Value::Null,
                     };
                     self.registers[base + a] = val;
@@ -2433,7 +2520,31 @@ impl VM {
                 OpCode::Is => {
                     let val = &self.registers[base + b];
                     let type_str = value_to_str_cow(&self.registers[base + c], &self.strings);
-                    let matches = val.type_name_resolved(&self.strings) == type_str.as_ref();
+                    let target = type_str.as_ref();
+                    let matches = match target {
+                        "Any" => true,
+                        "Result" => {
+                            val.type_name_resolved(&self.strings) == "Result"
+                                || matches!(
+                                    val,
+                                    Value::Union(u)
+                                        if u.tag == self.tag_ok || u.tag == self.tag_err
+                                )
+                        }
+                        _ if val.type_name_resolved(&self.strings) == target => true,
+                        _ => match val {
+                            Value::Union(u) => self.strings.resolve(u.tag).is_some_and(|tag| {
+                                self.types.get(target).is_some_and(|rt| {
+                                    matches!(
+                                        &rt.kind,
+                                        RuntimeTypeKind::Enum(variants)
+                                            if variants.iter().any(|v| v.name == tag)
+                                    )
+                                })
+                            }),
+                            _ => false,
+                        },
+                    };
                     self.registers[base + a] = Value::Bool(matches);
                 }
                 OpCode::NullCo => {
@@ -2483,6 +2594,12 @@ impl VM {
                     // and avoids massive memory overhead from abandoned callee registers.
                     self.shrink_registers(frame.base_register);
 
+                    // Clean up any effect scopes or suspended continuations owned
+                    // by the frame that just returned (e.g. early `return` out of
+                    // a `handle` body or handler clause).
+                    let popped_frame_idx = self.frames.len();
+                    self.cleanup_frame_effects(popped_frame_idx);
+
                     if let Some(fid) = frame.future_id {
                         self.future_states
                             .insert(fid, FutureState::Completed(return_val));
@@ -2512,7 +2629,10 @@ impl VM {
                     let msg =
                         value_to_str_cow(&self.registers[base + a], &self.strings).into_owned();
                     if let Some(fid) = self.current_future_id() {
-                        let _ = self.frames.pop();
+                        if self.frames.pop().is_some() {
+                            let popped_frame_idx = self.frames.len();
+                            self.cleanup_frame_effects(popped_frame_idx);
+                        }
                         self.future_states.insert(fid, FutureState::Error(msg));
                         // Reload frame state
                         if self.frames.len() <= limit {
@@ -2798,6 +2918,7 @@ impl VM {
                         "Map" => matches!(val, Value::Map(_)),
                         "Tuple" => matches!(val, Value::Tuple(_)),
                         "Set" => matches!(val, Value::Set(_)),
+                        "Bytes" => matches!(val, Value::Bytes(_)),
                         _ => match &val {
                             Value::Record(r) => r.type_name == type_name,
                             _ => false,
@@ -2925,14 +3046,23 @@ impl VM {
                     let offset = instr.bx() as usize;
                     let handler_ip = ip.saturating_sub(1) + offset;
 
-                    let (eff_name, op_name) = if meta_idx < cell.effect_handler_metas.len() {
-                        let meta = &cell.effect_handler_metas[meta_idx];
-                        (meta.effect_name.clone(), meta.operation.clone())
-                    } else {
-                        // Fallback for legacy modules without handler metadata
-                        (String::new(), String::new())
-                    };
+                    let (eff_name, op_name, param_count, param_base, group_offset) =
+                        if meta_idx < cell.effect_handler_metas.len() {
+                            let meta = &cell.effect_handler_metas[meta_idx];
+                            (
+                                meta.effect_name.clone(),
+                                meta.operation.clone(),
+                                meta.param_count,
+                                meta.param_base,
+                                meta.group_offset as usize,
+                            )
+                        } else {
+                            // Fallback for legacy modules without handler metadata
+                            (String::new(), String::new(), 0, None, 0)
+                        };
 
+                    let scope_base = self.effect_handlers.len().saturating_sub(group_offset);
+                    let suspended_cont_base = self.suspended_continuations.len();
                     self.effect_handlers.push(EffectScope {
                         handler_ip,
                         frame_idx: self.frames.len() - 1,
@@ -2940,27 +3070,52 @@ impl VM {
                         cell_idx,
                         effect_name: eff_name,
                         operation: op_name,
+                        param_count,
+                        param_base,
+                        scope_base,
+                        suspended_cont_base,
                     });
                 }
                 OpCode::HandlePop => {
-                    self.effect_handlers.pop();
+                    if instr.ax_val() == 1 {
+                        // Abort-path cleanup: drop abandoned suspended continuation and
+                        // any inner continuations pushed after the handler was installed.
+                        if let Some(cont) = self.suspended_continuations.pop() {
+                            self.suspended_continuations
+                                .truncate(cont.suspended_cont_base);
+                        }
+                    } else {
+                        self.effect_handlers.pop();
+                    }
                 }
                 OpCode::Perform => {
                     // Use cached cell reference directly (no re-borrow needed)
-                    let eff_name = match &cell.constants[b] {
-                        Constant::String(s) => s.clone(),
-                        _ => {
+                    let eff_name = match cell.constants.get(b) {
+                        Some(Constant::String(s)) => s.clone(),
+                        Some(_) => {
                             return Err(VmError::Runtime(
                                 "perform: expected string constant for effect name".into(),
                             ))
                         }
+                        None => {
+                            return Err(VmError::Runtime(format!(
+                                "perform: effect name constant index {} out of bounds",
+                                b
+                            )))
+                        }
                     };
-                    let op_name = match &cell.constants[c] {
-                        Constant::String(s) => s.clone(),
-                        _ => {
+                    let op_name = match cell.constants.get(c) {
+                        Some(Constant::String(s)) => s.clone(),
+                        Some(_) => {
                             return Err(VmError::Runtime(
                                 "perform: expected string constant for operation".into(),
                             ))
+                        }
+                        None => {
+                            return Err(VmError::Runtime(format!(
+                                "perform: operation constant index {} out of bounds",
+                                c
+                            )))
                         }
                     };
 
@@ -2981,27 +3136,117 @@ impl VM {
                         .cloned();
 
                     if let Some(scope) = handler_scope {
+                        // Guard against unwinding across a re-entrant native higher-order
+                        // builtin boundary (e.g. `call_closure_sync` with `limit > 0`).
+                        if scope.frame_idx < limit {
+                            return Err(VmError::Runtime(format!(
+                                "cannot perform effect '{}.{}' across native higher-order builtin boundary",
+                                eff_name, op_name
+                            )));
+                        }
+
+                        // Capture perform arguments from registers [base + a + 1 ..].
+                        // Compiled handlers always set `param_base: Some(...)` and compiled
+                        // `perform` sites place the supplied argument count in `registers[base + a]`.
+                        let mut perform_args = Vec::with_capacity(scope.param_count as usize);
+                        if scope.param_base.is_some() {
+                            let actual_argc = match self.registers.get(base + a) {
+                                Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                                _ => {
+                                    return Err(VmError::Runtime(format!(
+                                        "perform '{}.{}': missing argument count metadata",
+                                        eff_name, op_name
+                                    )));
+                                }
+                            };
+                            let expected_argc = scope.param_count as usize;
+                            if actual_argc != expected_argc {
+                                return Err(VmError::Runtime(format!(
+                                    "effect arity mismatch for '{}.{}': handler expects {} argument(s), perform supplied {}",
+                                    eff_name, op_name, expected_argc, actual_argc
+                                )));
+                            }
+                            let frame_end = base + cell.registers as usize;
+                            let arg_end = base + a + 1 + actual_argc;
+                            if arg_end > frame_end || arg_end > self.registers.len() {
+                                return Err(VmError::Runtime(format!(
+                                    "perform '{}.{}': argument register range out of bounds",
+                                    eff_name, op_name
+                                )));
+                            }
+                            for i in 0..actual_argc {
+                                perform_args.push(self.registers[base + a + 1 + i].clone());
+                            }
+                            self.registers[base + a] = Value::Null;
+                        }
+
                         // Sync IP back before saving continuation
                         if let Some(f) = self.frames.last_mut() {
                             f.ip = ip;
                         }
-                        // Save continuation: snapshot current execution state
+
+                        // Snapshot callee frames & registers strictly above the handler frame
+                        // so handler-frame local mutations survive `resume`.
+                        let handler_cell_regs = module
+                            .cells
+                            .get(scope.cell_idx)
+                            .map(|c| c.registers as usize)
+                            .unwrap_or(0);
+                        let handler_reg_end = scope.base_register + handler_cell_regs;
+                        let saved_callee_registers = if self.register_top > handler_reg_end {
+                            self.registers[handler_reg_end..self.register_top].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+
                         let cont = SuspendedContinuation {
                             frames: self.frames.clone(),
-                            registers: self.registers.clone(),
+                            saved_callee_registers,
+                            restore_from: handler_reg_end,
+                            saved_register_top: self.register_top,
+                            effect_handlers: self.effect_handlers.clone(),
+                            handler_frame_idx: scope.frame_idx,
+                            suspended_cont_base: scope.suspended_cont_base,
                             resume_ip: ip,
                             resume_frame_count: self.frames.len(),
                             result_reg: base + a,
                         };
-                        self.suspended_continuation = Some(cont);
+                        self.suspended_continuations.push(cont);
 
-                        // Jump to handler code
+                        // Unwind call frames, handler scopes, and callee register top
+                        // back to the installing handler frame.
+                        self.frames.truncate(scope.frame_idx + 1);
+                        self.effect_handlers.truncate(scope.scope_base);
+                        if self.register_top > handler_reg_end {
+                            self.shrink_registers(handler_reg_end);
+                        }
+
+                        // Copy perform arguments into handler parameter registers.
+                        if let Some(param_base) = scope.param_base {
+                            let needed =
+                                scope.base_register + param_base as usize + perform_args.len();
+                            if needed > self.registers.len() {
+                                self.registers.resize(needed, Value::Null);
+                            }
+                            for (i, val) in perform_args.into_iter().enumerate() {
+                                let dst_reg = scope.base_register + param_base as usize + i;
+                                self.registers[dst_reg] = val;
+                            }
+                        }
+
+                        // Jump to handler code in the handler frame
                         if let Some(f) = self.frames.get_mut(scope.frame_idx) {
                             f.ip = scope.handler_ip;
+                        } else {
+                            return Err(VmError::Runtime(
+                                "perform: handler frame no longer on call stack".into(),
+                            ));
                         }
 
                         // Reload frame state after handler jump
-                        let f = self.frames.last().unwrap();
+                        let f = self.frames.last().ok_or_else(|| {
+                            VmError::Runtime("perform: empty call stack after unwind".into())
+                        })?;
                         cell_idx = f.cell_idx;
                         base = f.base_register;
                         ip = f.ip;
@@ -3014,17 +3259,53 @@ impl VM {
                     }
                 }
                 OpCode::Resume => {
-                    if let Some(cont) = self.suspended_continuation.take() {
+                    if let Some(cont) = self.suspended_continuations.pop() {
                         // The lowerer emits: Resume dest, val_reg, 0
                         // The resume value is in register B (val_reg), not A (dest).
                         let resume_value = self.registers[base + b].clone();
-                        // Restore the suspended state
+                        // Restore the suspended frames, callee registers, and effect handlers.
                         self.frames = cont.frames;
-                        self.registers = cont.registers;
+                        if cont.saved_register_top > self.registers.len() {
+                            self.registers.resize(cont.saved_register_top, Value::Null);
+                        }
+                        if self.register_top > cont.saved_register_top {
+                            self.shrink_registers(cont.saved_register_top);
+                        }
+                        self.register_top = cont.saved_register_top;
+                        if !cont.saved_callee_registers.is_empty() {
+                            let end = cont
+                                .restore_from
+                                .checked_add(cont.saved_callee_registers.len())
+                                .ok_or_else(|| {
+                                    VmError::Runtime(
+                                        "resume: register restore range overflow".into(),
+                                    )
+                                })?;
+                            if end > self.registers.len() {
+                                return Err(VmError::Runtime(format!(
+                                    "resume: register restore range {}..{} out of bounds (len {})",
+                                    cont.restore_from,
+                                    end,
+                                    self.registers.len()
+                                )));
+                            }
+                            for (slot, val) in self.registers[cont.restore_from..end]
+                                .iter_mut()
+                                .zip(cont.saved_callee_registers)
+                            {
+                                *slot = val;
+                            }
+                        }
+                        self.effect_handlers = cont.effect_handlers;
                         // Put the resume value into the result register
+                        if cont.result_reg >= self.registers.len() {
+                            return Err(VmError::RegisterOutOfBounds(cont.result_reg));
+                        }
                         self.registers[cont.result_reg] = resume_value;
                         // Reload frame state after restoration
-                        let f = self.frames.last().unwrap();
+                        let f = self.frames.last().ok_or_else(|| {
+                            VmError::Runtime("resume: empty call stack after restore".into())
+                        })?;
                         cell_idx = f.cell_idx;
                         base = f.base_register;
                         ip = f.ip;
@@ -3194,6 +3475,9 @@ impl VM {
                     let cell_regs = callee_cell.registers;
                     let _ = module;
                     self.copy_args_to_params(&params, base, base + a + 1, nargs, 0, cell_regs)?;
+                    if let Some(frame_idx) = self.frames.len().checked_sub(1) {
+                        self.cleanup_frame_effects(frame_idx);
+                    }
                     if let Some(f) = self.frames.last_mut() {
                         f.cell_idx = idx;
                         f.ip = 0;
@@ -3217,6 +3501,9 @@ impl VM {
                 }
                 let cap_count = cv.captures.len();
                 self.copy_args_to_params(&params, base, base + a + 1, nargs, cap_count, cell_regs)?;
+                if let Some(frame_idx) = self.frames.len().checked_sub(1) {
+                    self.cleanup_frame_effects(frame_idx);
+                }
                 if let Some(f) = self.frames.last_mut() {
                     f.cell_idx = cv.cell_idx;
                     f.ip = 0;
@@ -6611,6 +6898,8 @@ end
                     operation: "test_op".into(),
                     param_count: 0,
                     handler_ip: 4,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6642,6 +6931,10 @@ end
             cell_idx: 0,
             effect_name: "TestEffect".into(),
             operation: "test_op".into(),
+            param_count: 0,
+            param_base: None,
+            scope_base: 0,
+            suspended_cont_base: 0,
         });
         assert_eq!(vm.effect_handlers.len(), 1);
         vm.effect_handlers.pop();
@@ -6698,6 +6991,8 @@ end
                     operation: "log".into(),
                     param_count: 1,
                     handler_ip: 5,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6754,6 +7049,8 @@ end
                     operation: "log".into(), // handler is for "log", not "read_line"
                     param_count: 1,
                     handler_ip: 4,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6833,12 +7130,16 @@ end
                         operation: "log".into(),
                         param_count: 1,
                         handler_ip: 8,
+                        param_base: None,
+                        group_offset: 0,
                     },
                     LirEffectHandlerMeta {
                         effect_name: "Console".into(),
                         operation: "read_line".into(),
                         param_count: 0,
                         handler_ip: 10,
+                        param_base: None,
+                        group_offset: 1,
                     },
                 ],
             }],
@@ -6858,6 +7159,268 @@ end
             .expect("should match read_line handler");
         // The read_line handler resumes with 7, so result should be 7
         assert_eq!(result, Value::Int(7));
+    }
+
+    #[test]
+    fn test_algebraic_effect_cross_cell_args_and_resume() {
+        let result = run_main(
+            r#"
+effect http
+  cell get(url: String) -> String
+end
+
+cell fetch(url: String) -> String / {http}
+  let body = perform http.get(url)
+  return "[" + body + "]"
+end
+
+cell main() -> String
+  let res = handle
+    fetch("https://example.com")
+  with
+    http.get(url) =>
+      resume("ok:" + url)
+  end
+  return res
+end
+"#,
+        );
+        assert_eq!(
+            result,
+            Value::String(StringRef::Owned("[ok:https://example.com]".into()))
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_abort_does_not_fall_through_or_leak_continuation() {
+        let result = run_main(
+            r#"
+effect Fail
+  cell abort(msg: String) -> String
+  cell other() -> String
+end
+
+cell helper() -> String / {Fail}
+  let x = perform Fail.abort("boom")
+  return "unreachable:" + x
+end
+
+cell main() -> String
+  let res = handle
+    helper()
+  with
+    Fail.abort(msg) =>
+      "caught:" + msg
+    Fail.other() =>
+      resume("other")
+  end
+  return res
+end
+"#,
+        );
+        assert_eq!(
+            result,
+            Value::String(StringRef::Owned("caught:boom".into()))
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_stateful_handler_preserves_locals_across_resumes() {
+        let result = run_main(
+            r#"
+effect Counter
+  cell inc(delta: Int) -> Int
+end
+
+cell step_twice() -> Int / {Counter}
+  let a = perform Counter.inc(3)
+  let b = perform Counter.inc(4)
+  return a * 10 + b
+end
+
+cell main() -> Int
+  let mut total = 0
+  let combined = handle
+    step_twice()
+  with
+    Counter.inc(delta) =>
+      total = total + delta
+      resume(total)
+  end
+  return combined * 10 + total
+end
+"#,
+        );
+        assert_eq!(result, Value::Int(377));
+    }
+
+    #[test]
+    fn test_algebraic_effect_two_op_with_and_without_outer_handler() {
+        let with_outer = run_main(
+            r#"
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String
+  let mut written = ""
+  let res = handle
+    handle
+      let v = perform IO.read()
+      perform IO.write("out:" + v)
+      v
+    with
+      IO.read() => resume("data")
+    end
+  with
+    IO.write(msg) =>
+      written = msg
+      resume(null)
+  end
+  return res + "|" + written
+end
+"#,
+        );
+        assert_eq!(
+            with_outer,
+            Value::String(StringRef::Owned("data|out:data".into()))
+        );
+
+        let err = try_run_main(
+            r#"
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {IO}
+  return handle
+    let v = perform IO.read()
+    perform IO.write(v)
+    v
+  with
+    IO.read() => resume("data")
+  end
+end
+"#,
+        )
+        .expect_err("unhandled IO.write must escape partial handler");
+        assert!(
+            format!("{}", err).contains("unhandled effect: IO.write"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_runtime_arity_mismatch_rejected() {
+        let err = try_run_main(
+            r#"
+cell main() -> Int
+  return handle
+    perform Ghost.ping()
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#,
+        )
+        .expect_err("runtime arity mismatch must fail instead of falling back to Null");
+        let msg = format!("{}", err);
+        assert!(
+            msg.contains("effect arity mismatch")
+                && msg.contains("handler expects 1 argument(s), perform supplied 0"),
+            "unexpected error: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_resume_bytecode_outside_handler_errors() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![LirCell {
+                name: "main".into(),
+                params: vec![],
+                returns: Some("Int".into()),
+                registers: 2,
+                constants: vec![Constant::Int(1)],
+                instructions: vec![
+                    Instruction::abx(OpCode::LoadK, 0, 0),
+                    Instruction::abc(OpCode::Resume, 1, 0, 0),
+                    Instruction::abc(OpCode::Return, 1, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+        let mut vm = VM::new();
+        vm.load(module);
+        let err = vm
+            .execute("main", vec![])
+            .expect_err("Resume bytecode without active continuation must error");
+        assert!(
+            format!("{}", err).contains("resume called outside of effect handler"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_outer_abort_truncates_inner_continuations() {
+        let src = r#"
+```lumen
+effect A
+  cell op() -> Int
+end
+
+effect B
+  cell abort_it() -> Int
+end
+
+cell main() -> Int
+  let mut sum = 0
+  for i in [1, 2, 3]
+    let r = handle
+      handle
+        perform A.op()
+      with
+        A.op() => perform B.abort_it()
+      end
+    with
+      B.abort_it() => i * 10
+    end
+    sum = sum + r
+  end
+  return sum
+end
+```
+"#;
+        let module = compile_lumen(src).expect("should compile");
+        let mut vm = VM::new();
+        vm.load(module);
+        let result = vm.execute("main", vec![]).expect("should succeed");
+        assert_eq!(result, Value::Int(60));
+        assert!(
+            vm.suspended_continuations.is_empty(),
+            "outer aborts must truncate abandoned inner continuations, found {} leaked",
+            vm.suspended_continuations.len()
+        );
+        assert!(
+            vm.effect_handlers.is_empty(),
+            "all effect handlers must be cleaned up, found {} leaked",
+            vm.effect_handlers.len()
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -7538,5 +8101,873 @@ end
             .execute("main", vec![])
             .expect("2 calls within budget of 2 should succeed");
         assert_eq!(result, Value::String(StringRef::Owned("ok".into())));
+    }
+
+    #[test]
+    fn test_opcode_is_any_result_and_declared_enum() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![
+                LirType {
+                    kind: "enum".into(),
+                    name: "Color".into(),
+                    fields: vec![],
+                    variants: vec![
+                        LirVariant {
+                            name: "Red".into(),
+                            payload: None,
+                        },
+                        LirVariant {
+                            name: "Blue".into(),
+                            payload: None,
+                        },
+                    ],
+                },
+                LirType {
+                    kind: "enum".into(),
+                    name: "Shape".into(),
+                    fields: vec![],
+                    variants: vec![LirVariant {
+                        name: "Circle".into(),
+                        payload: Some("Float".into()),
+                    }],
+                },
+            ],
+            cells: vec![LirCell {
+                name: "check_is".into(),
+                params: vec![
+                    LirParam {
+                        name: "val".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    },
+                    LirParam {
+                        name: "ty".into(),
+                        ty: "String".into(),
+                        register: 1,
+                        variadic: false,
+                    },
+                ],
+                returns: Some("Bool".into()),
+                registers: 4,
+                constants: vec![],
+                instructions: vec![
+                    Instruction::abc(OpCode::Is, 2, 0, 1),
+                    Instruction::abc(OpCode::Return, 2, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+        let red_tag = vm.strings.intern("Red");
+        let circle_tag = vm.strings.intern("Circle");
+        let ok_val = Value::Union(UnionValue {
+            tag: vm.tag_ok,
+            payload: Arc::new(Value::Int(1)),
+        });
+        let err_val = Value::Union(UnionValue {
+            tag: vm.tag_err,
+            payload: Arc::new(Value::String(StringRef::Owned("bad".into()))),
+        });
+        let red_val = Value::Union(UnionValue {
+            tag: red_tag,
+            payload: Arc::new(Value::Null),
+        });
+        let circle_val = Value::Union(UnionValue {
+            tag: circle_tag,
+            payload: Arc::new(Value::Float(2.0)),
+        });
+
+        let check = |vm: &mut VM, val: Value, ty: &str| {
+            vm.execute(
+                "check_is",
+                vec![val, Value::String(StringRef::Owned(ty.into()))],
+            )
+            .expect("check_is should succeed")
+        };
+
+        // Any matches everything
+        assert_eq!(check(&mut vm, Value::Int(42), "Any"), Value::Bool(true));
+        assert_eq!(check(&mut vm, Value::Null, "Any"), Value::Bool(true));
+        assert_eq!(
+            check(&mut vm, Value::Bytes(vec![1]), "Any"),
+            Value::Bool(true)
+        );
+        assert_eq!(check(&mut vm, red_val.clone(), "Any"), Value::Bool(true));
+
+        // Result matches ok/err unions only
+        assert_eq!(check(&mut vm, ok_val, "Result"), Value::Bool(true));
+        assert_eq!(check(&mut vm, err_val, "Result"), Value::Bool(true));
+        assert_eq!(
+            check(&mut vm, red_val.clone(), "Result"),
+            Value::Bool(false)
+        );
+        assert_eq!(check(&mut vm, Value::Int(1), "Result"), Value::Bool(false));
+
+        // Declared enum type names match their variants
+        assert_eq!(check(&mut vm, red_val.clone(), "Color"), Value::Bool(true));
+        assert_eq!(check(&mut vm, red_val.clone(), "Red"), Value::Bool(true));
+        assert_eq!(check(&mut vm, red_val, "Shape"), Value::Bool(false));
+        assert_eq!(
+            check(&mut vm, circle_val.clone(), "Shape"),
+            Value::Bool(true)
+        );
+        assert_eq!(check(&mut vm, circle_val, "Color"), Value::Bool(false));
+        assert_eq!(check(&mut vm, Value::Int(1), "Color"), Value::Bool(false));
+
+        // Bytes matches Bytes
+        assert_eq!(
+            check(&mut vm, Value::Bytes(vec![0xFF]), "Bytes"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            check(
+                &mut vm,
+                Value::String(StringRef::Owned("a".into())),
+                "Bytes"
+            ),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn test_bytes_loadk_indexing_and_schema() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec!["Bytes".into()],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "load_bytes".into(),
+                    params: vec![],
+                    returns: Some("Bytes".into()),
+                    registers: 2,
+                    constants: vec![Constant::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "index_bytes".into(),
+                    params: vec![
+                        LirParam {
+                            name: "bs".into(),
+                            ty: "Bytes".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "idx".into(),
+                            ty: "Int".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Int".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                        Instruction::abc(OpCode::Return, 2, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "check_schema".into(),
+                    params: vec![LirParam {
+                        name: "val".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 2,
+                    constants: vec![Constant::Bool(true)],
+                    instructions: vec![
+                        Instruction::abx(OpCode::Schema, 0, 0),
+                        Instruction::abx(OpCode::LoadK, 1, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module.clone());
+
+        // LoadK with Constant::Bytes
+        let loaded = vm
+            .execute("load_bytes", vec![])
+            .expect("load_bytes should succeed");
+        assert_eq!(loaded, Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+
+        // Positive and negative indexing
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(0)])
+                .expect("index 0"),
+            Value::Int(0xDE)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(3)])
+                .expect("index 3"),
+            Value::Int(0xEF)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(-1)])
+                .expect("index -1"),
+            Value::Int(0xEF)
+        );
+        assert_eq!(
+            vm.execute("index_bytes", vec![loaded.clone(), Value::Int(-4)])
+                .expect("index -4"),
+            Value::Int(0xDE)
+        );
+
+        // Out-of-bounds indexing (use a fresh VM per error case because failed
+        // executes leave the errored frame on the stack).
+        for (input, idx, label) in [
+            (loaded.clone(), 4, "index 4 should fail"),
+            (loaded.clone(), -5, "index -5 should fail"),
+            (
+                Value::Bytes(vec![]),
+                0,
+                "index 0 on empty bytes should fail",
+            ),
+        ] {
+            let mut err_vm = VM::new();
+            err_vm.load(module.clone());
+            assert!(err_vm
+                .execute("index_bytes", vec![input, Value::Int(idx)])
+                .expect_err(label)
+                .message_contains("out of bounds"));
+        }
+
+        // Schema opcode + validate_schema
+        assert_eq!(
+            vm.execute("check_schema", vec![loaded.clone()])
+                .expect("Bytes schema should accept Bytes"),
+            Value::Bool(true)
+        );
+        let mut schema_err_vm = VM::new();
+        schema_err_vm.load(module);
+        assert!(schema_err_vm
+            .execute("check_schema", vec![Value::Int(1)])
+            .is_err());
+        assert!(vm.validate_schema(&loaded, "Bytes"));
+        assert!(vm.validate_schema(&loaded, "bytes"));
+        assert!(!vm.validate_schema(&Value::String(StringRef::Owned("hi".into())), "Bytes"));
+    }
+
+    #[test]
+    fn test_bytes_intrinsics_and_builtins() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "intrinsic_is_empty".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::IsEmpty as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "builtin_is_empty".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 1,
+                        variadic: false,
+                    }],
+                    returns: Some("Bool".into()),
+                    registers: 4,
+                    constants: vec![Constant::String("is_empty".into())],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Call, 0, 1, 1),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_count".into(),
+                    params: vec![LirParam {
+                        name: "b".into(),
+                        ty: "Bytes".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Int".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::Count as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_slice".into(),
+                    params: vec![
+                        LirParam {
+                            name: "b".into(),
+                            ty: "Bytes".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "s".into(),
+                            ty: "Int".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "e".into(),
+                            ty: "Int".into(),
+                            register: 2,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Bytes".into()),
+                    registers: 6,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 3, IntrinsicId::Slice as u8, 0),
+                        Instruction::abc(OpCode::Return, 3, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "intrinsic_hash".into(),
+                    params: vec![LirParam {
+                        name: "v".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("String".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::Intrinsic, 1, IntrinsicId::Hash as u8, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "builtin_hash".into(),
+                    params: vec![LirParam {
+                        name: "v".into(),
+                        ty: "Any".into(),
+                        register: 1,
+                        variadic: false,
+                    }],
+                    returns: Some("String".into()),
+                    registers: 4,
+                    constants: vec![Constant::String("hash".into())],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 0, 0),
+                        Instruction::abc(OpCode::Call, 0, 1, 1),
+                        Instruction::abc(OpCode::Return, 0, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+
+        let empty = Value::Bytes(vec![]);
+        let data = Value::Bytes(b"hello".to_vec());
+
+        // is_empty (both intrinsic id 50 and builtin)
+        assert_eq!(
+            vm.execute("intrinsic_is_empty", vec![empty.clone()])
+                .expect("intrinsic is_empty empty"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.execute("intrinsic_is_empty", vec![data.clone()])
+                .expect("intrinsic is_empty non-empty"),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            vm.execute("builtin_is_empty", vec![empty.clone()])
+                .expect("builtin is_empty empty"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.execute("builtin_is_empty", vec![data.clone()])
+                .expect("builtin is_empty non-empty"),
+            Value::Bool(false)
+        );
+
+        // count (intrinsic id 1)
+        assert_eq!(
+            vm.execute("intrinsic_count", vec![empty])
+                .expect("count empty"),
+            Value::Int(0)
+        );
+        assert_eq!(
+            vm.execute("intrinsic_count", vec![data.clone()])
+                .expect("count hello"),
+            Value::Int(5)
+        );
+
+        // slice (intrinsic id 23)
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(1), Value::Int(4)]
+            )
+            .expect("slice 1..4"),
+            Value::Bytes(b"ell".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(2), Value::Int(0)]
+            )
+            .expect("slice 2..end"),
+            Value::Bytes(b"llo".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(-2), Value::Int(2)]
+            )
+            .expect("slice clamped negative start"),
+            Value::Bytes(b"he".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(3), Value::Int(99)]
+            )
+            .expect("slice clamped end"),
+            Value::Bytes(b"lo".to_vec())
+        );
+        assert_eq!(
+            vm.execute(
+                "intrinsic_slice",
+                vec![data.clone(), Value::Int(4), Value::Int(2)]
+            )
+            .expect("slice start >= end"),
+            Value::Bytes(vec![])
+        );
+
+        // hash (intrinsic id 3 and builtin) — distinct same-length byte arrays produce distinct hashes
+        let h_a = vm
+            .execute("intrinsic_hash", vec![Value::Bytes(vec![1, 2, 3])])
+            .expect("hash [1,2,3]");
+        let h_b = vm
+            .execute("intrinsic_hash", vec![Value::Bytes(vec![4, 5, 6])])
+            .expect("hash [4,5,6]");
+        assert_ne!(h_a, h_b);
+
+        let h_bytes_hello = vm
+            .execute("intrinsic_hash", vec![data])
+            .expect("hash b\"hello\"");
+        let h_str_hello = vm
+            .execute(
+                "intrinsic_hash",
+                vec![Value::String(StringRef::Owned("hello".into()))],
+            )
+            .expect("hash \"hello\"");
+        assert_eq!(h_bytes_hello, h_str_hello);
+
+        let h_builtin_a = vm
+            .execute("builtin_hash", vec![Value::Bytes(vec![1, 2, 3])])
+            .expect("builtin hash [1,2,3]");
+        let h_builtin_b = vm
+            .execute("builtin_hash", vec![Value::Bytes(vec![4, 5, 6])])
+            .expect("builtin hash [4,5,6]");
+        assert_eq!(h_builtin_a, h_a);
+        assert_eq!(h_builtin_b, h_b);
+    }
+
+    #[test]
+    fn test_union_record_and_map_get_field_and_get_index() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec!["value".into(), "next".into(), "missing".into()],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "get_field_value".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 0),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_field_next".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 1),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_field_missing".into(),
+                    params: vec![LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    }],
+                    returns: Some("Any".into()),
+                    registers: 2,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetField, 1, 0, 2),
+                        Instruction::abc(OpCode::Return, 1, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "get_index".into(),
+                    params: vec![
+                        LirParam {
+                            name: "obj".into(),
+                            ty: "Any".into(),
+                            register: 0,
+                            variadic: false,
+                        },
+                        LirParam {
+                            name: "idx".into(),
+                            ty: "Any".into(),
+                            register: 1,
+                            variadic: false,
+                        },
+                    ],
+                    returns: Some("Any".into()),
+                    registers: 3,
+                    constants: vec![],
+                    instructions: vec![
+                        Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                        Instruction::abc(OpCode::Return, 2, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+
+        let nil_tag = vm.strings.intern("Nil");
+        let cons_tag = vm.strings.intern("Cons");
+        let map_tag = vm.strings.intern("WrappedMap");
+        let interned_value_key = vm.strings.intern("value");
+
+        let nil = Value::Union(UnionValue {
+            tag: nil_tag,
+            payload: Arc::new(Value::Null),
+        });
+
+        let mut tail_fields = BTreeMap::new();
+        tail_fields.insert("value".to_string(), Value::Int(20));
+        tail_fields.insert("next".to_string(), nil.clone());
+        let tail = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: tail_fields,
+            })),
+        });
+
+        let mut head_fields = BTreeMap::new();
+        head_fields.insert("value".to_string(), Value::Int(10));
+        head_fields.insert("next".to_string(), tail.clone());
+        let head = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: head_fields,
+            })),
+        });
+
+        // GetField on Union(Record)
+        assert_eq!(
+            vm.execute("get_field_value", vec![head.clone()])
+                .expect("GetField value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute("get_field_next", vec![head.clone()])
+                .expect("GetField next"),
+            tail
+        );
+        assert_eq!(
+            vm.execute("get_field_missing", vec![head.clone()])
+                .expect("GetField missing"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute("get_field_value", vec![nil.clone()])
+                .expect("GetField on unit union"),
+            Value::Null
+        );
+
+        // GetIndex with string key (owned and interned) on Union(Record)
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![
+                    head.clone(),
+                    Value::String(StringRef::Owned("value".into()))
+                ],
+            )
+            .expect("GetIndex owned value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![
+                    head.clone(),
+                    Value::String(StringRef::Interned(interned_value_key))
+                ],
+            )
+            .expect("GetIndex interned value"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![head.clone(), Value::String(StringRef::Owned("next".into()))],
+            )
+            .expect("GetIndex next"),
+            tail
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![head, Value::String(StringRef::Owned("missing".into()))],
+            )
+            .expect("GetIndex missing"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![nil, Value::String(StringRef::Owned("value".into()))],
+            )
+            .expect("GetIndex on unit union"),
+            Value::Null
+        );
+
+        // GetField and GetIndex on Union(Map)
+        let mut map = BTreeMap::new();
+        map.insert("value".to_string(), Value::Int(99));
+        let wrapped_map = Value::Union(UnionValue {
+            tag: map_tag,
+            payload: Arc::new(Value::new_map(map)),
+        });
+        assert_eq!(
+            vm.execute("get_field_value", vec![wrapped_map.clone()])
+                .expect("GetField on Union(Map)"),
+            Value::Int(99)
+        );
+        assert_eq!(
+            vm.execute(
+                "get_index",
+                vec![wrapped_map, Value::String(StringRef::Owned("value".into()))],
+            )
+            .expect("GetIndex on Union(Map)"),
+            Value::Int(99)
+        );
+    }
+
+    #[test]
+    fn test_union_int_get_index_single_and_tuple_payload() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![LirCell {
+                name: "get_index".into(),
+                params: vec![
+                    LirParam {
+                        name: "obj".into(),
+                        ty: "Any".into(),
+                        register: 0,
+                        variadic: false,
+                    },
+                    LirParam {
+                        name: "idx".into(),
+                        ty: "Any".into(),
+                        register: 1,
+                        variadic: false,
+                    },
+                ],
+                returns: Some("Any".into()),
+                registers: 3,
+                constants: vec![],
+                instructions: vec![
+                    Instruction::abc(OpCode::GetIndex, 2, 0, 1),
+                    Instruction::abc(OpCode::Return, 2, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module.clone());
+
+        let speed_tag = vm.strings.intern("Speed");
+        let waiting_tag = vm.strings.intern("Waiting");
+        let pair_tag = vm.strings.intern("Pair");
+
+        let speed = Value::Union(UnionValue {
+            tag: speed_tag,
+            payload: Arc::new(Value::Int(50)),
+        });
+        let waiting = Value::Union(UnionValue {
+            tag: waiting_tag,
+            payload: Arc::new(Value::Null),
+        });
+        let pair = Value::Union(UnionValue {
+            tag: pair_tag,
+            payload: Arc::new(Value::new_tuple(vec![
+                Value::Int(10),
+                Value::String(StringRef::Owned("hi".into())),
+            ])),
+        });
+
+        // Single-payload non-Null non-Tuple union: .0 returns payload, other indices return Null
+        assert_eq!(
+            vm.execute("get_index", vec![speed.clone(), Value::Int(0)])
+                .expect("Speed(50).0"),
+            Value::Int(50)
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![speed.clone(), Value::Int(1)])
+                .expect("Speed(50).1"),
+            Value::Null
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![speed, Value::Int(-1)])
+                .expect("Speed(50).-1"),
+            Value::Null
+        );
+
+        // Unit union (Null payload): .0 returns Null
+        assert_eq!(
+            vm.execute("get_index", vec![waiting, Value::Int(0)])
+                .expect("Waiting.0"),
+            Value::Null
+        );
+
+        // Tuple-payload union: positive and negative indexing
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(0)])
+                .expect("Pair.0"),
+            Value::Int(10)
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(1)])
+                .expect("Pair.1"),
+            Value::String(StringRef::Owned("hi".into()))
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(-1)])
+                .expect("Pair.-1"),
+            Value::String(StringRef::Owned("hi".into()))
+        );
+        assert_eq!(
+            vm.execute("get_index", vec![pair.clone(), Value::Int(-2)])
+                .expect("Pair.-2"),
+            Value::Int(10)
+        );
+
+        // Tuple-payload out-of-bounds indexing returns runtime error
+        for (idx, label) in [(2, "Pair.2 should fail"), (-3, "Pair.-3 should fail")] {
+            let mut err_vm = VM::new();
+            err_vm.load(module.clone());
+            assert!(err_vm
+                .execute("get_index", vec![pair.clone(), Value::Int(idx)])
+                .expect_err(label)
+                .message_contains("out of bounds"));
+        }
     }
 }

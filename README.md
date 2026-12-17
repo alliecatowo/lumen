@@ -371,3 +371,5 @@ MIT License - see [LICENSE](https://github.com/alliecatowo/lumen/blob/main/LICEN
 <p align="center">
   Made with ❤️ by the Lumen community
 </p>
+
+<!-- Disposable fixture for the opt-in, provider-disabled review workflow. -->

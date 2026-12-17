@@ -635,12 +635,18 @@ impl WasiContext {
         match clock_id {
             WasiClockId::Realtime | WasiClockId::Monotonic => {
                 // Return a timestamp in nanoseconds.
-                // On native targets we use std::time; on wasm32 this would
-                // be provided by the host.
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| WasiErrno::Io)?;
-                Ok(now.as_nanos() as u64)
+                // On native targets we use std::time; on browser wasm32 std::time panics.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| WasiErrno::Io)?;
+                    Ok(now.as_nanos() as u64)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Err(WasiErrno::Nosys)
+                }
             }
             _ => Err(WasiErrno::Inval),
         }

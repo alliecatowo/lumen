@@ -17,10 +17,21 @@ At deploy time, GitHub Pages builds `rust/lumen-wasm` and ships these assets wit
 
 The playground dynamically imports that module and calls:
 
-- `check(source)`
-- `compile(source)`
-- `run(source, "main")`
+- `check(source)` — type-checks Lumen source
+- `compile(source)` — compiles to LIR JSON
+- `inspect(source)` — classifies runnable programs, zero-argument entry cells, top-level snippets, and non-runnable fragments without changing explicit entry-point semantics
+- `run(source, cellName)` — executes an explicit entry cell (default `"main"`)
+- `run_snippet(source, cellName)` — executes runnable documentation snippets (explicit `main`, discovered zero-argument entry cells, or top-level expression/statement snippets)
 - `version()`
+
+## Documentation Snippets vs. Explicit Entry Points
+
+Lumen preserves explicit entry-point semantics (`cell main()` or `--cell <name>`) in the compiler, CLI, and `run(source, cellName)`. In the docs and browser playground, `inspect(source)` and `run_snippet(source, cellName)` classify each fenced block so readers can exercise snippets directly:
+
+- **Complete programs (`Runnable`)**: blocks with `cell main()` run directly.
+- **Zero-argument cells (`Entry: <cell>()`)**: blocks without `main` that define one or more zero-argument cells can run and switch between entry cells in the Playground.
+- **Top-level snippets (`Snippet`)**: expression/statement blocks run inside the browser snippet harness without modifying language entry-point rules.
+- **Fragments, CLI-tool, and multi-file examples**: labeled clearly (`Fragment`, `CLI · Tools`, `Multi-file`, or `Illustrative`) with `Check` and `Playground` actions instead of misleading `Run` errors.
 
 ## Run Locally
 

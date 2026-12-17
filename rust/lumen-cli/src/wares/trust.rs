@@ -128,6 +128,21 @@ fn b64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Generate a cryptographically random OIDC login verifier (base64url of 32 OS-RNG bytes).
+fn generate_login_verifier() -> Result<String, TrustError> {
+    use p256::elliptic_curve::Generate;
+    let verifier_bytes = <[u8; 32]>::try_generate()
+        .map_err(|e| TrustError::Auth(format!("Failed to generate random bytes: {}", e)))?;
+    Ok(b64url(&verifier_bytes))
+}
+
+/// Generate a fresh ephemeral P-256 signing key from the OS CSPRNG.
+fn generate_ephemeral_signing_key() -> Result<p256::ecdsa::SigningKey, TrustError> {
+    use p256::elliptic_curve::Generate;
+    p256::ecdsa::SigningKey::try_generate()
+        .map_err(|e| TrustError::Cert(format!("Failed to generate signing key: {}", e)))
+}
+
 /// Registry API root without a trailing `/api/v1` (or `/v1`), so endpoints can be
 /// built as `{root}/api/v1/...` whether the configured URL includes the prefix or not.
 pub(crate) fn api_root(registry_url: &str) -> String {
@@ -192,12 +207,7 @@ impl TrustClient {
         // Step 1: Request a login session. The CLI keeps a random verifier and sends only
         // its hash; the registry hands the token to whoever proves they hold it.
         let login_url = self.endpoint("auth/oidc/login");
-        let mut verifier_bytes = [0u8; 32];
-        {
-            use p256::elliptic_curve::rand_core::{OsRng, RngCore};
-            OsRng.fill_bytes(&mut verifier_bytes);
-        }
-        let client_verifier = b64url(&verifier_bytes);
+        let client_verifier = generate_login_verifier()?;
         let client_challenge = b64url(&Sha256::digest(client_verifier.as_bytes()));
 
         let resp = self
@@ -339,8 +349,7 @@ impl TrustClient {
             colors::cyan("→")
         );
 
-        let signing_key =
-            p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let signing_key = generate_ephemeral_signing_key()?;
         let public_key_der = signing_key
             .verifying_key()
             .to_public_key_der()
@@ -1013,6 +1022,37 @@ mod signing_tests {
             client.sign_content_hash(HASH).unwrap(),
             "Py/XmCqnUGb3F/wUH8yGNBQkdScEcwWumugFxXVpg+k3XfLz+/485M5dd0t9XwXTVmYgJRvHQsyG6QBFfzmn9Q=="
         );
+    }
+
+    #[test]
+    fn generated_ephemeral_keys_and_verifiers_work_with_p256_014() {
+        use p256::pkcs8::DecodePublicKey;
+
+        let v1 = generate_login_verifier().unwrap();
+        let v2 = generate_login_verifier().unwrap();
+        assert_eq!(v1.len(), 43, "base64url(32 bytes) without padding");
+        assert_eq!(v2.len(), 43);
+        assert_ne!(v1, v2);
+
+        let k1 = generate_ephemeral_signing_key().unwrap();
+        let k2 = generate_ephemeral_signing_key().unwrap();
+        let spki1 = k1.verifying_key().to_public_key_der().unwrap();
+        let spki2 = k2.verifying_key().to_public_key_der().unwrap();
+        assert_ne!(spki1.as_bytes(), spki2.as_bytes());
+
+        let decoded = VerifyingKey::from_public_key_der(spki1.as_bytes()).unwrap();
+        let client = TrustClient {
+            registry_url: String::new(),
+            http_client: reqwest::Client::new(),
+            config: TrustConfig::default(),
+            ephemeral_key: Some(k1),
+            access_token_override: None,
+        };
+        let sig_b64 = client.sign_content_hash(HASH).unwrap();
+        let raw = STANDARD.decode(&sig_b64).unwrap();
+        assert_eq!(raw.len(), 64, "IEEE P1363 r||s");
+        let sig = Signature::from_slice(&raw).unwrap();
+        assert!(decoded.verify(HASH.as_bytes(), &sig).is_ok());
     }
 }
 

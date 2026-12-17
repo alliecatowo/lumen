@@ -2,7 +2,7 @@
 //! Assigns registers to cell params, let bindings, and temporaries.
 //! Implements a free-list for temporary registers to enable reuse.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Maximum number of registers available per cell.
 /// Currently constrained to 255 by the 8-bit register fields in 32-bit Instruction encoding.
@@ -16,6 +16,8 @@ pub struct RegAlloc {
     next_reg: u16,
     /// Map of variable names to their permanent registers
     bindings: HashMap<String, u16>,
+    /// All registers ever allocated as permanent named bindings (never recycled even after restore)
+    permanent_regs: HashSet<u16>,
     /// Cell name for error reporting
     cell_name: String,
     /// Pool of free temporary registers available for reuse
@@ -40,6 +42,7 @@ impl RegAlloc {
         Self {
             next_reg: 0,
             bindings: HashMap::new(),
+            permanent_regs: HashSet::new(),
             cell_name: cell_name.to_string(),
             free_temps: Vec::new(),
             max_reg_ever_used: 0,
@@ -76,6 +79,7 @@ impl RegAlloc {
             );
         }
         self.bindings.insert(name.to_string(), reg);
+        self.permanent_regs.insert(reg);
         self.next_reg += 1;
         self.max_reg_ever_used = self.max_reg_ever_used.max(self.next_reg);
         // Update high-water mark for named bindings
@@ -134,8 +138,8 @@ impl RegAlloc {
     /// Safe to call multiple times on the same register - duplicates are ignored.
     pub fn free_temp(&mut self, reg: u8) {
         let reg16 = reg as u16;
-        // Don't free registers that are bound to names (permanent allocations)
-        if self.bindings.values().any(|&r| r == reg16) {
+        // Don't free registers that are bound to names or were ever allocated as permanent named bindings
+        if self.permanent_regs.contains(&reg16) || self.bindings.values().any(|&r| r == reg16) {
             return;
         }
 
@@ -197,6 +201,14 @@ impl RegAlloc {
         self.bindings.remove(name);
     }
 
+    /// Permanently protect `reg` from temporary recycling (for example,
+    /// registers allocated via [`Self::alloc_block`] and bound with [`Self::bind`]).
+    pub fn mark_permanent(&mut self, reg: u8) {
+        let reg16 = reg as u16;
+        self.permanent_regs.insert(reg16);
+        self.free_temps.retain(|&r| r != reg16);
+    }
+
     /// Get the current next_reg value (for manual tracking)
     pub fn current_reg_count(&self) -> u8 {
         self.next_reg as u8
@@ -210,7 +222,10 @@ impl RegAlloc {
         let named_regs: Vec<u16> = self.bindings.values().copied().collect();
 
         for reg in self.named_bindings_high_water..self.next_reg {
-            if !named_regs.contains(&reg) && !self.free_temps.contains(&reg) {
+            if !self.permanent_regs.contains(&reg)
+                && !named_regs.contains(&reg)
+                && !self.free_temps.contains(&reg)
+            {
                 self.free_temps.push(reg);
             }
         }
@@ -513,5 +528,96 @@ mod tests {
         // Now free_statement_temps can recycle temps above the original high-water mark
         ra.free_statement_temps();
         assert_eq!(ra.free_temp_count(), 3);
+    }
+
+    #[test]
+    fn test_restore_bindings_preserves_permanent_named_regs() {
+        let mut ra = RegAlloc::new("test");
+        let outer_x = ra.alloc_named("x"); // r0
+        let saved = ra.snapshot_bindings();
+
+        let inner_x = ra.alloc_named("x"); // r1 (shadows outer x)
+        let inner_y = ra.alloc_named("y"); // r2 (inner-only)
+        let t1 = ra.alloc_temp(); // r3
+
+        assert_eq!(ra.lookup("x"), Some(inner_x));
+        assert_eq!(ra.lookup("y"), Some(inner_y));
+
+        ra.restore_bindings(saved);
+        assert_eq!(ra.lookup("x"), Some(outer_x));
+        assert_eq!(ra.lookup("y"), None);
+
+        // Shadowed/restored permanent named registers must never be recycled by free_temp
+        ra.free_temp(inner_x);
+        ra.free_temp(inner_y);
+        assert_eq!(ra.free_temp_count(), 0);
+
+        // Nor by free_statement_temps (only the temporary r3 should be recycled)
+        ra.free_statement_temps();
+        assert_eq!(ra.free_temp_count(), 1);
+        let recycled = ra.alloc_temp();
+        assert_eq!(recycled, t1);
+        let fresh = ra.alloc_temp();
+        assert_ne!(fresh, inner_x);
+        assert_ne!(fresh, inner_y);
+    }
+
+    #[test]
+    fn test_permanent_named_regs_survive_pin_restore_unpin() {
+        let mut ra = RegAlloc::new("test");
+        let outer_x = ra.alloc_named("x"); // r0
+        let t_before = ra.alloc_temp(); // r1
+
+        let saved_hw = ra.pin_live_temps();
+        let saved_bindings = ra.snapshot_bindings();
+
+        let inner_named = ra.alloc_named("defer_local"); // r2 (permanent)
+        let t_inner = ra.alloc_temp(); // r3
+
+        ra.restore_bindings(saved_bindings);
+        ra.unpin_live_temps(saved_hw);
+
+        // Even though unpin lowered named_bindings_high_water below r2 and restore_bindings
+        // removed "defer_local" from active bindings, r2 must not be recycled.
+        assert_eq!(ra.lookup("x"), Some(outer_x));
+        assert_eq!(ra.lookup("defer_local"), None);
+
+        ra.free_statement_temps();
+        assert_eq!(ra.free_temp_count(), 2);
+
+        let a = ra.alloc_temp();
+        let b = ra.alloc_temp();
+        assert!(
+            (a == t_before && b == t_inner) || (a == t_inner && b == t_before),
+            "expected only temps ({t_before}, {t_inner}) to be recycled, got ({a}, {b})"
+        );
+        assert_ne!(a, inner_named);
+        assert_ne!(b, inner_named);
+
+        let c = ra.alloc_temp();
+        assert_ne!(c, inner_named);
+    }
+
+    #[test]
+    fn test_mark_permanent_protects_bound_block_reg_after_unpin() {
+        let mut ra = RegAlloc::new("test");
+        let _x = ra.alloc_named("x"); // r0
+        let saved_hw = ra.pin_live_temps();
+        let saved_bindings = ra.snapshot_bindings();
+
+        let param_base = ra.alloc_block(1); // r1
+        ra.bind("p", param_base);
+        ra.mark_permanent(param_base);
+        let t1 = ra.alloc_temp(); // r2
+
+        ra.restore_bindings(saved_bindings);
+        ra.unpin_live_temps(saved_hw);
+
+        // Even after unpinning and restoring bindings, param_base must never be recycled
+        ra.free_temp(param_base);
+        ra.free_statement_temps();
+        assert_eq!(ra.free_temp_count(), 1);
+        assert_eq!(ra.alloc_temp(), t1);
+        assert_ne!(ra.alloc_temp(), param_base);
     }
 }

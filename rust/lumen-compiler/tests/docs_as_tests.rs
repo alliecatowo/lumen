@@ -367,12 +367,65 @@ fn docs_run_block_run_ok_success() {
         file: "test.md".to_string(),
         directive: DocDirective::RunOk,
     };
-    let result = DocTestRunner::run_block(&block);
+    let result = DocTestRunner::run_block_with(&block, Some(&vm_executor));
     assert!(
         result.passed,
         "RunOk with valid code should pass: {}",
         result.message
     );
+}
+
+fn vm_executor(module: &lumen_compiler::compiler::lir::LirModule) -> Result<(), String> {
+    let mut vm = lumen_runtime::vm::vm::VM::new();
+    vm.load(module.clone());
+    vm.execute("main", vec![])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Compiles cleanly (divisor is a runtime argument) but fails when executed.
+const RUNTIME_ONLY_FAILURE: &str = "cell fdiv(a: Int, b: Int) -> Int\n  return a // b\nend\ncell main() -> Int\n  return fdiv(1, 0)\nend";
+
+fn run_ok_block(source: &str) -> DocCodeBlock {
+    DocCodeBlock {
+        source: source.to_string(),
+        language: "lumen".to_string(),
+        line_number: 1,
+        file: "test.md".to_string(),
+        directive: DocDirective::RunOk,
+    }
+}
+
+#[test]
+fn docs_run_block_run_ok_runtime_error_fails() {
+    let block = run_ok_block(RUNTIME_ONLY_FAILURE);
+    let result = DocTestRunner::run_block_with(&block, Some(&vm_executor));
+    assert!(
+        !result.passed,
+        "runtime failure must fail: {}",
+        result.message
+    );
+    assert!(
+        result.message.contains("Runtime error"),
+        "{}",
+        result.message
+    );
+}
+
+#[test]
+fn docs_run_block_run_ok_without_executor_fails_closed() {
+    let block = run_ok_block("cell main() -> Int\n  return 42\nend");
+    let result = DocTestRunner::run_block(&block);
+    assert!(!result.passed);
+    assert!(result.message.contains("no executor"), "{}", result.message);
+}
+
+#[test]
+fn docs_run_block_compile_ok_does_not_execute() {
+    let mut block = run_ok_block(RUNTIME_ONLY_FAILURE);
+    block.directive = DocDirective::CompileOk;
+    let result = DocTestRunner::run_block_with(&block, Some(&vm_executor));
+    assert!(result.passed, "{}", result.message);
 }
 
 // ════════════════════════════════════════════════════════════════════

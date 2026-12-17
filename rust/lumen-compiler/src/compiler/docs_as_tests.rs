@@ -9,6 +9,9 @@ use std::time::Instant;
 // Types
 // ════════════════════════════════════════════════════════════════════
 
+/// Executes a compiled doc module (runs `main`); `Err` carries the runtime diagnostic.
+pub type DocExecutor = dyn Fn(&crate::compiler::lir::LirModule) -> Result<(), String>;
+
 /// Directive controlling how a code block is tested.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocDirective {
@@ -179,11 +182,7 @@ impl DocExtractor {
 /// Count leading backticks in a string, returning None if no backticks.
 fn count_leading_backticks(s: &str) -> Option<usize> {
     let count = s.chars().take_while(|&c| c == '`').count();
-    if count > 0 {
-        Some(count)
-    } else {
-        None
-    }
+    if count > 0 { Some(count) } else { None }
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -195,7 +194,18 @@ pub struct DocTestRunner;
 
 impl DocTestRunner {
     /// Run a single doc code block and return the result.
+    ///
+    /// No executor is available here, so `run-ok` blocks fail closed; use
+    /// [`DocTestRunner::run_block_with`] to execute them.
     pub fn run_block(block: &DocCodeBlock) -> DocTestResult {
+        Self::run_block_with(block, None)
+    }
+
+    /// Run a single block, executing `run-ok` blocks with `executor`.
+    ///
+    /// The executor receives the compiled module and must run `main`,
+    /// returning `Err(diagnostic)` on any runtime error.
+    pub fn run_block_with(block: &DocCodeBlock, executor: Option<&DocExecutor>) -> DocTestResult {
         let start = Instant::now();
 
         match &block.directive {
@@ -205,7 +215,31 @@ impl DocTestRunner {
                 message: "Skipped".to_string(),
                 duration_ms: 0,
             },
-            DocDirective::CompileOk | DocDirective::RunOk => {
+            DocDirective::RunOk => {
+                let fail = |message: String| DocTestResult {
+                    block: block.clone(),
+                    passed: false,
+                    message,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                };
+                let module = match crate::compile_raw(&block.source) {
+                    Ok(m) => m,
+                    Err(e) => return fail(format!("Expected successful compilation, got: {e}")),
+                };
+                let Some(executor) = executor else {
+                    return fail("run-ok block was not executed: no executor provided".to_string());
+                };
+                match executor(&module) {
+                    Ok(()) => DocTestResult {
+                        block: block.clone(),
+                        passed: true,
+                        message: "Compiled and ran successfully".to_string(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    },
+                    Err(e) => fail(format!("Runtime error: {e}")),
+                }
+            }
+            DocDirective::CompileOk => {
                 let result = crate::compile_raw(&block.source);
                 let elapsed = start.elapsed().as_millis() as u64;
                 match result {
@@ -267,13 +301,18 @@ impl DocTestRunner {
 
     /// Run all blocks and produce a summary.
     pub fn run_all(blocks: &[DocCodeBlock]) -> DocTestSummary {
+        Self::run_all_with(blocks, None)
+    }
+
+    /// Run all blocks, executing `run-ok` blocks with `executor`.
+    pub fn run_all_with(blocks: &[DocCodeBlock], executor: Option<&DocExecutor>) -> DocTestSummary {
         let mut results = Vec::new();
         let mut passed = 0;
         let mut failed = 0;
         let mut skipped = 0;
 
         for block in blocks {
-            let result = Self::run_block(block);
+            let result = Self::run_block_with(block, executor);
             match &block.directive {
                 DocDirective::Skip | DocDirective::NoTest => skipped += 1,
                 _ => {

@@ -1,0 +1,70 @@
+name: ApprovaBot manual PR report
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Same-repository pull request number
+        type: string
+        required: true
+      head:
+        description: Exact reviewed head commit
+        type: string
+        required: true
+      base:
+        description: Exact protected main commit
+        type: string
+        required: true
+
+permissions: {}
+jobs:
+  report:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+      github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
+      github.repository == 'alliecatowo/lumen' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/lumen/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha && github.sha == vars.WIF_APPROVED_SHA &&
+      github.sha == inputs.base &&
+      vars.WIF_PR_APPROVAL == format('{0}:{1}:{2}', inputs.base, inputs.pr, inputs.head)
+    outputs:
+      clean: ${{ steps.review.outputs.clean }}
+      head: ${{ steps.review.outputs.head }}
+      base: ${{ steps.review.outputs.base }}
+      pr: ${{ steps.review.outputs.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Load adapter from the protected workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/approvabot
+      - name: Load the published ApprovaBot engine at an immutable revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: alliecatowo/claude-review-gate-action
+          ref: 6555ba789e34bfeca51a93dccd9e6047fba9cf51
+          path: engine
+          sparse-checkout: src/claude_review_gate
+          persist-credentials: false
+      - name: Review only the approved PR and commit pair
+        id: review
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          BASE_SHA: ${{ inputs.base }}
+          READ_TOKEN: ${{ github.token }}
+          APPROVAL: ${{ vars.WIF_PR_APPROVAL }}
+          TRUSTED_SHA: ${{ vars.WIF_APPROVED_SHA }}
+          TRUSTED_ID: ${{ vars.WIF_REPOSITORY_ID }}
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: python3 -I -B -S .github/approvabot/review.py

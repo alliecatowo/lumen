@@ -45,11 +45,11 @@ Agentic contributions are still expected to meet normal engineering standards:
 
 ## Automated pull request reviews
 
-After CI succeeds, [ApprovaBot](.github/workflows/approvabot-pr.yml) can review a pull request from a branch in this repository. It sends the public diff to Anthropic for review. Forks are excluded.
+After CI succeeds, [ApprovaBot](.github/workflows/approvabot-pr.yml) can review pull requests from branches in this repository. It sends the public diff and, when available, nearby unchanged lines from the merge base to Anthropic. Forks are excluded.
 
-Reviews identify the head and base commits they cover. If either changes, check the hashes before relying on the review. A passing review can include informational notes. GitHub still enforces the repository’s merge requirements.
+Look for actionable findings on the changed lines. If a finding cannot be attached, check the review body. An approval applies to the reviewed commit. An absent comment alone does not indicate approval.
 
-Some changes receive no review. For example, ApprovaBot skips incomplete diffs and changes that exceed 64 files or 12,000 bytes of patch text. Maintainers can inspect the **ApprovaBot PR review** run in GitHub Actions.
+GitHub still enforces the repository’s merge requirements. For owner-authored changes limited to the root documentation files listed in the [merge policy](.github/workflows/approvabot-pr.yml), a separate job can merge the approved commit after rechecking CI and the open reviews. Changes to the published documentation site follow the regular merge process.
 
 ## Where to Start
 

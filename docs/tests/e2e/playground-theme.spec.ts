@@ -116,6 +116,10 @@ async function toggleAppearance(page: Page) {
 async function measurePlaygroundContrast(
   page: Page,
 ): Promise<PlaygroundContrastSnapshot> {
+  await expect(page.locator(".wasm-playground .cm-content")).toHaveCSS(
+    "font-family",
+    /JetBrains Mono/,
+  );
   return page.evaluate(() => {
     type Rgb = [number, number, number];
     type Rgba = [number, number, number, number];

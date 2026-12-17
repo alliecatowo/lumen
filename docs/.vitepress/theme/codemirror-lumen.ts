@@ -194,7 +194,6 @@ export const lumenLightEditorTheme = EditorView.theme(
       backgroundColor: "#ffffff",
       color: "#1f2328",
       fontSize: "13px",
-      fontFamily: "var(--vp-font-family-mono)",
       height: "100%",
     },
     ".cm-content": {
@@ -238,6 +237,7 @@ export const lumenLightEditorTheme = EditorView.theme(
       outlineOffset: "-2px",
     },
     ".cm-scroller": {
+      fontFamily: "var(--vp-font-family-mono)",
       overflow: "auto",
       lineHeight: "1.6",
     },
@@ -251,7 +251,6 @@ export const lumenDarkEditorTheme = EditorView.theme(
       backgroundColor: "#0d0d0d",
       color: "#f0f4f8",
       fontSize: "13px",
-      fontFamily: "var(--vp-font-family-mono)",
       height: "100%",
     },
     ".cm-content": {
@@ -295,6 +294,7 @@ export const lumenDarkEditorTheme = EditorView.theme(
       outlineOffset: "-2px",
     },
     ".cm-scroller": {
+      fontFamily: "var(--vp-font-family-mono)",
       overflow: "auto",
       lineHeight: "1.6",
     },

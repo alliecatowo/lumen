@@ -1,0 +1,88 @@
+name: ApprovaBot WIF smoke
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  exchange:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alliecatowo/lumen' &&
+      github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.workflow_ref == 'alliecatowo/lumen/.github/workflows/approvabot-wif-smoke.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha && github.sha == vars.WIF_APPROVED_SHA &&
+      github.actor == 'alliecatowo' && github.triggering_actor == 'alliecatowo' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    steps:
+      - name: Exchange once
+        shell: python3 -I -B -S {0}
+        env:
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          TRUSTED_SHA: ${{ vars.WIF_APPROVED_SHA }}
+          TRUSTED_ID: ${{ vars.WIF_REPOSITORY_ID }}
+        run: |
+          import http.client, json, os, re, resource, sys, urllib.parse
+          def require(condition):
+              if not condition:
+                  raise ValueError()
+          def call(host, method, path, headers, body=None):
+              conn = http.client.HTTPSConnection(host, timeout=15)
+              try:
+                  conn.request(method, path, body=body, headers=headers)
+                  response = conn.getresponse()
+                  require(response.status == 200)
+                  data = response.read(65537)
+                  require(len(data) <= 65536)
+                  return json.loads(data)
+              finally:
+                  conn.close()
+          def exchange():
+              resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+              e = os.environ
+              repo = "alliecatowo/lumen"
+              ref = "refs/heads/main"
+              flow = repo + "/.github/workflows/approvabot-wif-smoke.yml@" + ref
+              require(e["GITHUB_REPOSITORY"] == repo and e["GITHUB_REPOSITORY_ID"] == e["TRUSTED_ID"])
+              require(e["GITHUB_REF"] == ref and e["GITHUB_REF_PROTECTED"] == "true")
+              require(e["GITHUB_WORKFLOW_REF"] == flow and e["GITHUB_EVENT_NAME"] == "workflow_dispatch")
+              require(e["GITHUB_WORKFLOW_SHA"] == e["GITHUB_SHA"] == e["TRUSTED_SHA"])
+              require(e["GITHUB_ACTOR"] == e["GITHUB_TRIGGERING_ACTOR"] == "alliecatowo")
+              require(e["GITHUB_RUN_ATTEMPT"] == "1")
+              for key, pattern in (("TRUSTED_ID", r"[0-9]+"), ("TRUSTED_SHA", r"[a-f0-9]{40}"),
+                                   ("ORG", r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"),
+                                   ("RULE", r"fdrl_[a-zA-Z0-9_-]+"), ("ACCOUNT", r"svac_[a-zA-Z0-9_-]+"),
+                                   ("WORKSPACE", r"wrkspc_[a-zA-Z0-9_-]+")):
+                  require(re.fullmatch(pattern, e[key]))
+              url = urllib.parse.urlsplit(e["ACTIONS_ID_TOKEN_REQUEST_URL"])
+              require(url.scheme == "https" and not url.fragment)
+              require(re.fullmatch(r"[a-z0-9.-]+\.actions\.githubusercontent\.com", url.netloc))
+              require(url.path.startswith("/") and not url.path.startswith("//"))
+              require("audience" not in urllib.parse.parse_qs(url.query, keep_blank_values=True))
+              path = url.path + "?" + (url.query + "&" if url.query else "")
+              path += urllib.parse.urlencode({"audience": "https://api.anthropic.com"})
+              jwt = call(url.netloc, "GET", path, {"Authorization": "Bearer " + e["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})["value"]
+              require(isinstance(jwt, str) and jwt.count(".") == 2)
+              request = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                         "assertion": jwt, "federation_rule_id": e["RULE"], "organization_id": e["ORG"],
+                         "service_account_id": e["ACCOUNT"], "workspace_id": e["WORKSPACE"]}
+              grant = call("api.anthropic.com", "POST", "/v1/oauth/token",
+                           {"Content-Type": "application/json"}, json.dumps(request).encode())
+              require(grant["token_type"].lower() == "bearer")
+              require(re.fullmatch(r"sk-ant-oat01-[^\s]+", grant["access_token"]))
+              require(type(grant["expires_in"]) is int and 0 < grant["expires_in"] <= 3600)
+              if "scope" not in grant:
+                  return "Exchange verified. Scope absent from response."
+              require(grant["scope"] in ("workspace:developer", "workspace:inference"))
+              return "Exchange verified. Workspace scope confirmed."
+          try:
+              result = exchange()
+          except BaseException:
+              sys.exit("WIF smoke failed. Response suppressed.")
+          print(result)

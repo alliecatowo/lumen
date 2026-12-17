@@ -43,6 +43,14 @@ Agentic contributions are still expected to meet normal engineering standards:
    - any follow-up work.
    Use the PR template at `.github/pull_request_template.md`.
 
+## Automated pull request reviews
+
+After CI succeeds, [ApprovaBot](.github/workflows/approvabot-pr.yml) can review a pull request from a branch in this repository. It sends the public diff to Anthropic for review. Forks are excluded.
+
+Reviews identify the head and base commits they cover. If either changes, check the hashes before relying on the review. A passing review can include informational notes. GitHub still enforces the repository’s merge requirements.
+
+Some changes receive no review. For example, ApprovaBot skips incomplete diffs and changes that exceed 64 files or 12,000 bytes of patch text. Maintainers can inspect the **ApprovaBot PR review** run in GitHub Actions.
+
 ## Where to Start
 
 - [SPEC.md](https://github.com/alliecatowo/lumen/blob/main/SPEC.md) for current language behavior.

@@ -471,6 +471,7 @@ fn is_block_boundary(op: OpCode) -> bool {
             | OpCode::HandlePush
             | OpCode::HandlePop
             | OpCode::Perform
+            | OpCode::Resume
     )
 }
 
@@ -595,10 +596,10 @@ fn instr_reads_reg(instr: &Instruction, reg: u8) -> bool {
         OpCode::NewUnion => b == reg || c == reg,
         // ToolCall reads a (args map)
         OpCode::ToolCall => a == reg,
-        // Perform reads a
-        OpCode::Perform => a == reg,
-        // Resume reads a
-        OpCode::Resume => a == reg,
+        // Perform reads arguments placed in registers a+1..
+        OpCode::Perform => reg >= a,
+        // Resume reads field b (the resumed value register)
+        OpCode::Resume => b == reg,
         // LoadK, LoadNil, LoadBool, LoadInt, Closure, GetUpval: only write, don't read
         // Jmp, Break, Continue, Loop, Nop, HandlePush, HandlePop: no register reads
         // ForPrep, ForLoop, ForIn, Spawn, IsVariant, TraceRef: handled conservatively
@@ -896,28 +897,44 @@ fn hoist_loop_invariants(instrs: &mut Vec<Instruction>) {
         let insert_point = header;
         for (src, slot) in instrs.iter_mut().enumerate() {
             let inst = *slot;
-            if !matches!(
-                inst.op,
-                OpCode::Jmp | OpCode::Break | OpCode::Continue | OpCode::HandlePush
-            ) {
-                continue;
-            }
-            let old_offset = inst.sax_val();
-            let old_tgt = (src as i32 + 1 + old_offset) as usize;
-            let new_src = if src >= insert_point { src + n } else { src };
-            let from_inside = (header..=back_edge).contains(&src);
-            let new_tgt = if old_tgt > insert_point || (old_tgt == insert_point && from_inside) {
-                // Targets after the header, and back edges to the header
-                // itself, keep pointing at the same original instruction.
-                old_tgt + n
-            } else {
-                // Targets before the header, and jumps from outside the loop
-                // that landed on the header, enter at the hoisted loads.
-                old_tgt
-            };
-            let new_offset = new_tgt as i32 - new_src as i32 - 1;
-            if new_offset != old_offset {
-                *slot = Instruction::sax(inst.op, new_offset);
+            match inst.op {
+                OpCode::Jmp | OpCode::Break | OpCode::Continue => {
+                    let old_offset = inst.sax_val();
+                    let old_tgt = (src as i32 + 1 + old_offset) as usize;
+                    let new_src = if src >= insert_point { src + n } else { src };
+                    let from_inside = (header..=back_edge).contains(&src);
+                    let new_tgt =
+                        if old_tgt > insert_point || (old_tgt == insert_point && from_inside) {
+                            // Targets after the header, and back edges to the header
+                            // itself, keep pointing at the same original instruction.
+                            old_tgt + n
+                        } else {
+                            // Targets before the header, and jumps from outside the loop
+                            // that landed on the header, enter at the hoisted loads.
+                            old_tgt
+                        };
+                    let new_offset = new_tgt as i32 - new_src as i32 - 1;
+                    if new_offset != old_offset {
+                        *slot = Instruction::sax(inst.op, new_offset);
+                    }
+                }
+                OpCode::HandlePush => {
+                    let old_bx = inst.bx() as usize;
+                    let old_tgt = src + old_bx;
+                    let new_src = if src >= insert_point { src + n } else { src };
+                    let from_inside = (header..=back_edge).contains(&src);
+                    let new_tgt =
+                        if old_tgt > insert_point || (old_tgt == insert_point && from_inside) {
+                            old_tgt + n
+                        } else {
+                            old_tgt
+                        };
+                    let new_bx = new_tgt.saturating_sub(new_src);
+                    if new_bx != old_bx {
+                        *slot = Instruction::abx(OpCode::HandlePush, inst.a, new_bx as u16);
+                    }
+                }
+                _ => {}
             }
         }
         for (idx, inst) in to_insert.into_iter().enumerate() {
@@ -5716,20 +5733,22 @@ impl<'a> Lowerer<'a> {
 
                 // Emit one HandlePush per handler clause (each with its own metadata).
                 // HandlePush uses abx encoding: a = meta_index, bx = offset to handler code.
-                // Offsets are patched after handler code is emitted.
-                let mut handle_push_indices: Vec<usize> = Vec::new();
-                for handler in handlers {
+                // Offsets and param_base are patched after handler code is emitted.
+                let mut handle_push_indices: Vec<(usize, usize)> = Vec::new();
+                for (clause_idx, handler) in handlers.iter().enumerate() {
                     let meta_idx = self.effect_handler_metas.len();
                     self.effect_handler_metas.push(LirEffectHandlerMeta {
                         effect_name: handler.effect_name.clone(),
                         operation: handler.operation.clone(),
                         param_count: handler.params.len() as u8,
                         handler_ip: 0, // patched later
+                        param_base: None,
+                        group_offset: clause_idx as u8,
                     });
                     let push_idx = instrs.len();
                     // Placeholder: a=meta_idx, bx=0 (patched later)
                     instrs.push(Instruction::abx(OpCode::HandlePush, meta_idx as u8, 0));
-                    handle_push_indices.push(push_idx);
+                    handle_push_indices.push((push_idx, meta_idx));
                 }
 
                 // Emit body code; capture the last expression's value into dest
@@ -5757,32 +5776,85 @@ impl<'a> Lowerer<'a> {
                 let jmp_past_handlers_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // patched later
 
+                // Prevent handler temporaries from aliasing body temporaries in the
+                // same cell (which may be live across an in-frame perform/resume).
+                ra.clear_free_temps();
+
                 // Emit handler code blocks, one per handler clause.
-                // Record the start IP for each handler and patch the HandlePush offset.
-                let first_meta_idx = self.effect_handler_metas.len() - handlers.len();
+                // Record the start IP and parameter register base, then patch HandlePush.
+                let mut handler_end_jmps: Vec<usize> = Vec::new();
                 for (i, handler) in handlers.iter().enumerate() {
                     let handler_code_start = instrs.len();
-                    let push_idx = handle_push_indices[i];
+                    let (push_idx, meta_idx) = handle_push_indices[i];
                     let offset = handler_code_start - push_idx;
-                    let meta_idx = first_meta_idx + i;
+
+                    let param_count = handler.params.len() as u8;
+                    let param_base = if param_count > 0 {
+                        Some(ra.alloc_block(param_count))
+                    } else {
+                        None
+                    };
 
                     // Patch the HandlePush instruction with the correct offset
                     instrs[push_idx] =
                         Instruction::abx(OpCode::HandlePush, meta_idx as u8, offset as u16);
 
-                    // Update handler_ip in the metadata (for debugging/serialization)
+                    // Update handler_ip and param_base in metadata
                     self.effect_handler_metas[meta_idx].handler_ip = handler_code_start;
+                    self.effect_handler_metas[meta_idx].param_base = param_base;
 
-                    // Emit handler body
-                    for stmt in &handler.body {
-                        self.lower_stmt(stmt, ra, consts, instrs);
+                    // Bind handler parameters (saving any shadowed names)
+                    let mut saved_bindings: Vec<(String, Option<u8>)> =
+                        Vec::with_capacity(handler.params.len());
+                    if let Some(base_reg) = param_base {
+                        for (p_idx, param) in handler.params.iter().enumerate() {
+                            saved_bindings.push((param.name.clone(), ra.lookup(&param.name)));
+                            ra.bind(&param.name, base_reg + p_idx as u8);
+                        }
                     }
+
+                    // Emit handler body; if the handler aborts without calling `resume`,
+                    // capture the last expression's value into `dest`.
+                    for (stmt_idx, stmt) in handler.body.iter().enumerate() {
+                        if stmt_idx + 1 == handler.body.len() {
+                            if let Stmt::Expr(es) = stmt {
+                                let val = self.lower_expr(&es.expr, ra, consts, instrs);
+                                if val != dest {
+                                    instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
+                                }
+                            } else {
+                                self.lower_stmt(stmt, ra, consts, instrs);
+                            }
+                        } else {
+                            self.lower_stmt(stmt, ra, consts, instrs);
+                        }
+                    }
+
+                    // Restore any shadowed bindings
+                    for (name, old_reg) in saved_bindings.into_iter().rev() {
+                        if let Some(reg) = old_reg {
+                            ra.bind(&name, reg);
+                        } else {
+                            ra.unbind(&name);
+                        }
+                    }
+
+                    // Reached only when the handler aborts instead of calling `resume`:
+                    // discard the abandoned continuation and skip remaining handler clauses.
+                    instrs.push(Instruction::ax(OpCode::HandlePop, 1));
+                    let end_jmp_idx = instrs.len();
+                    instrs.push(Instruction::sax(OpCode::Jmp, 0)); // patched later
+                    handler_end_jmps.push(end_jmp_idx);
                 }
 
-                // Patch jump past handlers
+                // Patch jumps past handlers
                 let after_handlers = instrs.len();
                 let jmp_offset = after_handlers as i32 - jmp_past_handlers_idx as i32 - 1;
                 instrs[jmp_past_handlers_idx] = Instruction::sax(OpCode::Jmp, jmp_offset);
+                for end_jmp_idx in handler_end_jmps {
+                    let end_offset = after_handlers as i32 - end_jmp_idx as i32 - 1;
+                    instrs[end_jmp_idx] = Instruction::sax(OpCode::Jmp, end_offset);
+                }
 
                 dest
             }

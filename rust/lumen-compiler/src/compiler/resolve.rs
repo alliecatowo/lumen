@@ -2744,8 +2744,20 @@ fn collect_expr_call_requirements(
             }
         }
         Expr::HandleExpr { body, handlers, .. } => {
+            let handled: BTreeSet<String> = handlers
+                .iter()
+                .map(|h| normalize_effect(&h.effect_name))
+                .collect();
+            let mut body_reqs = Vec::new();
             for stmt in body {
-                collect_stmt_call_requirements(stmt, table, out);
+                collect_stmt_call_requirements(stmt, table, &mut body_reqs);
+            }
+            for mut req in body_reqs {
+                req.effects
+                    .retain(|e| !handled.contains(&normalize_effect(e)));
+                if !req.effects.is_empty() {
+                    out.push(req);
+                }
             }
             for handler in handlers {
                 for stmt in &handler.body {
@@ -3170,8 +3182,18 @@ fn collect_expr_effect_evidence(
             );
         }
         Expr::HandleExpr { body, handlers, .. } => {
+            let handled: BTreeSet<String> = handlers
+                .iter()
+                .map(|h| normalize_effect(&h.effect_name))
+                .collect();
+            let mut body_evidence = Vec::new();
             for stmt in body {
-                collect_stmt_effect_evidence(stmt, table, current, out);
+                collect_stmt_effect_evidence(stmt, table, current, &mut body_evidence);
+            }
+            for ev in body_evidence {
+                if !handled.contains(&ev.effect) {
+                    out.push(ev);
+                }
             }
             for handler in handlers {
                 for stmt in &handler.body {
@@ -3518,8 +3540,18 @@ fn infer_expr_effects(
             out.insert(effect_name.to_ascii_lowercase());
         }
         Expr::HandleExpr { body, handlers, .. } => {
+            let handled: BTreeSet<String> = handlers
+                .iter()
+                .map(|h| normalize_effect(&h.effect_name))
+                .collect();
+            let mut body_effects = BTreeSet::new();
             for stmt in body {
-                infer_stmt_effects(stmt, table, current, out);
+                infer_stmt_effects(stmt, table, current, &mut body_effects);
+            }
+            for eff in body_effects {
+                if !handled.contains(&eff) {
+                    out.insert(eff);
+                }
             }
             for handler in handlers {
                 for stmt in &handler.body {

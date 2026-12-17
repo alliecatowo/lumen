@@ -2662,22 +2662,69 @@ impl<'a> TypeChecker<'a> {
                 result_type
             }
             Expr::ComptimeExpr(inner, _) => self.infer_expr(inner),
-            Expr::Perform { args, .. } => {
+            Expr::Perform {
+                effect_name,
+                operation,
+                args,
+                span,
+            } => {
+                let fq_name = format!("{}.{}", effect_name, operation);
+                let op_info = self.symbols.cells.get(&fq_name).cloned();
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
-                    self.infer_expr(arg);
+                    arg_types.push(self.infer_expr(arg));
                 }
-                Type::Any
+                if let Some(info) = op_info {
+                    for (idx, arg_ty) in arg_types.iter().enumerate() {
+                        if let Some((_, param_ty_expr, _)) = info.params.get(idx) {
+                            let expected = resolve_type_expr(param_ty_expr, self.symbols);
+                            self.check_compat(&expected, arg_ty, span.line);
+                        }
+                    }
+                    info.return_type
+                        .as_ref()
+                        .map(|rt| resolve_type_expr(rt, self.symbols))
+                        .unwrap_or(Type::Any)
+                } else {
+                    Type::Any
+                }
             }
             Expr::HandleExpr { body, handlers, .. } => {
-                for stmt in body {
+                self.push_scope();
+                let mut body_ty = Type::Any;
+                for (idx, stmt) in body.iter().enumerate() {
+                    if idx + 1 == body.len() {
+                        if let Stmt::Expr(es) = stmt {
+                            body_ty = self.infer_expr(&es.expr);
+                            continue;
+                        }
+                    }
                     self.check_stmt(stmt, None, false);
                 }
+                self.pop_scope();
                 for handler in handlers {
+                    let fq_name = format!("{}.{}", handler.effect_name, handler.operation);
+                    let op_info = self.symbols.cells.get(&fq_name).cloned();
+                    self.push_scope();
+                    for (idx, param) in handler.params.iter().enumerate() {
+                        let resolved = resolve_type_expr(&param.ty, self.symbols);
+                        let param_ty = if matches!(resolved, Type::Any) {
+                            op_info
+                                .as_ref()
+                                .and_then(|info| info.params.get(idx))
+                                .map(|(_, ty_expr, _)| resolve_type_expr(ty_expr, self.symbols))
+                                .unwrap_or(Type::Any)
+                        } else {
+                            resolved
+                        };
+                        self.bind(param.name.clone(), param_ty, false);
+                    }
                     for stmt in &handler.body {
                         self.check_stmt(stmt, None, false);
                     }
+                    self.pop_scope();
                 }
-                Type::Any
+                body_ty
             }
             Expr::ResumeExpr(inner, _) => {
                 self.infer_expr(inner);

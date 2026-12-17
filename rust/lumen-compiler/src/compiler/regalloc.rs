@@ -229,6 +229,13 @@ impl RegAlloc {
             self.free_temp(reg);
         }
     }
+
+    /// Clear the temporary free list so subsequent allocations receive fresh
+    /// registers that cannot alias temporaries from earlier expressions in the
+    /// same cell (used when lowering inline effect handler clauses).
+    pub fn clear_free_temps(&mut self) {
+        self.free_temps.clear();
+    }
 }
 
 #[cfg(test)]

@@ -592,6 +592,15 @@ pub struct LirEffectHandlerMeta {
     pub operation: String,
     pub param_count: u8,
     pub handler_ip: usize,
+    /// Base register index in the handler cell where `perform` arguments are
+    /// copied when this handler clause is entered (`param_base .. param_base + param_count`).
+    /// `None` for legacy/hand-assembled modules that do not bind handler parameters.
+    #[serde(default)]
+    pub param_base: Option<u8>,
+    /// 0-based index of this clause within its enclosing `handle ... with ... end`
+    /// expression so the VM can pop all sibling clauses as a group when entered.
+    #[serde(default)]
+    pub group_offset: u8,
 }
 
 /// Complete LIR module

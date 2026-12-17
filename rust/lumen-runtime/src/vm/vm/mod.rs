@@ -294,21 +294,31 @@ pub enum FutureSchedule {
 pub(crate) struct EffectScope {
     pub handler_ip: usize,
     pub frame_idx: usize,
-    #[allow(dead_code)]
     pub base_register: usize,
-    #[allow(dead_code)]
     pub cell_idx: usize,
     /// The effect name this handler matches (e.g. "Console")
     pub effect_name: String,
     /// The operation name this handler matches (e.g. "log")
     pub operation: String,
+    /// Number of parameters expected by this handler clause
+    pub param_count: u8,
+    /// Base register inside the handler cell for perform arguments
+    pub param_base: Option<u8>,
+    /// Stack depth of `effect_handlers` before this `handle` group was pushed
+    pub scope_base: usize,
 }
 
 /// A suspended continuation for algebraic effects (one-shot).
 #[derive(Debug, Clone)]
 pub(crate) struct SuspendedContinuation {
     pub frames: Vec<CallFrame>,
-    pub registers: Vec<Value>,
+    /// Snapshot of callee registers (`restore_from .. saved_register_top`).
+    /// Preserves mutations to handler-frame locals while restoring inner frames.
+    pub saved_callee_registers: Vec<Value>,
+    pub restore_from: usize,
+    pub saved_register_top: usize,
+    pub effect_handlers: Vec<EffectScope>,
+    pub handler_frame_idx: usize,
     #[allow(dead_code)]
     pub resume_ip: usize,
     #[allow(dead_code)]
@@ -343,7 +353,7 @@ pub struct VM {
     pub(crate) process_configs: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) await_fuel: u32,
     pub(crate) effect_handlers: Vec<EffectScope>,
-    pub(crate) suspended_continuation: Option<SuspendedContinuation>,
+    pub(crate) suspended_continuations: Vec<SuspendedContinuation>,
     pub(crate) max_instructions: u64,
     pub(crate) instruction_count: u64,
     /// Optional fuel counter. Each instruction decrements fuel by 1.
@@ -398,7 +408,7 @@ impl VM {
             process_configs: BTreeMap::new(),
             await_fuel: MAX_AWAIT_RETRIES,
             effect_handlers: Vec::new(),
-            suspended_continuation: None,
+            suspended_continuations: Vec::new(),
             max_instructions: DEFAULT_MAX_INSTRUCTIONS,
             instruction_count: 0,
             fuel: None,
@@ -636,7 +646,7 @@ impl VM {
         self.machine_graphs.clear();
         self.await_fuel = MAX_AWAIT_RETRIES;
         self.effect_handlers.clear();
-        self.suspended_continuation = None;
+        self.suspended_continuations.clear();
         self.instruction_count = 0;
         self.cell_index_cache.clear();
         let mut machine_initials: BTreeMap<String, String> = BTreeMap::new();
@@ -2483,6 +2493,25 @@ impl VM {
                     // and avoids massive memory overhead from abandoned callee registers.
                     self.shrink_registers(frame.base_register);
 
+                    // Clean up any effect scopes or suspended continuations owned
+                    // by the frame that just returned (e.g. early `return` out of
+                    // a `handle` body or handler clause).
+                    let remaining_frames = self.frames.len();
+                    while self
+                        .effect_handlers
+                        .last()
+                        .is_some_and(|h| h.frame_idx >= remaining_frames)
+                    {
+                        self.effect_handlers.pop();
+                    }
+                    while self
+                        .suspended_continuations
+                        .last()
+                        .is_some_and(|c| c.handler_frame_idx >= remaining_frames)
+                    {
+                        self.suspended_continuations.pop();
+                    }
+
                     if let Some(fid) = frame.future_id {
                         self.future_states
                             .insert(fid, FutureState::Completed(return_val));
@@ -2925,14 +2954,22 @@ impl VM {
                     let offset = instr.bx() as usize;
                     let handler_ip = ip.saturating_sub(1) + offset;
 
-                    let (eff_name, op_name) = if meta_idx < cell.effect_handler_metas.len() {
-                        let meta = &cell.effect_handler_metas[meta_idx];
-                        (meta.effect_name.clone(), meta.operation.clone())
-                    } else {
-                        // Fallback for legacy modules without handler metadata
-                        (String::new(), String::new())
-                    };
+                    let (eff_name, op_name, param_count, param_base, group_offset) =
+                        if meta_idx < cell.effect_handler_metas.len() {
+                            let meta = &cell.effect_handler_metas[meta_idx];
+                            (
+                                meta.effect_name.clone(),
+                                meta.operation.clone(),
+                                meta.param_count,
+                                meta.param_base,
+                                meta.group_offset as usize,
+                            )
+                        } else {
+                            // Fallback for legacy modules without handler metadata
+                            (String::new(), String::new(), 0, None, 0)
+                        };
 
+                    let scope_base = self.effect_handlers.len().saturating_sub(group_offset);
                     self.effect_handlers.push(EffectScope {
                         handler_ip,
                         frame_idx: self.frames.len() - 1,
@@ -2940,10 +2977,18 @@ impl VM {
                         cell_idx,
                         effect_name: eff_name,
                         operation: op_name,
+                        param_count,
+                        param_base,
+                        scope_base,
                     });
                 }
                 OpCode::HandlePop => {
-                    self.effect_handlers.pop();
+                    if instr.ax_val() == 1 {
+                        // Abort-path cleanup: drop abandoned suspended continuation.
+                        self.suspended_continuations.pop();
+                    } else {
+                        self.effect_handlers.pop();
+                    }
                 }
                 OpCode::Perform => {
                     // Use cached cell reference directly (no re-borrow needed)
@@ -2981,27 +3026,83 @@ impl VM {
                         .cloned();
 
                     if let Some(scope) = handler_scope {
+                        // Capture perform arguments from registers [base + a + 1 ..]
+                        let mut perform_args = Vec::with_capacity(scope.param_count as usize);
+                        if scope.param_base.is_some() {
+                            for i in 0..scope.param_count as usize {
+                                let src_reg = base + a + 1 + i;
+                                let val =
+                                    self.registers.get(src_reg).cloned().unwrap_or(Value::Null);
+                                perform_args.push(val);
+                            }
+                        }
+
                         // Sync IP back before saving continuation
                         if let Some(f) = self.frames.last_mut() {
                             f.ip = ip;
                         }
-                        // Save continuation: snapshot current execution state
+
+                        // Snapshot callee frames & registers strictly above the handler frame
+                        // so handler-frame local mutations survive `resume`.
+                        let handler_cell_regs = module
+                            .cells
+                            .get(scope.cell_idx)
+                            .map(|c| c.registers as usize)
+                            .unwrap_or(0);
+                        let handler_reg_end = scope.base_register + handler_cell_regs;
+                        let saved_callee_registers = if self.register_top > handler_reg_end {
+                            self.registers[handler_reg_end..self.register_top].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+
                         let cont = SuspendedContinuation {
                             frames: self.frames.clone(),
-                            registers: self.registers.clone(),
+                            saved_callee_registers,
+                            restore_from: handler_reg_end,
+                            saved_register_top: self.register_top,
+                            effect_handlers: self.effect_handlers.clone(),
+                            handler_frame_idx: scope.frame_idx,
                             resume_ip: ip,
                             resume_frame_count: self.frames.len(),
                             result_reg: base + a,
                         };
-                        self.suspended_continuation = Some(cont);
+                        self.suspended_continuations.push(cont);
 
-                        // Jump to handler code
+                        // Unwind call frames, handler scopes, and callee register top
+                        // back to the installing handler frame.
+                        self.frames.truncate(scope.frame_idx + 1);
+                        self.effect_handlers.truncate(scope.scope_base);
+                        if self.register_top > handler_reg_end {
+                            self.shrink_registers(handler_reg_end);
+                        }
+
+                        // Copy perform arguments into handler parameter registers.
+                        if let Some(param_base) = scope.param_base {
+                            let needed =
+                                scope.base_register + param_base as usize + perform_args.len();
+                            if needed > self.registers.len() {
+                                self.registers.resize(needed, Value::Null);
+                            }
+                            for (i, val) in perform_args.into_iter().enumerate() {
+                                let dst_reg = scope.base_register + param_base as usize + i;
+                                self.registers[dst_reg] = val;
+                            }
+                        }
+
+                        // Jump to handler code in the handler frame
                         if let Some(f) = self.frames.get_mut(scope.frame_idx) {
                             f.ip = scope.handler_ip;
+                        } else {
+                            return Err(VmError::Runtime(
+                                "perform: handler frame no longer on call stack".into(),
+                            ));
                         }
 
                         // Reload frame state after handler jump
-                        let f = self.frames.last().unwrap();
+                        let f = self.frames.last().ok_or_else(|| {
+                            VmError::Runtime("perform: empty call stack after unwind".into())
+                        })?;
                         cell_idx = f.cell_idx;
                         base = f.base_register;
                         ip = f.ip;
@@ -3014,17 +3115,33 @@ impl VM {
                     }
                 }
                 OpCode::Resume => {
-                    if let Some(cont) = self.suspended_continuation.take() {
+                    if let Some(cont) = self.suspended_continuations.pop() {
                         // The lowerer emits: Resume dest, val_reg, 0
                         // The resume value is in register B (val_reg), not A (dest).
                         let resume_value = self.registers[base + b].clone();
-                        // Restore the suspended state
+                        // Restore the suspended frames, callee registers, and effect handlers.
                         self.frames = cont.frames;
-                        self.registers = cont.registers;
+                        if cont.saved_register_top > self.registers.len() {
+                            self.registers.resize(cont.saved_register_top, Value::Null);
+                        }
+                        if self.register_top > cont.saved_register_top {
+                            self.shrink_registers(cont.saved_register_top);
+                        }
+                        self.register_top = cont.saved_register_top;
+                        let end = cont.restore_from + cont.saved_callee_registers.len();
+                        for (slot, val) in self.registers[cont.restore_from..end]
+                            .iter_mut()
+                            .zip(cont.saved_callee_registers)
+                        {
+                            *slot = val;
+                        }
+                        self.effect_handlers = cont.effect_handlers;
                         // Put the resume value into the result register
                         self.registers[cont.result_reg] = resume_value;
                         // Reload frame state after restoration
-                        let f = self.frames.last().unwrap();
+                        let f = self.frames.last().ok_or_else(|| {
+                            VmError::Runtime("resume: empty call stack after restore".into())
+                        })?;
                         cell_idx = f.cell_idx;
                         base = f.base_register;
                         ip = f.ip;
@@ -6611,6 +6728,8 @@ end
                     operation: "test_op".into(),
                     param_count: 0,
                     handler_ip: 4,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6642,6 +6761,9 @@ end
             cell_idx: 0,
             effect_name: "TestEffect".into(),
             operation: "test_op".into(),
+            param_count: 0,
+            param_base: None,
+            scope_base: 0,
         });
         assert_eq!(vm.effect_handlers.len(), 1);
         vm.effect_handlers.pop();
@@ -6698,6 +6820,8 @@ end
                     operation: "log".into(),
                     param_count: 1,
                     handler_ip: 5,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6754,6 +6878,8 @@ end
                     operation: "log".into(), // handler is for "log", not "read_line"
                     param_count: 1,
                     handler_ip: 4,
+                    param_base: None,
+                    group_offset: 0,
                 }],
             }],
             tools: vec![],
@@ -6833,12 +6959,16 @@ end
                         operation: "log".into(),
                         param_count: 1,
                         handler_ip: 8,
+                        param_base: None,
+                        group_offset: 0,
                     },
                     LirEffectHandlerMeta {
                         effect_name: "Console".into(),
                         operation: "read_line".into(),
                         param_count: 0,
                         handler_ip: 10,
+                        param_base: None,
+                        group_offset: 1,
                     },
                 ],
             }],
@@ -6858,6 +6988,99 @@ end
             .expect("should match read_line handler");
         // The read_line handler resumes with 7, so result should be 7
         assert_eq!(result, Value::Int(7));
+    }
+
+    #[test]
+    fn test_algebraic_effect_cross_cell_args_and_resume() {
+        let result = run_main(
+            r#"
+effect http
+  cell get(url: String) -> String
+end
+
+cell fetch(url: String) -> String / {http}
+  let body = perform http.get(url)
+  return "[" + body + "]"
+end
+
+cell main() -> String
+  let res = handle
+    fetch("https://example.com")
+  with
+    http.get(url) =>
+      resume("ok:" + url)
+  end
+  return res
+end
+"#,
+        );
+        assert_eq!(
+            result,
+            Value::String(StringRef::Owned("[ok:https://example.com]".into()))
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_abort_does_not_fall_through_or_leak_continuation() {
+        let result = run_main(
+            r#"
+effect Fail
+  cell abort(msg: String) -> String
+  cell other() -> String
+end
+
+cell helper() -> String / {Fail}
+  let x = perform Fail.abort("boom")
+  return "unreachable:" + x
+end
+
+cell main() -> String
+  let res = handle
+    helper()
+  with
+    Fail.abort(msg) =>
+      "caught:" + msg
+    Fail.other() =>
+      resume("other")
+  end
+  return res
+end
+"#,
+        );
+        assert_eq!(
+            result,
+            Value::String(StringRef::Owned("caught:boom".into()))
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_stateful_handler_preserves_locals_across_resumes() {
+        let result = run_main(
+            r#"
+effect Counter
+  cell inc(delta: Int) -> Int
+end
+
+cell step_twice() -> Int / {Counter}
+  let a = perform Counter.inc(3)
+  let b = perform Counter.inc(4)
+  return a * 10 + b
+end
+
+cell main() -> Int
+  let mut total = 0
+  let combined = handle
+    step_twice()
+  with
+    Counter.inc(delta) =>
+      total = total + delta
+      resume(total)
+  end
+  return combined * 10 + total
+end
+"#,
+        );
+        assert_eq!(result, Value::Int(377));
     }
 
     // ═══════════════════════════════════════════════════════════════

@@ -182,7 +182,11 @@ impl DocExtractor {
 /// Count leading backticks in a string, returning None if no backticks.
 fn count_leading_backticks(s: &str) -> Option<usize> {
     let count = s.chars().take_while(|&c| c == '`').count();
-    if count > 0 { Some(count) } else { None }
+    if count > 0 {
+        Some(count)
+    } else {
+        None
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════

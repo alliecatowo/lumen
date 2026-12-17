@@ -10,8 +10,8 @@ Planned work lives in `docs/research/COMPETITIVE_ANALYSIS.md` (§3, §11) and `R
 Lumen is a statically typed programming language for AI-native systems. It compiles to
 LIR bytecode and executes on a register-based virtual machine.
 
-**Source formats.** Lumen source may be authored in markdown (`.lm.md`) with fenced
-`lumen` code blocks, or as raw source (`.lm`). The compiler extracts and concatenates
+**Source formats.** Lumen source may be authored in markdown (`.lm.md`, `.lumen.md`) with fenced
+`lumen` code blocks, or as raw source (`.lm`, `.lumen`). The compiler extracts and concatenates
 all fenced lumen blocks from markdown files.
 
 **Markdown blocks in .lm/.lumen files.** In `.lm` and `.lumen` files, code is the default
@@ -457,7 +457,8 @@ Import forms:
 - Aliased: `import module.path: Name1 as Alias`
 - Wildcard: `import module_name: *`
 
-Module resolution searches for `.lm.md` then `.lm` files, converting dot paths to
+Module resolution searches for `.lm`, `.lumen`, `.lm.md`, then `.lumen.md` files
+(and corresponding `mod.*` / `main.*` directory modules), converting dot paths to
 directory separators. See Section 12.
 
 ### 4.13 Macro Declarations
@@ -1185,6 +1186,10 @@ bind effect http to HttpGet
 **Performing Effects.** The `perform` statement invokes an effect operation:
 
 ```lumen
+effect http
+  cell get(url: String) -> String
+end
+
 cell fetch_data(url: String) -> String / {http}
   let response = perform http.get(url)
   return response
@@ -1197,6 +1202,7 @@ effect handler stack. If no handler is found, the effect propagates up the call 
 **Handling Effects.** The `handle...with...end` expression installs an effect handler:
 
 ```lumen
+# Continues from `effect http` and `fetch_data` above
 cell main() -> String
   let result = handle
     fetch_data("https://example.com")
@@ -1220,11 +1226,11 @@ effect IO
   cell write(msg: String) -> Null
 end
 
-cell main() -> Null / {IO}
+cell main() -> Null
   let result = handle
     perform IO.write("hello")
     let input = perform IO.read()
-    return null
+    null
   with
     IO.read() =>
       resume("input")
@@ -1243,8 +1249,8 @@ effect http
   cell get(url: String) -> String
 end
 
-cell process(data: String) -> Int / {http, trace}
-  # This cell may perform http and trace effects
+cell process(data: String) -> Int / {http, emit}
+  # This cell may perform http and emit effects
   emit "processing"
   let resp = perform http.get(data)
   return len(resp)
@@ -1321,6 +1327,7 @@ available as `server.tool_name` with the `"mcp"` effect kind:
 ```lumen
 use tool github.create_issue as CreateIssue
 grant CreateIssue timeout_ms 10000
+bind effect mcp to CreateIssue
 
 cell file_bug(title: String, body: String) -> Json / {mcp}
   return CreateIssue(title: title, body: body)
@@ -1470,10 +1477,13 @@ import io.file: read_file as read
 
 ### 12.2 Resolution Rules
 
-The module resolver converts import paths to file paths:
-- `import foo` → searches for `foo.lm.md`, then `foo.lm`
-- `import foo.bar` → searches for `foo/bar.lm.md`, then `foo/bar.lm`
-- Directory modules: checks `mod.lm.md`, `mod.lm`, `main.lm.md`, `main.lm`
+The module resolver converts import paths to file paths (dots become directory separators)
+and checks candidates in exact extension order:
+- `import foo: ...` → `foo.lm`, `foo.lumen`, `foo.lm.md`, `foo.lumen.md`
+- `import foo.bar: ...` → `foo/bar.lm`, `foo/bar.lumen`, `foo/bar.lm.md`, `foo/bar.lumen.md`
+- Directory modules (after direct file candidates):
+  `mod.lm`, `mod.lumen`, `mod.lm.md`, `mod.lumen.md`, then
+  `main.lm`, `main.lumen`, `main.lm.md`, `main.lumen.md`
 
 Search locations (in order):
 1. Source file's directory
@@ -1496,7 +1506,7 @@ deduplicates string tables and prevents duplicate definitions.
 All packages must be namespaced using the `@namespace/name` format. Bare top-level
 package names are not allowed. This ensures clear ownership and prevents naming conflicts:
 
-```lumen
+```text
 # Valid package names
 @lumen/stdlib
 @acme/utils

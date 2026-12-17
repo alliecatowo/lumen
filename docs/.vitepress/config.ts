@@ -1,5 +1,42 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
 import { shikiLanguages } from "./shiki-languages";
+
+const WASM_VERSION_FILES = ["lumen_wasm.js", "lumen_wasm_bg.wasm"] as const;
+
+export function computeWasmAssetVersion(wasmDir: string): string {
+  const hash = createHash("sha256");
+  for (const filename of WASM_VERSION_FILES) {
+    const filePath = join(wasmDir, filename);
+    if (!existsSync(filePath)) {
+      return "";
+    }
+    let content: Buffer;
+    try {
+      content = readFileSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return "";
+      }
+      throw err;
+    }
+    hash.update(filename, "utf8");
+    hash.update("\0", "utf8");
+    hash.update(String(content.byteLength), "utf8");
+    hash.update("\0", "utf8");
+    hash.update(content);
+    hash.update("\0", "utf8");
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+const configDir = dirname(fileURLToPath(import.meta.url));
+const wasmAssetVersion = computeWasmAssetVersion(
+  resolve(configDir, "../public/wasm"),
+);
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.
@@ -34,6 +71,9 @@ export default defineConfig({
     languages: shikiLanguages,
   },
   vite: {
+    define: {
+      __LUMEN_WASM_VERSION__: JSON.stringify(wasmAssetVersion),
+    },
     optimizeDeps: {
       exclude: ["/wasm/lumen_wasm.js"],
     },

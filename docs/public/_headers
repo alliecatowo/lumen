@@ -1,0 +1,5 @@
+# Ensure browser caches always revalidate WASM loader and binary across deployments.
+# Scoped exclusively to /wasm/* so HTML, hashed /assets/*, CSP, and permissions headers
+# on Cloudflare Pages are preserved untouched. Ignored by GitHub Pages static hosting.
+/wasm/*
+  Cache-Control: public, max-age=0, must-revalidate

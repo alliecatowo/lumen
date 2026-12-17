@@ -2690,4 +2690,61 @@ end
             "<unknown>(<unknown>(x: 1))"
         );
     }
+
+    #[test]
+    fn test_run_snippet_playground_records_presets() {
+        // Surface A: Playground sidebar `Records` preset (`main` tail-calls `distance`
+        // which requires more registers than `main`).
+        let sidebar_records = r#"```lumen
+record Point
+  x: Float
+  y: Float
+end
+
+cell distance(p1: Point, p2: Point) -> Float
+  let dx = p2.x - p1.x
+  let dy = p2.y - p1.y
+  return (dx * dx + dy * dy) ** 0.5
+end
+
+cell main() -> Float
+  let a = Point(x: 0.0, y: 0.0)
+  let b = Point(x: 3.0, y: 4.0)
+  return distance(a, b)
+end
+```"#;
+        // Surface B: Docs `Records with Constraints` preset (`docs/playground.md`).
+        let docs_records = r#"```lumen
+record Product
+  name: String where length(name) > 0
+  price: Float where price >= 0.0
+end
+
+cell total(products: list[Product]) -> Float
+  let mut sum = 0.0
+  for p in products
+    sum += p.price
+  end
+  return sum
+end
+
+cell main() -> Float
+  let items = [
+    Product(name: "Apple", price: 1.50),
+    Product(name: "Banana", price: 0.75)
+  ]
+  return total(items)
+end
+```"#;
+        for (src, expected) in [(sidebar_records, "5.0"), (docs_records, "2.25")] {
+            let checked = check(src);
+            assert!(checked.is_ok(), "{}", checked.to_json());
+            let result = run_snippet(src, Some("main".into()));
+            assert!(result.is_ok(), "{}", result.to_json());
+            let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+            assert_eq!(json["ok"], expected);
+            assert_eq!(json["value"], expected);
+            assert_eq!(json["entry"], "main");
+        }
+    }
 }

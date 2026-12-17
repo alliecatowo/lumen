@@ -3442,6 +3442,51 @@ impl VM {
         Ok(())
     }
 
+    /// Reuse the frame at its original base with the tail callee’s register count.
+    fn setup_tailcall_frame(
+        &mut self,
+        base: usize,
+        a: usize,
+        nargs: usize,
+        params: &[LirParam],
+        captures: &[Value],
+        cell_regs: u16,
+    ) -> Result<(), VmError> {
+        self.check_register_span(0, captures.len(), cell_regs)?;
+        let params = params.get(captures.len()..).unwrap_or_default();
+        let fixed = params
+            .iter()
+            .position(|p| p.variadic)
+            .unwrap_or(params.len());
+        for param in params[..fixed.min(nargs)].iter().chain(params.get(fixed)) {
+            self.check_register(param.register as usize, cell_regs)?;
+        }
+
+        // Read all sources before overwriting any slot, including closure captures.
+        let start = base + a + 1;
+        let end = start + nargs;
+        if nargs > 0 && end > self.register_top {
+            return Err(VmError::RegisterOutOfBounds(end - 1));
+        }
+        let args: Vec<_> = (start..end)
+            .map(|i| std::mem::take(&mut self.registers[i]))
+            .collect();
+
+        // Reuse the normal frame allocator so nested calls start above the callee.
+        self.shrink_registers(base);
+        self.grow_registers(usize::from(cell_regs).max(16));
+        self.registers[base..base + captures.len()].clone_from_slice(captures);
+        let mut args = args.into_iter();
+        for param in &params[..fixed] {
+            let Some(value) = args.next() else { break };
+            self.registers[base + param.register as usize] = value;
+        }
+        if let Some(param) = params.get(fixed) {
+            self.registers[base + param.register as usize] = Value::new_list(args.collect());
+        }
+        Ok(())
+    }
+
     /// Dispatch a TAILCALL instruction: reuse current frame.
     fn dispatch_tailcall(&mut self, base: usize, a: usize, nargs: usize) -> Result<(), VmError> {
         let callee = self.registers[base + a].clone();
@@ -3474,7 +3519,7 @@ impl VM {
                     let params: Vec<LirParam> = callee_cell.params.clone();
                     let cell_regs = callee_cell.registers;
                     let _ = module;
-                    self.copy_args_to_params(&params, base, base + a + 1, nargs, 0, cell_regs)?;
+                    self.setup_tailcall_frame(base, a, nargs, &params, &[], cell_regs)?;
                     if let Some(frame_idx) = self.frames.len().checked_sub(1) {
                         self.cleanup_frame_effects(frame_idx);
                     }
@@ -3488,19 +3533,13 @@ impl VM {
                     self.registers[base + a] = result;
                 }
             }
-            Value::Closure(ref cv) => {
-                let cv = cv.clone();
+            Value::Closure(cv) => {
                 let module = self.module.as_ref().ok_or(VmError::NoModule)?;
                 let callee_cell = &module.cells[cv.cell_idx];
                 let params: Vec<LirParam> = callee_cell.params.clone();
                 let cell_regs = callee_cell.registers;
                 let _ = module;
-                for (i, cap) in cv.captures.iter().enumerate() {
-                    self.check_register(i, cell_regs)?;
-                    self.registers[base + i] = cap.clone();
-                }
-                let cap_count = cv.captures.len();
-                self.copy_args_to_params(&params, base, base + a + 1, nargs, cap_count, cell_regs)?;
+                self.setup_tailcall_frame(base, a, nargs, &params, &cv.captures, cell_regs)?;
                 if let Some(frame_idx) = self.frames.len().checked_sub(1) {
                     self.cleanup_frame_effects(frame_idx);
                 }
@@ -8969,5 +9008,165 @@ end
                 .expect_err(label)
                 .message_contains("out of bounds"));
         }
+    }
+
+    #[test]
+    fn test_tailcall_inside_and_after_sync_eval() {
+        let result = run_main(
+            r#"
+eval Runner
+end
+cell helper(x: Int) -> Int
+  return x + 1
+end
+cell step(x: Int) -> Int
+  return helper(x)
+end
+cell main() -> Int
+  let r = Runner.run("step", 2)
+  let s = Runner.run("step", r)
+  return helper(s)
+end
+"#,
+        );
+        assert_eq!(result, Value::Int(5));
+    }
+
+    #[test]
+    fn test_tailcall_playground_records_preset_grows_registers() {
+        // Exact Playground sidebar `Records` preset: `main` (17 regs) tail-calls
+        // `distance` (19 regs), which previously panicked with index out of bounds.
+        let result = run_main(
+            r#"
+record Point
+  x: Float
+  y: Float
+end
+
+cell distance(p1: Point, p2: Point) -> Float
+  let dx = p2.x - p1.x
+  let dy = p2.y - p1.y
+  return (dx * dx + dy * dy) ** 0.5
+end
+
+cell main() -> Float
+  let a = Point(x: 0.0, y: 0.0)
+  let b = Point(x: 3.0, y: 4.0)
+  return distance(a, b)
+end
+"#,
+        );
+        assert_eq!(result, Value::Float(5.0));
+    }
+
+    #[test]
+    fn test_tailcall_grows_registers_and_updates_watermark_for_nested_calls() {
+        // A nested call must start above the enlarged frame, even after warmup.
+        let result = run_main(
+            r#"
+record Point
+  x: Float
+  y: Float
+end
+
+cell warmup() -> Float
+  let a = Point(x: 1.0, y: 2.0)
+  let b = Point(x: 3.0, y: 4.0)
+  let c = Point(x: 5.0, y: 6.0)
+  return a.x + b.x + c.x + a.y + b.y + c.y
+end
+
+cell leaf(v: Float) -> Float
+  return v + 1.0
+end
+
+cell big_callee(p1: Point, p2: Point) -> Float
+  let dx = p2.x - p1.x
+  let dy = p2.y - p1.y
+  let sq = dx * dx + dy * dy
+  let extra = leaf(0.0)
+  return sq ** 0.5 + extra
+end
+
+cell mid() -> Float
+  let a = Point(x: 0.0, y: 0.0)
+  let b = Point(x: 3.0, y: 4.0)
+  return big_callee(a, b)
+end
+
+cell main() -> Float
+  let _ = warmup()
+  let bias = 10.0
+  let d = mid()
+  return bias + d
+end
+"#,
+        );
+        assert_eq!(result, Value::Float(16.0));
+    }
+
+    #[test]
+    fn test_tailcall_closure_grows_registers_and_preserves_aliased_args() {
+        // Capture 1 overwrites the argument slot at r1 unless we save it first.
+        let param = |name: &str, ty: &str, register| LirParam {
+            name: name.into(),
+            ty: ty.into(),
+            register,
+            variadic: false,
+        };
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![
+                LirCell {
+                    name: "callee".into(),
+                    params: vec![
+                        param("cap0", "Int", 0),
+                        param("cap1", "Int", 1),
+                        param("x", "Int", 2),
+                    ],
+                    returns: Some("Int".into()),
+                    registers: 24,
+                    constants: vec![Constant::Int(1000)],
+                    instructions: vec![
+                        Instruction::abx(OpCode::LoadK, 22, 0),
+                        Instruction::abc(OpCode::Add, 23, 0, 1),
+                        Instruction::abc(OpCode::Add, 23, 23, 2),
+                        Instruction::abc(OpCode::Add, 23, 23, 22),
+                        Instruction::abc(OpCode::Return, 23, 1, 0),
+                    ],
+                    effect_handler_metas: vec![],
+                },
+                LirCell {
+                    name: "caller".into(),
+                    params: vec![param("f", "Any", 0), param("x", "Int", 1)],
+                    returns: Some("Int".into()),
+                    registers: 4,
+                    constants: vec![],
+                    instructions: vec![Instruction::abc(OpCode::TailCall, 0, 1, 0)],
+                    effect_handler_metas: vec![],
+                },
+            ],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+
+        let mut vm = VM::new();
+        vm.load(module);
+        let closure = Value::Closure(ClosureValue {
+            cell_idx: 0,
+            captures: vec![Value::Int(10), Value::Int(20)],
+        });
+        let result = vm
+            .execute("caller", vec![closure, Value::Int(5)])
+            .expect("closure tailcall should succeed");
+        assert_eq!(result, Value::Int(1035));
     }
 }

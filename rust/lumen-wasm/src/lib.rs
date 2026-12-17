@@ -2690,4 +2690,84 @@ end
             "<unknown>(<unknown>(x: 1))"
         );
     }
+
+    #[test]
+    fn test_run_snippet_playground_records_presets() {
+        // Surface A: Playground sidebar `Records` preset (`main` tail-calls `distance`
+        // which requires more registers than `main`).
+        let sidebar_records = r#"```lumen
+record Point
+  x: Float
+  y: Float
+end
+
+cell distance(p1: Point, p2: Point) -> Float
+  let dx = p2.x - p1.x
+  let dy = p2.y - p1.y
+  return (dx * dx + dy * dy) ** 0.5
+end
+
+cell main() -> Float
+  let a = Point(x: 0.0, y: 0.0)
+  let b = Point(x: 3.0, y: 4.0)
+  return distance(a, b)
+end
+```"#;
+        let check_a = check(sidebar_records);
+        assert!(
+            check_a.is_ok(),
+            "sidebar records check failed: {}",
+            check_a.to_json()
+        );
+        let run_a = run_snippet(sidebar_records, Some("main".to_string()));
+        assert!(
+            run_a.is_ok(),
+            "sidebar records run_snippet failed: {}",
+            run_a.to_json()
+        );
+        let j_a: serde_json::Value = serde_json::from_str(&run_a.to_json()).unwrap();
+        assert_eq!(j_a["ok"], "5.0");
+        assert_eq!(j_a["value"], "5.0");
+        assert_eq!(j_a["entry"], "main");
+
+        // Surface B: Docs `Records with Constraints` preset (`docs/playground.md`).
+        let docs_records = r#"```lumen
+record Product
+  name: String where length(name) > 0
+  price: Float where price >= 0.0
+end
+
+cell total(products: list[Product]) -> Float
+  let mut sum = 0.0
+  for p in products
+    sum += p.price
+  end
+  return sum
+end
+
+cell main() -> Float
+  let items = [
+    Product(name: "Apple", price: 1.50),
+    Product(name: "Banana", price: 0.75)
+  ]
+  return total(items)
+end
+```"#;
+        let check_b = check(docs_records);
+        assert!(
+            check_b.is_ok(),
+            "docs records check failed: {}",
+            check_b.to_json()
+        );
+        let run_b = run_snippet(docs_records, Some("main".to_string()));
+        assert!(
+            run_b.is_ok(),
+            "docs records run_snippet failed: {}",
+            run_b.to_json()
+        );
+        let j_b: serde_json::Value = serde_json::from_str(&run_b.to_json()).unwrap();
+        assert_eq!(j_b["ok"], "2.25");
+        assert_eq!(j_b["value"], "2.25");
+        assert_eq!(j_b["entry"], "main");
+    }
 }

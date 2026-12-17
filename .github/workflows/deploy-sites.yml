@@ -24,6 +24,11 @@ concurrency:
 
 jobs:
   configured:
+    # The upload always targets production, including manual dispatch.
+    if: &production >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.workflow_sha == github.sha &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment:
       name: workers-deploy
@@ -110,6 +115,7 @@ jobs:
           include-hidden-files: true
 
   docs:
+    if: *production
     name: Docs -> lumen-lang.com
     needs: build-docs
     runs-on: ubuntu-latest
@@ -156,6 +162,7 @@ jobs:
           "$GITHUB_WORKSPACE/node_modules/.bin/wrangler" pages deploy "$GITHUB_WORKSPACE/$SITE_ROOT" --project-name "$SITE_PROJECT" --branch main
 
   wares:
+    if: *production
     name: Wares UI -> wares.lumen-lang.com
     needs: build-wares
     runs-on: ubuntu-latest

@@ -224,15 +224,24 @@ fn format_value_resolved(value: &Value, strings: &StringTable, quoted: bool) -> 
             }
         }
         Value::Union(u) => {
-            let tag = strings.resolve(u.tag).unwrap_or("<unknown>");
-            if matches!(*u.payload, Value::Null) {
-                tag.to_string()
-            } else {
-                format!(
+            let resolved_tag = strings.resolve(u.tag);
+            let tag = resolved_tag.unwrap_or("<unknown>");
+            match u.payload.as_ref() {
+                Value::Null => tag.to_string(),
+                // Named-field enum variants lower to `Value::Union` wrapping a synthetic
+                // `Value::Record` whose `type_name` equals the variant tag; format the inner
+                // record directly to avoid double-wrapping (e.g., `Circle(Circle(radius: 5.0))`).
+                // Matches `Value::as_string_resolved`: a positional enum variant whose tag matches
+                // a wrapped record's `type_name` shares this runtime representation until
+                // variant-kind metadata is tracked in LIR/VM.
+                Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                    format_value_resolved(&u.payload, strings, true)
+                }
+                payload => format!(
                     "{}({})",
                     tag,
-                    format_value_resolved(&u.payload, strings, true)
-                )
+                    format_value_resolved(payload, strings, true)
+                ),
             }
         }
         _ => value.display_pretty(),
@@ -1704,6 +1713,680 @@ mod tests {
     }
 
     #[test]
+    fn wasm_parity_algebraic_effects_two_op_with_and_without_outer() {
+        let with_outer = r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  let mut log = ""
+  let v = handle
+    handle
+      let s = perform IO.read()
+      perform IO.write("out:" + s)
+      s
+    with
+      IO.read() => resume("hello")
+    end
+  with
+    IO.write(msg) =>
+      log = msg
+      resume(null)
+  end
+  return v + "|" + log
+end
+```
+"#;
+        let chk = check(with_outer);
+        assert!(chk.is_ok(), "check failed: {}", chk.to_json());
+        let res = run(with_outer, None);
+        assert!(res.is_ok(), "run failed: {}", res.to_json());
+        assert!(
+            res.to_json().contains("hello|out:hello"),
+            "unexpected run output: {}",
+            res.to_json()
+        );
+
+        let partial_strict_err = r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  return handle
+    let s = perform IO.read()
+    perform IO.write(s)
+    s
+  with
+    IO.read() => resume("hello")
+  end
+end
+```
+"#;
+        let chk = check(partial_strict_err);
+        assert!(chk.is_err(), "partial handler must fail check");
+        assert!(
+            chk.to_json().contains("IO.write"),
+            "expected IO.write in diagnostic: {}",
+            chk.to_json()
+        );
+
+        let partial_runtime_err = r#"```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {IO}
+  return handle
+    let s = perform IO.read()
+    perform IO.write(s)
+    s
+  with
+    IO.read() => resume("hello")
+  end
+end
+```
+"#;
+        let res = run(partial_runtime_err, None);
+        assert!(res.is_err(), "escaping IO.write must fail at runtime");
+        assert!(
+            res.to_json().contains("unhandled effect: IO.write"),
+            "unexpected runtime error: {}",
+            res.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_wrong_abort_resume_arity_signature_and_where_constraint() {
+        let compile_fail_cases: &[(&str, &str, &str)] = &[
+            (
+                "wrong_abort",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 42\n  end\nend\n",
+                "expected String, got Int",
+            ),
+            (
+                "wrong_resume",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(42)\n  end\nend\n",
+                "expected String, got Int",
+            ),
+            (
+                "perform_arity",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "clause_signature",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a: String, b: Int) => resume(b)\n  end\nend\n",
+                "expected Int, got String",
+            ),
+            (
+                "stray_resume",
+                "cell main() -> Int\n  resume(99)\n  return 0\nend\n",
+                "outside of effect handler",
+            ),
+            (
+                "where_method_constraint",
+                "record User\n  email: String where email.contains(\"@\")\nend\ncell main() -> String\n  return User(email: \"a@b.com\").email\nend\n",
+                "unsupported call target in constraint",
+            ),
+            (
+                "annotated_lambda_resume",
+                "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  let f = handle\n    let s = perform Ask.get()\n    fn() -> String => s\n  with\n    Ask.get() =>\n      let g = fn() -> String => resume(\"x\")\n      g\n  end\n  return f()\nend\n",
+                "outside of effect handler",
+            ),
+            (
+                "nontail_resume",
+                "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 1 + resume(5)\n  end\nend\n",
+                "non-tail resume(...)",
+            ),
+            (
+                "duplicate_clause",
+                "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(1)\n    Ask.get() => resume(2)\n  end\nend\n",
+                "duplicate handler clause",
+            ),
+            (
+                "wrong_casing",
+                "effect IO\n  cell read() -> String\nend\ncell main() -> String\n  return handle\n    perform IO.read()\n  with\n    io.read() => resume(\"x\")\n  end\nend\n",
+                "expected effect 'IO', got effect 'io'",
+            ),
+            (
+                "unknown_op",
+                "effect IO\n  cell read() -> String\nend\ncell main() -> String\n  return handle\n    perform IO.nope()\n  with\n    IO.read() => resume(\"x\")\n  end\nend\n",
+                "IO.nope",
+            ),
+            (
+                "perform_too_many_args",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2, 3)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "clause_too_few_params",
+                "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a) => resume(a)\n  end\nend\n",
+                "arguments",
+            ),
+            (
+                "local_record_where_arity",
+                "cell main() -> String\n  record Bad\n    name: String where contains(name)\n  end\n  return Bad(name: \"hi\").name\nend\n",
+                "expects 2 argument(s), got 1",
+            ),
+            (
+                "malformed_effect_syntax",
+                "cell main() -> Int\n  return perform E.\nend\n",
+                "expecting",
+            ),
+        ];
+
+        for (label, src, expected) in compile_fail_cases {
+            let chk = check(src);
+            assert!(chk.is_err(), "{label}: check should fail");
+            assert!(
+                chk.to_json().contains(expected),
+                "{label}: expected {expected:?} in check error, got: {}",
+                chk.to_json()
+            );
+            let res = run(src, None);
+            assert!(res.is_err(), "{label}: run should fail");
+            assert!(
+                res.to_json().contains(expected),
+                "{label}: expected {expected:?} in run error, got: {}",
+                res.to_json()
+            );
+        }
+
+        // Runtime VM arity guard (too few and too many) + HOF boundary + positive hardening parity.
+        let runtime_arity_few = r#"cell main() -> Int
+  return handle
+    perform Ghost.ping()
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#;
+        let res = run(runtime_arity_few, None);
+        assert!(res.is_err(), "undeclared effect too-few arity must fail");
+        assert!(
+            res.to_json().contains("effect arity mismatch"),
+            "unexpected error: {}",
+            res.to_json()
+        );
+
+        let runtime_arity_many = r#"cell main() -> Int
+  return handle
+    perform Ghost.ping(1, 2)
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#;
+        let res_many = run(runtime_arity_many, None);
+        assert!(res_many.is_err(), "undeclared effect too-many arity must fail");
+        assert!(
+            res_many.to_json().contains("effect arity mismatch"),
+            "unexpected error: {}",
+            res_many.to_json()
+        );
+
+        let hof_boundary = r#"effect Abort
+  cell fail(v: Int) -> Int
+end
+cell main() -> list[Int]
+  return handle
+    map([1, 2, 3], fn(x: Int) => if x == 2 then perform Abort.fail(99) else x * 2)
+  with
+    Abort.fail(v) => [v]
+  end
+end
+"#;
+        let res_hof = run(hof_boundary, None);
+        assert!(res_hof.is_err(), "HOF boundary perform must fail cleanly");
+        assert!(
+            res_hof
+                .to_json()
+                .contains("cannot perform effect 'Abort.fail' across native higher-order builtin boundary"),
+            "unexpected error: {}",
+            res_hof.to_json()
+        );
+
+        // Positive runtime parity: B1 live temps, B2 tail call, B4 closure handle, M4 State.set, L3 contains().
+        let hardening_ok = r#"effect State
+  cell get() -> Int
+  cell set(v: Int) -> Null
+end
+record User
+  email: String where contains(email, "@")
+end
+cell read_state() -> Int / {State}
+  return perform State.get()
+end
+cell main() -> String
+  let mut s = 0
+  let v = handle
+    perform State.set(42)
+    100 + read_state()
+  with
+    State.get() =>
+      1 + 1
+      resume(s)
+    State.set(x) =>
+      s = x
+      resume(null)
+  end
+  let u = User(email: "a@b.com")
+  let f = fn() =>
+    handle
+      perform State.get()
+    with
+      State.get() => resume(v)
+    end
+  return "{f()}:{u.email}"
+end
+"#;
+        let res_ok = run(hardening_ok, None);
+        assert!(res_ok.is_ok(), "hardening parity should pass: {}", res_ok.to_json());
+        assert!(
+            res_ok.to_json().contains("142:a@b.com"),
+            "unexpected output: {}",
+            res_ok.to_json()
+        );
+
+        let where_violated = r#"record User
+  email: String where contains(email, "@")
+end
+cell main() -> String
+  return User(email: "invalid").email
+end
+"#;
+        let res_viol = run(where_violated, None);
+        assert!(res_viol.is_err(), "violated contains() must halt at runtime");
+        assert!(
+            res_viol.to_json().contains("Constraint failed for field 'email'"),
+            "unexpected error: {}",
+            res_viol.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_markdown_non_lumen_fence_isolation() {
+        let isolated = r#"# Doc
+
+```python
+@deterministic true
+def f():
+    pass
+```
+
+````markdown
+```lumen
+cell broken() -> Int
+  return "ignored"
+end
+```
+````
+
+~~~yaml
+@strict true
+~~~
+
+```lumen
+cell main() -> String
+  let id = uuid()
+  return "ok:{length(id) > 0}"
+end
+```
+"#;
+        let chk = check(isolated);
+        assert!(
+            chk.is_ok(),
+            "non-lumen fences must not leak directives or nested blocks: {}",
+            chk.to_json()
+        );
+        let res = run(isolated, None);
+        assert!(res.is_ok(), "isolated markdown doc must run: {}", res.to_json());
+        assert!(
+            res.to_json().contains("ok:true"),
+            "unexpected output: {}",
+            res.to_json()
+        );
+
+        let pub_decls = r#"pub const ANSWER: Int = 42
+pub effect Logger
+  cell log(msg: String) -> String
+end
+pub trait Showable
+  cell show(self) -> String
+end
+cell main() -> String
+  let logged = handle
+    perform Logger.log("ok")
+  with
+    Logger.log(m) => resume(m)
+  end
+  return "{ANSWER}:{logged}"
+end
+"#;
+        let pub_res = run(pub_decls, None);
+        assert!(
+            pub_res.is_ok() && pub_res.to_json().contains("42:ok"),
+            "pub const/effect/trait must run cleanly in WASM: {}",
+            pub_res.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_union_typed_match_and_bytes_literals() {
+        let valid = r#"enum Color
+  Red
+  Blue
+end
+cell describe(v: Int | String | Color | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "i:{n}"
+    s: String -> return "s:{s}"
+    c: Color -> return "c:{c is Color}"
+    b: Bytes -> return "b:{length(b)}:{b[0]}:{b == b"4869"}"
+  end
+end
+cell main() -> String
+  return describe(null) + "|" + describe(7) + "|" + describe("x") + "|" + describe(Red) + "|" + describe(b"4869")
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L1+L4 valid program must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("null|i:7|s:x|c:true|b:2:72:true"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let disjoint = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
+        let chk = check(disjoint);
+        assert!(chk.is_err(), "impossible union match arm must fail check in WASM");
+        assert!(
+            chk.to_json().contains("Bool"),
+            "unexpected WASM diagnostic: {}",
+            chk.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_named_enum_variant_payloads() {
+        let valid = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+enum Either
+  Left(Int)
+  Right(String)
+end
+effect Ask
+  cell get() -> Int
+end
+cell sum_dot(list: Node) -> Int
+  match list
+    Cons -> return list.value + sum_dot(list.next)
+    Nil -> return 0
+  end
+end
+cell sum_named(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum_named(rest)
+    Node.Nil -> return 0
+  end
+end
+cell sum_pair(list: Node) -> Int
+  match list
+    Cons(pair) ->
+      let (v, rest) = pair
+      return v + sum_pair(rest)
+    Nil -> return 0
+  end
+end
+cell run_when(abort_now: Bool) -> Int
+  return handle
+    perform Ask.get() + 10
+  with
+    Ask.get() =>
+      when
+        abort_now -> 99
+        _ -> resume(5)
+      end
+  end
+end
+cell main() -> String
+  let n = 10
+  let xs = Cons(n, Cons(32, Nil))
+  let e = Left(n)
+  let ev = match e
+    Left(v) -> v
+    Right(_) -> 0
+  end
+  return "{sum_dot(xs)}:{sum_named(xs)}:{sum_pair(xs)}:{ev}:{run_when(true)}:{run_when(false)}"
+end
+"#;
+        let res = run(valid, None);
+        assert!(res.is_ok(), "L2+when must run in WASM: {}", res.to_json());
+        assert!(
+            res.to_json().contains("42:42:42:10:99:15"),
+            "unexpected WASM output: {}",
+            res.to_json()
+        );
+
+        let bad_type = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
+        let chk_type = check(bad_type);
+        assert!(chk_type.is_err(), "wrong field type must fail check in WASM");
+        assert!(
+            chk_type.to_json().contains("expected Int, got String"),
+            "unexpected WASM diagnostic: {}",
+            chk_type.to_json()
+        );
+
+        let bad_field = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(nope: 1)\nend\n";
+        let chk_field = check(bad_field);
+        assert!(chk_field.is_err(), "unknown enum field must fail check in WASM");
+        assert!(
+            chk_field.to_json().contains("nope"),
+            "unexpected WASM diagnostic: {}",
+            chk_field.to_json()
+        );
+    }
+
+    #[test]
+    fn wasm_parity_lexical_block_scoping_preserves_outer_bindings_and_mutations() {
+        let valid = r#"cell check_if_and_loops() -> String
+  let x = 10
+  if false
+    let x = 99
+  end
+
+  let y = 1
+  if true
+    let y = "s"
+    print(y)
+  end
+  let y_after = y + 1
+
+  let mut wsum = 0
+  let mut wi = 0
+  while wi < 3
+    wsum = wsum + x
+    let x = 99
+    wi = wi + 1
+  end
+  let w_res = wsum + x
+
+  let xs = [1, 2, 3]
+  let mut fsum = 0
+  for xs in xs
+    fsum = fsum + xs
+  end
+  let f_res = len(xs) * 10 + fsum
+
+  let mut lsum = 0
+  let mut li = 0
+  loop
+    if li >= 3
+      break
+    end
+    li = li + 1
+    if li == 2
+      let x = 77
+      continue
+    end
+    lsum = lsum + x
+    let x = 99
+  end
+  let l_res = lsum + x
+
+  return "{x}|{y_after}|{w_res}|{f_res}|{l_res}"
+end
+
+cell check_mut_comp_and_closures() -> String
+  let x = 10
+  let mut m = 10
+  if true
+    m = 25
+  end
+  if true
+    let mut m = 99
+    m = 100
+  end
+
+  let mut cx = 100
+  let doubled = [cx * 2 for cx in [1, 2, 3]]
+  cx = cx + 5
+  let comp_sum = doubled[0] + doubled[1] + doubled[2]
+
+  let f_outer = fn() -> Int => x
+  if true
+    let x = 99
+    let _inner = x
+  end
+  let c_outer = f_outer() * 100 + x
+
+  let mut f_inner = fn() -> Int => 0
+  if true
+    let x = 99
+    f_inner = fn() -> Int => x
+  end
+  let c_inner = f_inner() * 100 + x
+
+  return "{m}|{comp_sum}:{cx}|{c_outer}|{c_inner}"
+end
+
+cell main() -> String
+  return "{check_if_and_loops()}|{check_mut_comp_and_closures()}"
+end
+"#;
+
+        let chk = check(valid);
+        assert!(
+            chk.is_ok(),
+            "valid lexical block-scoping program must pass check in WASM: {}",
+            chk.to_json()
+        );
+
+        let res = run(valid, None);
+        assert!(
+            res.is_ok(),
+            "valid lexical block-scoping program must run in WASM: {}",
+            res.to_json()
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&res.to_json()).expect("valid WASM run JSON");
+        assert_eq!(
+            parsed["ok"].as_str(),
+            Some("s\n10|2|40|36|30|25|12:105|1010|9910"),
+            "unexpected WASM ok output: {}",
+            res.to_json()
+        );
+        assert_eq!(
+            parsed["stdout"],
+            serde_json::json!(["s"]),
+            "unexpected WASM stdout: {}",
+            res.to_json()
+        );
+        assert_eq!(
+            parsed["value"].as_str(),
+            Some("10|2|40|36|30|25|12:105|1010|9910"),
+            "unexpected WASM return value: {}",
+            res.to_json()
+        );
+
+        let inner_escape = r"cell main() -> Int
+  if true
+    let only_inner = 1
+  end
+  return only_inner
+end
+";
+        let chk_escape = check(inner_escape);
+        assert!(
+            chk_escape.is_err(),
+            "block-local binding escape must fail check in WASM"
+        );
+        let escape_json = chk_escape.to_json();
+        assert!(
+            escape_json.to_lowercase().contains("undefined variable")
+                && escape_json.contains("only_inner"),
+            "unexpected WASM escape diagnostic: {escape_json}"
+        );
+        assert!(
+            run(inner_escape, None).is_err(),
+            "block-local binding escape must fail run in WASM"
+        );
+
+        let immut_outer = r"cell main() -> Int
+  let x = 10
+  if true
+    x = 20
+  end
+  return x
+end
+";
+        let chk_immut_outer = check(immut_outer);
+        assert!(
+            chk_immut_outer.is_err(),
+            "assigning immutable outer binding in block must fail check in WASM"
+        );
+        let immut_outer_json = chk_immut_outer.to_json();
+        assert!(
+            immut_outer_json.to_lowercase().contains("immutable"),
+            "unexpected WASM immutable-outer diagnostic: {immut_outer_json}"
+        );
+
+        let immut_inner_shadow = r"cell main() -> Int
+  let mut x = 10
+  if true
+    let x = 99
+    x = 100
+  end
+  return x
+end
+";
+        let chk_immut_inner = check(immut_inner_shadow);
+        assert!(
+            chk_immut_inner.is_err(),
+            "assigning immutable inner shadow of outer let mut must fail check in WASM"
+        );
+        let immut_inner_json = chk_immut_inner.to_json();
+        assert!(
+            immut_inner_json.to_lowercase().contains("immutable"),
+            "unexpected WASM immutable-inner diagnostic: {immut_inner_json}"
+        );
+    }
+
+    #[test]
     fn test_host_clock_builtins_match_target_capabilities() {
         let ts_src = "```lumen\ncell main() -> Float\n  return timestamp()\nend\n```";
         let hr_src = "```lumen\ncell main() -> Int\n  return hrtime()\nend\n```";
@@ -1757,6 +2440,311 @@ mod tests {
             assert!(ts_res.to_json().contains("host clock"));
             assert!(hr_res.is_err());
             assert!(hr_res.to_json().contains("host clock"));
+        }
+    }
+
+    #[test]
+    fn test_run_formats_named_enum_variants_without_double_wrapping() {
+        let single_field = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> Shape
+  return Circle(radius: 5.0)
+end
+"#;
+        let res_single = run(single_field, None);
+        assert!(
+            res_single.is_ok(),
+            "single-field named enum failed: {}",
+            res_single.to_json()
+        );
+        let j_single: serde_json::Value = serde_json::from_str(&res_single.to_json()).unwrap();
+        assert_eq!(j_single["value"], "Circle(radius: 5.0)");
+        assert_eq!(j_single["ok"], "Circle(radius: 5.0)");
+        assert_ne!(j_single["value"], "Circle(Circle(radius: 5.0))");
+
+        let single_snippet = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell example() -> Shape
+  return Circle(radius: 5.0)
+end
+"#;
+        let res_snippet = run_snippet(single_snippet, None);
+        assert!(
+            res_snippet.is_ok(),
+            "run_snippet named enum failed: {}",
+            res_snippet.to_json()
+        );
+        let j_snippet: serde_json::Value = serde_json::from_str(&res_snippet.to_json()).unwrap();
+        assert_eq!(j_snippet["value"], "Circle(radius: 5.0)");
+        assert_eq!(j_snippet["ok"], "Circle(radius: 5.0)");
+        assert_eq!(j_snippet["entry"], "example");
+
+        let multi_field = r#"enum Event
+  Msg(code: Int, text: String)
+end
+
+cell main() -> Event
+  return Msg(code: 200, text: "hi")
+end
+"#;
+        let res_multi = run(multi_field, None);
+        assert!(
+            res_multi.is_ok(),
+            "multi-field named enum failed: {}",
+            res_multi.to_json()
+        );
+        let j_multi: serde_json::Value = serde_json::from_str(&res_multi.to_json()).unwrap();
+        assert_eq!(j_multi["value"], "Msg(code: 200, text: \"hi\")");
+        assert_eq!(j_multi["ok"], "Msg(code: 200, text: \"hi\")");
+
+        let recursive = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell main() -> Node
+  return Cons(value: 1, next: Cons(value: 2, next: Nil))
+end
+"#;
+        let res_rec = run(recursive, None);
+        assert!(
+            res_rec.is_ok(),
+            "recursive named enum failed: {}",
+            res_rec.to_json()
+        );
+        let j_rec: serde_json::Value = serde_json::from_str(&res_rec.to_json()).unwrap();
+        assert_eq!(
+            j_rec["value"],
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+        assert_eq!(
+            j_rec["ok"],
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+
+        let list_container = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> list[Shape]
+  return [Circle(radius: 5.0), Point]
+end
+"#;
+        let res_list = run(list_container, None);
+        assert!(
+            res_list.is_ok(),
+            "list container named enum failed: {}",
+            res_list.to_json()
+        );
+        let j_list: serde_json::Value = serde_json::from_str(&res_list.to_json()).unwrap();
+        assert_eq!(j_list["value"], "[Circle(radius: 5.0), Point]");
+        assert_eq!(j_list["ok"], "[Circle(radius: 5.0), Point]");
+
+        let tuple_container = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> tuple[Shape, Shape]
+  return (Circle(radius: 5.0), Point)
+end
+"#;
+        let res_tuple = run(tuple_container, None);
+        assert!(
+            res_tuple.is_ok(),
+            "tuple container named enum failed: {}",
+            res_tuple.to_json()
+        );
+        let j_tuple: serde_json::Value = serde_json::from_str(&res_tuple.to_json()).unwrap();
+        assert_eq!(j_tuple["value"], "(Circle(radius: 5.0), Point)");
+        assert_eq!(j_tuple["ok"], "(Circle(radius: 5.0), Point)");
+    }
+
+    #[test]
+    fn test_run_preserves_positional_record_enum_and_neighboring_controls() {
+        let positional_record = r#"record Pt
+  x: Int
+  y: Int
+end
+
+enum Holder
+  Wrap(Pt)
+end
+
+cell main() -> Holder
+  return Wrap(Pt(x: 1, y: 2))
+end
+"#;
+        let res_wrap = run(positional_record, None);
+        assert!(
+            res_wrap.is_ok(),
+            "positional record enum failed: {}",
+            res_wrap.to_json()
+        );
+        let j_wrap: serde_json::Value = serde_json::from_str(&res_wrap.to_json()).unwrap();
+        assert_eq!(j_wrap["value"], "Wrap(Pt(x: 1, y: 2))");
+        assert_eq!(j_wrap["ok"], "Wrap(Pt(x: 1, y: 2))");
+
+        let bare_record = r#"record Pt
+  x: Int
+  y: Int
+end
+
+cell main() -> Pt
+  return Pt(x: 1, y: 2)
+end
+"#;
+        let res_rec = run(bare_record, None);
+        assert!(
+            res_rec.is_ok(),
+            "bare record return failed: {}",
+            res_rec.to_json()
+        );
+        let j_rec: serde_json::Value = serde_json::from_str(&res_rec.to_json()).unwrap();
+        assert_eq!(j_rec["value"], "Pt(x: 1, y: 2)");
+        assert_eq!(j_rec["ok"], "Pt(x: 1, y: 2)");
+
+        let unit_variant = r#"enum Shape
+  Circle(radius: Float)
+  Point
+end
+
+cell main() -> Shape
+  return Point
+end
+"#;
+        let res_unit = run(unit_variant, None);
+        assert!(
+            res_unit.is_ok(),
+            "unit enum variant failed: {}",
+            res_unit.to_json()
+        );
+        let j_unit: serde_json::Value = serde_json::from_str(&res_unit.to_json()).unwrap();
+        assert_eq!(j_unit["value"], "Point");
+        assert_eq!(j_unit["ok"], "Point");
+
+        let scalar_variant = r#"enum Switch
+  On(Int)
+  Off
+end
+
+cell main() -> Switch
+  return On(7)
+end
+"#;
+        let res_scalar = run(scalar_variant, None);
+        assert!(
+            res_scalar.is_ok(),
+            "scalar positional enum variant failed: {}",
+            res_scalar.to_json()
+        );
+        let j_scalar: serde_json::Value = serde_json::from_str(&res_scalar.to_json()).unwrap();
+        assert_eq!(j_scalar["value"], "On(7)");
+        assert_eq!(j_scalar["ok"], "On(7)");
+
+        let union_narrowing = r#"cell main() -> String
+  let x: Int | String = "hi"
+  match x
+    n: Int -> return to_string(n)
+    s: String -> return s
+  end
+end
+"#;
+        let res_union = run(union_narrowing, None);
+        assert!(
+            res_union.is_ok(),
+            "untagged union narrowing failed: {}",
+            res_union.to_json()
+        );
+        let j_union: serde_json::Value = serde_json::from_str(&res_union.to_json()).unwrap();
+        assert_eq!(j_union["value"], "hi");
+        assert_eq!(j_union["ok"], "hi");
+    }
+
+    #[test]
+    fn test_format_value_resolved_unresolved_union_tag_does_not_elide_unknown_record() {
+        let strings = StringTable::new();
+        assert_eq!(strings.resolve(9999), None);
+
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("x".to_string(), Value::Int(1));
+        let rec = Value::Record(std::sync::Arc::new(
+            lumen_runtime::vm::values::RecordValue {
+                type_name: "<unknown>".to_string(),
+                fields,
+            },
+        ));
+        let u = Value::Union(lumen_runtime::vm::values::UnionValue {
+            tag: 9999,
+            payload: std::sync::Arc::new(rec),
+        });
+        assert_eq!(
+            format_value_resolved(&u, &strings, false),
+            "<unknown>(<unknown>(x: 1))"
+        );
+    }
+
+    #[test]
+    fn test_run_snippet_playground_records_presets() {
+        // Surface A: Playground sidebar `Records` preset (`main` tail-calls `distance`
+        // which requires more registers than `main`).
+        let sidebar_records = r#"```lumen
+record Point
+  x: Float
+  y: Float
+end
+
+cell distance(p1: Point, p2: Point) -> Float
+  let dx = p2.x - p1.x
+  let dy = p2.y - p1.y
+  return (dx * dx + dy * dy) ** 0.5
+end
+
+cell main() -> Float
+  let a = Point(x: 0.0, y: 0.0)
+  let b = Point(x: 3.0, y: 4.0)
+  return distance(a, b)
+end
+```"#;
+        // Surface B: Docs `Records with Constraints` preset (`docs/playground.md`).
+        let docs_records = r#"```lumen
+record Product
+  name: String where length(name) > 0
+  price: Float where price >= 0.0
+end
+
+cell total(products: list[Product]) -> Float
+  let mut sum = 0.0
+  for p in products
+    sum += p.price
+  end
+  return sum
+end
+
+cell main() -> Float
+  let items = [
+    Product(name: "Apple", price: 1.50),
+    Product(name: "Banana", price: 0.75)
+  ]
+  return total(items)
+end
+```"#;
+        for (src, expected) in [(sidebar_records, "5.0"), (docs_records, "2.25")] {
+            let checked = check(src);
+            assert!(checked.is_ok(), "{}", checked.to_json());
+            let result = run_snippet(src, Some("main".into()));
+            assert!(result.is_ok(), "{}", result.to_json());
+            let json: serde_json::Value = serde_json::from_str(&result.to_json()).unwrap();
+            assert_eq!(json["ok"], expected);
+            assert_eq!(json["value"], expected);
+            assert_eq!(json["entry"], "main");
         }
     }
 }

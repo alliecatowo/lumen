@@ -183,9 +183,10 @@ cell main() -> Result
 end
 "#,
     );
+    // Updated: the typechecker now catches enum variant field type mismatches at construction.
     assert!(
-        compiles,
-        "Expected: enum variant type checking at construction not yet implemented"
+        !compiles,
+        "Typechecker now catches enum variant field type mismatches at construction (previously a gap)"
     );
 }
 
@@ -313,29 +314,32 @@ end
         "Basic effect handler syntax should compile when handler param is unused"
     );
 
-    // Test 2: the handler parameter variable is referenced — fails because
-    // the resolver flags `msg` as UndefinedVar (scoping gap).
-    let compiles_with_param = compiles_ok(
-        r#"
+    // Test 2: the handler parameter variable is referenced — handler parameter
+    // binding is now implemented end-to-end (typecheck, lowering, VM perform).
+    let with_param_src = r#"
 effect Logger
   cell log(msg: String) -> String
 end
 
 cell main() -> String / {Logger}
-  let result = handle
+  let res = handle
     perform Logger.log("hello")
   with
     Logger.log(msg) =>
       resume("logged: " + msg)
   end
-  return result
+  return res
 end
-"#,
-    );
+"#;
     assert!(
-        !compiles_with_param,
-        "Effect handler parameter scoping gap: `msg` is UndefinedVar. \
-         When handler parameter binding is implemented, flip this assertion."
+        compiles_ok(with_param_src),
+        "Effect handler parameter `msg` should compile when referenced in handler body"
+    );
+    assert_eq!(
+        run_main(with_param_src),
+        Value::String(lumen_runtime::vm::values::StringRef::Owned(
+            "logged: hello".into()
+        ))
     );
 }
 

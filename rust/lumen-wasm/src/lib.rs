@@ -2193,6 +2193,191 @@ end
     }
 
     #[test]
+    fn wasm_parity_lexical_block_scoping_preserves_outer_bindings_and_mutations() {
+        let valid = r#"cell check_if_and_loops() -> String
+  let x = 10
+  if false
+    let x = 99
+  end
+
+  let y = 1
+  if true
+    let y = "s"
+    print(y)
+  end
+  let y_after = y + 1
+
+  let mut wsum = 0
+  let mut wi = 0
+  while wi < 3
+    wsum = wsum + x
+    let x = 99
+    wi = wi + 1
+  end
+  let w_res = wsum + x
+
+  let xs = [1, 2, 3]
+  let mut fsum = 0
+  for xs in xs
+    fsum = fsum + xs
+  end
+  let f_res = len(xs) * 10 + fsum
+
+  let mut lsum = 0
+  let mut li = 0
+  loop
+    if li >= 3
+      break
+    end
+    li = li + 1
+    if li == 2
+      let x = 77
+      continue
+    end
+    lsum = lsum + x
+    let x = 99
+  end
+  let l_res = lsum + x
+
+  return "{x}|{y_after}|{w_res}|{f_res}|{l_res}"
+end
+
+cell check_mut_comp_and_closures() -> String
+  let x = 10
+  let mut m = 10
+  if true
+    m = 25
+  end
+  if true
+    let mut m = 99
+    m = 100
+  end
+
+  let mut cx = 100
+  let doubled = [cx * 2 for cx in [1, 2, 3]]
+  cx = cx + 5
+  let comp_sum = doubled[0] + doubled[1] + doubled[2]
+
+  let f_outer = fn() -> Int => x
+  if true
+    let x = 99
+    let _inner = x
+  end
+  let c_outer = f_outer() * 100 + x
+
+  let mut f_inner = fn() -> Int => 0
+  if true
+    let x = 99
+    f_inner = fn() -> Int => x
+  end
+  let c_inner = f_inner() * 100 + x
+
+  return "{m}|{comp_sum}:{cx}|{c_outer}|{c_inner}"
+end
+
+cell main() -> String
+  return "{check_if_and_loops()}|{check_mut_comp_and_closures()}"
+end
+"#;
+
+        let chk = check(valid);
+        assert!(
+            chk.is_ok(),
+            "valid lexical block-scoping program must pass check in WASM: {}",
+            chk.to_json()
+        );
+
+        let res = run(valid, None);
+        assert!(
+            res.is_ok(),
+            "valid lexical block-scoping program must run in WASM: {}",
+            res.to_json()
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&res.to_json()).expect("valid WASM run JSON");
+        assert_eq!(
+            parsed["ok"].as_str(),
+            Some("s\n10|2|40|36|30|25|12:105|1010|9910"),
+            "unexpected WASM ok output: {}",
+            res.to_json()
+        );
+        assert_eq!(
+            parsed["stdout"],
+            serde_json::json!(["s"]),
+            "unexpected WASM stdout: {}",
+            res.to_json()
+        );
+        assert_eq!(
+            parsed["value"].as_str(),
+            Some("10|2|40|36|30|25|12:105|1010|9910"),
+            "unexpected WASM return value: {}",
+            res.to_json()
+        );
+
+        let inner_escape = r"cell main() -> Int
+  if true
+    let only_inner = 1
+  end
+  return only_inner
+end
+";
+        let chk_escape = check(inner_escape);
+        assert!(
+            chk_escape.is_err(),
+            "block-local binding escape must fail check in WASM"
+        );
+        let escape_json = chk_escape.to_json();
+        assert!(
+            escape_json.to_lowercase().contains("undefined variable")
+                && escape_json.contains("only_inner"),
+            "unexpected WASM escape diagnostic: {escape_json}"
+        );
+        assert!(
+            run(inner_escape, None).is_err(),
+            "block-local binding escape must fail run in WASM"
+        );
+
+        let immut_outer = r"cell main() -> Int
+  let x = 10
+  if true
+    x = 20
+  end
+  return x
+end
+";
+        let chk_immut_outer = check(immut_outer);
+        assert!(
+            chk_immut_outer.is_err(),
+            "assigning immutable outer binding in block must fail check in WASM"
+        );
+        let immut_outer_json = chk_immut_outer.to_json();
+        assert!(
+            immut_outer_json.to_lowercase().contains("immutable"),
+            "unexpected WASM immutable-outer diagnostic: {immut_outer_json}"
+        );
+
+        let immut_inner_shadow = r"cell main() -> Int
+  let mut x = 10
+  if true
+    let x = 99
+    x = 100
+  end
+  return x
+end
+";
+        let chk_immut_inner = check(immut_inner_shadow);
+        assert!(
+            chk_immut_inner.is_err(),
+            "assigning immutable inner shadow of outer let mut must fail check in WASM"
+        );
+        let immut_inner_json = chk_immut_inner.to_json();
+        assert!(
+            immut_inner_json.to_lowercase().contains("immutable"),
+            "unexpected WASM immutable-inner diagnostic: {immut_inner_json}"
+        );
+    }
+
+    #[test]
     fn test_host_clock_builtins_match_target_capabilities() {
         let ts_src = "```lumen\ncell main() -> Float\n  return timestamp()\nend\n```";
         let hr_src = "```lumen\ncell main() -> Int\n  return hrtime()\nend\n```";

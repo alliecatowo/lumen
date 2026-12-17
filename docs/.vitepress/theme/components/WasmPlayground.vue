@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRouter, withBase } from "vitepress";
+import {
+  computed,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  useId,
+  watch,
+} from "vue";
+import { useData, useRouter, withBase } from "vitepress";
 import {
   checkSnippet,
   ensureLumenWasm,
@@ -25,6 +33,7 @@ import {
 import {
   EditorView,
   highlightActiveLine,
+  highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
   lineNumbers,
@@ -36,14 +45,13 @@ import {
   historyKeymap,
   indentWithTab,
 } from "@codemirror/commands";
-import {
-  bracketMatching,
-  indentOnInput,
-  syntaxHighlighting,
-} from "@codemirror/language";
+import { bracketMatching, indentOnInput } from "@codemirror/language";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { lumenHighlightStyle, lumenLanguage } from "../codemirror-lumen";
+import {
+  getLumenEditorThemeExtensions,
+  lumenLanguage,
+} from "../codemirror-lumen";
 
 type Example = {
   label: string;
@@ -147,7 +155,9 @@ end`,
   },
 };
 
+const { isDark } = useData();
 const router = useRouter();
+const consoleBodyId = `playground-console-body-${useId()}`;
 
 const selectedKey = ref<string | null>("hello");
 const sourceCode = ref(examples.hello.source);
@@ -167,11 +177,15 @@ const originBanner = ref<{ path: string; title: string } | null>(null);
 const editorContainer = ref<HTMLDivElement | null>(null);
 let editorView: EditorView | null = null;
 const languageCompartment = new Compartment();
+const themeCompartment = new Compartment();
+let appliedDarkTheme: boolean | null = null;
+let darkClassObserver: MutationObserver | null = null;
 let inspectTimer: ReturnType<typeof setTimeout> | null = null;
 
 const entryPillText = computed(() => {
   const info = inspectInfo.value;
   if (!info) return "Checking…";
+  if (info.thrown) return "Runtime error";
   if (info.kind === "runnable") {
     if (info.mode === "snippet_harness") return "Snippet";
     const entry = selectedEntry.value ?? info.default_entry ?? "main";
@@ -196,69 +210,31 @@ const entryPillTitle = computed(() => {
   return "";
 });
 
-// Dark theme matching the pink/dark design
-const lumenEditorTheme = EditorView.theme({
-  "&": {
-    backgroundColor: "var(--vp-c-bg)",
-    color: "#e0e0e0",
-    fontSize: "13px",
-    height: "100%",
-  },
-  ".cm-content": {
-    fontFamily: "var(--vp-font-family-mono)",
-    lineHeight: "1.6",
-    padding: "12px 0",
-    caretColor: "#FF4FA3",
-  },
-  "&.cm-focused .cm-cursor": {
-    borderLeftColor: "#FF4FA3",
-  },
-  "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
-    {
-      backgroundColor: "rgba(255, 79, 163, 0.2) !important",
-    },
-  ".cm-activeLine": {
-    backgroundColor: "rgba(255, 79, 163, 0.05)",
-  },
-  ".cm-gutters": {
-    backgroundColor: "var(--vp-c-bg-alt)",
-    color: "var(--vp-c-text-3)",
-    border: "none",
-    borderRight: "1px solid var(--vp-c-divider)",
-  },
-  ".cm-activeLineGutter": {
-    backgroundColor: "rgba(255, 79, 163, 0.08)",
-    color: "#FF4FA3",
-  },
-  ".cm-lineNumbers .cm-gutterElement": {
-    padding: "0 8px 0 12px",
-    minWidth: "32px",
-    fontSize: "12px",
-  },
-  ".cm-matchingBracket": {
-    backgroundColor: "rgba(255, 79, 163, 0.25)",
-    outline: "1px solid rgba(255, 79, 163, 0.4)",
-  },
-  ".cm-searchMatch": {
-    backgroundColor: "rgba(255, 79, 163, 0.2)",
-    outline: "1px solid rgba(255, 79, 163, 0.4)",
-  },
-  ".cm-searchMatch.cm-searchMatch-selected": {
-    backgroundColor: "rgba(255, 79, 163, 0.35)",
-  },
-  "&.cm-focused": {
-    outline: "none",
-  },
-  ".cm-scroller": {
-    overflow: "auto",
-  },
+function readIsDark(): boolean {
+  if (typeof document !== "undefined") {
+    return document.documentElement.classList.contains("dark");
+  }
+  return isDark.value;
+}
+
+function syncEditorTheme(dark: boolean) {
+  if (!editorView || appliedDarkTheme === dark) return;
+  appliedDarkTheme = dark;
+  editorView.dispatch({
+    effects: themeCompartment.reconfigure(getLumenEditorThemeExtensions(dark)),
+  });
+}
+
+watch(isDark, (dark) => {
+  syncEditorTheme(dark);
 });
 
-function createEditorState(doc: string): EditorState {
+function createEditorState(doc: string, dark: boolean): EditorState {
   return EditorState.create({
     doc,
     extensions: [
       lineNumbers(),
+      highlightActiveLineGutter(),
       highlightActiveLine(),
       highlightSpecialChars(),
       history(),
@@ -267,8 +243,7 @@ function createEditorState(doc: string): EditorState {
       closeBrackets(),
       highlightSelectionMatches(),
       languageCompartment.of(lumenLanguage),
-      syntaxHighlighting(lumenHighlightStyle),
-      lumenEditorTheme,
+      themeCompartment.of(getLumenEditorThemeExtensions(dark)),
       keymap.of([
         ...closeBracketsKeymap,
         ...defaultKeymap,
@@ -278,7 +253,14 @@ function createEditorState(doc: string): EditorState {
       ]),
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
-          sourceCode.value = update.state.doc.toString();
+          const nextSource = update.state.doc.toString();
+          sourceCode.value = nextSource;
+          if (
+            selectedKey.value !== null &&
+            examples[selectedKey.value]?.source !== nextSource
+          ) {
+            selectedKey.value = null;
+          }
           scheduleInspect();
         }
       }),
@@ -360,12 +342,14 @@ function selectExample(key: string) {
   refreshInspection();
 }
 
-function onMobileExampleChange(event: Event) {
-  const target = event.target as HTMLSelectElement;
-  if (target.value) {
-    selectExample(target.value);
-  }
-}
+const mobileExampleValue = computed({
+  get: () => selectedKey.value ?? "",
+  set: (val: string) => {
+    if (val) {
+      selectExample(val);
+    }
+  },
+});
 
 function applyHandoff(handoff: PlaygroundHandoff) {
   selectedKey.value = null;
@@ -459,7 +443,8 @@ async function runCheck() {
     }
 
     const info = refreshInspection();
-    if (info?.thrown) {
+    if (!info) return;
+    if (info.thrown) {
       outputKind.value = "error";
       output.value =
         info.reason ??
@@ -579,8 +564,9 @@ onMounted(async () => {
 
   await nextTick();
   if (editorContainer.value) {
+    appliedDarkTheme = readIsDark();
     editorView = new EditorView({
-      state: createEditorState(sourceCode.value),
+      state: createEditorState(sourceCode.value, appliedDarkTheme),
       parent: editorContainer.value,
     });
   }
@@ -593,6 +579,16 @@ onMounted(async () => {
     window.addEventListener("hashchange", handleHashChange);
   }
 
+  if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+    darkClassObserver = new MutationObserver(() => {
+      syncEditorTheme(document.documentElement.classList.contains("dark"));
+    });
+    darkClassObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+  }
+
   void initWasm();
 });
 
@@ -600,6 +596,10 @@ onUnmounted(() => {
   if (inspectTimer) {
     clearTimeout(inspectTimer);
     inspectTimer = null;
+  }
+  if (darkClassObserver) {
+    darkClassObserver.disconnect();
+    darkClassObserver = null;
   }
   if (typeof window !== "undefined") {
     window.removeEventListener("hashchange", handleHashChange);
@@ -619,6 +619,7 @@ onUnmounted(() => {
         <div class="sidebar-section">
           <h3 class="sidebar-title">
             <svg
+              aria-hidden="true"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -635,7 +636,7 @@ onUnmounted(() => {
           </h3>
           <div class="file-list">
             <div class="file-item active">
-              <span class="file-icon">M</span>
+              <span class="file-icon" aria-hidden="true">M</span>
               main.lm.md
             </div>
           </div>
@@ -644,6 +645,7 @@ onUnmounted(() => {
         <div class="sidebar-section">
           <h3 class="sidebar-title">
             <svg
+              aria-hidden="true"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -663,6 +665,7 @@ onUnmounted(() => {
               :key="key"
               type="button"
               :class="['example-item', { active: selectedKey === key }]"
+              :aria-pressed="selectedKey === key"
               @click="selectExample(String(key))"
             >
               {{ example.label }}
@@ -700,10 +703,9 @@ onUnmounted(() => {
           </label>
           <select
             id="mobile-example-select"
+            v-model="mobileExampleValue"
             class="mobile-example-select"
             aria-label="Choose example"
-            :value="selectedKey ?? ''"
-            @change="onMobileExampleChange"
           >
             <option value="" disabled>Custom snippet…</option>
             <option
@@ -754,8 +756,13 @@ onUnmounted(() => {
           </div>
 
           <div class="toolbar-right">
-            <div class="status-indicator" :class="outputKind">
-              <span class="pulse"></span>
+            <div
+              class="status-indicator"
+              :class="outputKind"
+              role="status"
+              aria-live="polite"
+            >
+              <span class="pulse" aria-hidden="true"></span>
               <span class="status-text" :title="status">{{ status }}</span>
             </div>
             <div class="actions">
@@ -767,6 +774,7 @@ onUnmounted(() => {
                 title="Type-check code"
               >
                 <svg
+                  aria-hidden="true"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -787,6 +795,7 @@ onUnmounted(() => {
                 title="Execute program"
               >
                 <svg
+                  aria-hidden="true"
                   viewBox="0 0 24 24"
                   fill="currentColor"
                   width="16"
@@ -809,12 +818,29 @@ onUnmounted(() => {
           class="playground-console"
           :class="{ collapsed: !consoleVisible }"
         >
-          <div
-            class="console-header"
-            @click="consoleVisible = !consoleVisible"
-          >
-            <div class="console-title">
+          <div class="console-header">
+            <button
+              type="button"
+              class="console-toggle"
+              :aria-expanded="consoleVisible"
+              :aria-controls="consoleBodyId"
+              @click="consoleVisible = !consoleVisible"
+            >
               <svg
+                class="console-chevron"
+                :class="{ 'is-open': consoleVisible }"
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                width="14"
+                height="14"
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <svg
+                aria-hidden="true"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -825,8 +851,8 @@ onUnmounted(() => {
                 <polyline points="4 17 10 11 4 5" />
                 <line x1="12" y1="19" x2="20" y2="19" />
               </svg>
-              Terminal
-            </div>
+              <span>Terminal</span>
+            </button>
             <div class="console-controls">
               <span :class="['status-badge', outputKind]">{{
                 outputKind
@@ -835,9 +861,10 @@ onUnmounted(() => {
                 type="button"
                 class="btn-icon"
                 aria-label="Clear terminal output"
-                @click.stop="output = ''"
+                @click="output = ''"
               >
                 <svg
+                  aria-hidden="true"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -852,7 +879,7 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-          <div class="console-body">
+          <div :id="consoleBodyId" v-show="consoleVisible" class="console-body">
             <pre :class="['output', outputKind]">{{ output }}</pre>
           </div>
         </footer>
@@ -874,10 +901,10 @@ onUnmounted(() => {
   height: 75vh;
   min-height: 600px;
   background: var(--vp-c-bg-soft);
-  border: 1px solid rgba(255, 79, 163, 0.2);
+  border: 1px solid var(--vp-c-divider);
   border-radius: 16px;
   overflow: hidden;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--lumen-playground-shadow);
   backdrop-filter: blur(8px);
 }
 
@@ -900,7 +927,7 @@ onUnmounted(() => {
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
-  color: var(--vp-c-text-3);
+  color: var(--lumen-muted-text);
   padding: 0 1.25rem;
   margin-bottom: 0.75rem;
   display: flex;
@@ -922,32 +949,39 @@ onUnmounted(() => {
   text-align: left;
   border: none;
   background: transparent;
-  color: var(--vp-c-text-2);
-  cursor: pointer;
+  color: var(--vp-c-text-1);
   display: flex;
   align-items: center;
   gap: 10px;
-  transition: all 0.2s;
+  transition: background-color 0.2s, color 0.2s;
 }
 
-.file-item:hover,
+.file-item {
+  cursor: default;
+}
+
+.example-item {
+  cursor: pointer;
+}
+
 .example-item:hover {
-  background: rgba(255, 79, 163, 0.05);
+  background: var(--vp-c-brand-soft);
   color: var(--vp-c-text-1);
 }
 
 .file-item.active,
 .example-item.active {
-  background: rgba(255, 79, 163, 0.1);
-  color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  color: var(--lumen-try-btn-text);
   border-left: 2px solid var(--vp-c-brand-1);
+  font-weight: 600;
 }
 
 .file-icon {
   width: 16px;
   height: 16px;
-  background: #ff4fa3;
-  color: white;
+  background: var(--play-button-bg);
+  color: var(--play-button-text);
   border-radius: 4px;
   display: flex;
   align-items: center;
@@ -971,26 +1005,34 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 6px 12px;
-  background: rgba(255, 79, 163, 0.08);
-  border-bottom: 1px solid rgba(255, 79, 163, 0.2);
+  background: var(--vp-c-brand-soft);
+  border-bottom: 1px solid var(--lumen-try-btn-border);
   font-size: 12px;
-  color: var(--vp-c-text-2);
+  color: var(--vp-c-text-1);
+}
+
+.origin-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .origin-link {
   color: var(--vp-c-brand-1);
   font-weight: 600;
   text-decoration: underline;
+  border-radius: 4px;
 }
 
 .origin-dismiss {
   background: transparent;
   border: none;
-  color: var(--vp-c-text-2);
+  border-radius: 4px;
+  color: var(--vp-c-text-1);
   cursor: pointer;
   font-size: 16px;
   line-height: 1;
   padding: 2px 6px;
+  flex-shrink: 0;
 }
 
 .mobile-example-bar {
@@ -1007,7 +1049,7 @@ onUnmounted(() => {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--vp-c-text-3);
+  color: var(--lumen-muted-text);
 }
 
 .mobile-example-select {
@@ -1058,13 +1100,13 @@ onUnmounted(() => {
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
-  color: var(--vp-c-text-3);
+  color: var(--lumen-muted-text);
 }
 
 .entry-select {
   padding: 3px 8px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 79, 163, 0.35);
+  border: 1px solid var(--lumen-try-btn-border);
   background: var(--vp-c-bg);
   color: var(--vp-c-text-1);
   font-family: var(--vp-font-family-mono);
@@ -1084,13 +1126,13 @@ onUnmounted(() => {
 }
 
 .entry-pill.runnable {
-  color: #10b981;
+  color: var(--lumen-status-ok);
   background: rgba(16, 185, 129, 0.1);
-  border-color: rgba(16, 185, 129, 0.3);
+  border-color: rgba(16, 185, 129, 0.35);
 }
 
 .entry-pill.muted {
-  color: var(--vp-c-text-2);
+  color: var(--vp-c-text-1);
   background: var(--vp-c-bg);
 }
 
@@ -1098,61 +1140,72 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px 16px;
+  justify-content: flex-end;
+  gap: 8px 14px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .status-indicator {
   font-size: 12px;
-  color: var(--vp-c-text-2);
+  line-height: 1.4;
+  color: var(--lumen-status-neutral);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
 }
 
 .status-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 240px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow: visible;
+  text-overflow: clip;
+  max-width: none;
 }
 
 .status-indicator.ok {
-  color: #10b981;
+  color: var(--lumen-status-ok);
 }
+
 .status-indicator.error {
-  color: #ef4444;
+  color: var(--lumen-status-error);
 }
 
 .pulse {
   width: 6px;
   height: 6px;
+  margin-top: 5px;
   flex-shrink: 0;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 0 rgba(255, 79, 163, 0.4);
+  box-shadow: 0 0 0 rgba(194, 24, 106, 0.35);
   animation: pulse 2s infinite;
 }
 
 @keyframes pulse {
   0% {
     transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(255, 79, 163, 0.4);
+    box-shadow: 0 0 0 0 rgba(194, 24, 106, 0.35);
   }
   70% {
     transform: scale(1);
-    box-shadow: 0 0 0 6px rgba(255, 79, 163, 0);
+    box-shadow: 0 0 0 6px rgba(194, 24, 106, 0);
   }
   100% {
     transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(255, 79, 163, 0);
+    box-shadow: 0 0 0 0 rgba(194, 24, 106, 0);
   }
 }
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .btn {
@@ -1165,7 +1218,8 @@ onUnmounted(() => {
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: background-color 0.2s ease, border-color 0.2s ease,
+    color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
 }
 
 .btn:disabled {
@@ -1174,28 +1228,44 @@ onUnmounted(() => {
 }
 
 .btn-primary {
-  background: var(--vp-c-brand-1);
-  color: white;
-  border: none;
-  box-shadow: 0 4px 12px rgba(255, 79, 163, 0.3);
+  background: var(--play-button-bg);
+  color: var(--play-button-text);
+  border: 1px solid transparent;
+  box-shadow: 0 4px 12px rgba(194, 24, 106, 0.28);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--vp-c-brand-2);
+  background: var(--play-button-bg-hover);
   transform: translateY(-1px);
-  box-shadow: 0 6px 16px rgba(255, 79, 163, 0.4);
+  box-shadow: 0 6px 16px rgba(194, 24, 106, 0.36);
 }
 
 .btn-ghost {
-  background: transparent;
-  color: var(--vp-c-text-2);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
   border: 1px solid var(--vp-c-divider);
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: rgba(255, 79, 163, 0.05);
+  background: var(--vp-c-brand-soft);
   border-color: var(--vp-c-brand-1);
-  color: var(--vp-c-brand-1);
+  color: var(--lumen-try-btn-text);
+}
+
+.example-item:focus-visible,
+.origin-link:focus-visible,
+.origin-dismiss:focus-visible,
+.mobile-example-select:focus-visible,
+.entry-select:focus-visible,
+.btn:focus-visible,
+.console-toggle:focus-visible,
+.btn-icon:focus-visible {
+  outline: 2px solid var(--lumen-focus-ring);
+  outline-offset: 2px;
+}
+
+.example-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .editor-container {
@@ -1220,64 +1290,99 @@ onUnmounted(() => {
   border-top: 1px solid var(--vp-c-divider);
   display: flex;
   flex-direction: column;
-  transition: all 0.3s ease;
+  transition: height 0.25s ease;
 }
 
 .playground-console.collapsed {
-  height: 38px;
+  height: auto;
 }
 
 .console-header {
-  height: 38px;
+  min-height: 40px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0 1rem;
-  cursor: pointer;
+  gap: 8px;
+  padding: 4px 12px 4px 8px;
 }
 
-.console-title {
+.console-toggle {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
-  color: var(--vp-c-text-3);
+  letter-spacing: 0.04em;
+  color: var(--lumen-muted-text);
   display: flex;
   align-items: center;
   gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.console-toggle:hover {
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-text-1);
+}
+
+.console-chevron {
+  flex-shrink: 0;
+  transition: transform 0.2s ease;
+}
+
+.console-chevron.is-open {
+  transform: rotate(90deg);
 }
 
 .console-controls {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .status-badge {
   font-size: 10px;
   text-transform: uppercase;
   font-weight: 700;
-  color: var(--vp-c-text-3);
+  color: var(--lumen-muted-text);
 }
 
 .status-badge.ok {
-  color: #10b981;
+  color: var(--lumen-status-ok);
 }
 
 .status-badge.error {
-  color: #ef4444;
+  color: var(--lumen-status-error);
 }
 
 .btn-icon {
   background: transparent;
   border: none;
-  color: var(--vp-c-text-3);
+  border-radius: 6px;
+  color: var(--lumen-muted-text);
   cursor: pointer;
   padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-icon:hover {
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-text-1);
 }
 
 .console-body {
   flex: 1;
-  background: #0d0d0d;
+  background: var(--lumen-console-bg);
+  border: 1px solid var(--vp-c-divider);
   margin: 0 12px 12px;
   border-radius: 8px;
   overflow: auto;
@@ -1289,16 +1394,17 @@ onUnmounted(() => {
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
   line-height: 1.6;
-  color: #e0e0e0;
+  color: var(--lumen-console-text);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 .output.error {
-  color: #ff6b6b;
+  color: var(--lumen-console-error);
 }
+
 .output.ok {
-  color: #10b981;
+  color: var(--lumen-console-ok);
 }
 
 /* Responsive adjustments */
@@ -1335,11 +1441,19 @@ onUnmounted(() => {
 
   .toolbar-right {
     width: 100%;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 8px;
   }
 
-  .status-text {
-    max-width: 150px;
+  .status-indicator {
+    width: 100%;
+  }
+
+  .actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .btn {
@@ -1354,6 +1468,10 @@ onUnmounted(() => {
 
   .playground-console {
     height: 170px;
+  }
+
+  .playground-console.collapsed {
+    height: auto;
   }
 }
 </style>

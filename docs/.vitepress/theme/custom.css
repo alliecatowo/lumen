@@ -3,15 +3,15 @@
 :root {
   --vp-font-family-base: "Space Grotesk", "Avenir Next", "Segoe UI", sans-serif;
   --vp-font-family-mono: "JetBrains Mono", "Fira Code", "Consolas", monospace;
-  
-  /* Pink brand colors from logo #FF4FA3 */
-  --vp-c-brand-1: #FF4FA3;
-  --vp-c-brand-2: #FF6BB3;
-  --vp-c-brand-3: #FF8DC4;
-  --vp-c-brand-soft: rgba(255, 79, 163, 0.14);
-  
+
+  /* Accessible pink/magenta brand palette (WCAG AA >= 4.5:1 on light surfaces) */
+  --vp-c-brand-1: #c2186a;
+  --vp-c-brand-2: #a31257;
+  --vp-c-brand-3: #c2186a;
+  --vp-c-brand-soft: rgba(194, 24, 106, 0.12);
+
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #FF4FA3, #FF8DC4);
+  --vp-home-hero-name-background: linear-gradient(120deg, #c2186a, #ff4fa3);
   --vp-home-hero-image-background-image: radial-gradient(
     circle at center,
     rgba(255, 79, 163, 0.35) 0%,
@@ -19,12 +19,33 @@
     rgba(255, 79, 163, 0.12) 100%
   );
   --vp-home-hero-image-filter: blur(56px);
-  
-  /* Code block play button */
-  --play-button-bg: #FF4FA3;
-  --play-button-bg-hover: #FF6BB3;
-  --play-button-success: #10B981;
-  --play-button-error: #EF4444;
+
+  /* Code block play & primary action controls (5.78:1 white on #c2186a) */
+  --play-button-bg: #c2186a;
+  --play-button-bg-hover: #a31257;
+  --play-button-text: #ffffff;
+  --play-button-success: #046c4e;
+  --play-button-error: #b91c1c;
+
+  /* VitePress brand CTA buttons (e.g. Home hero "Get Started") */
+  --vp-button-brand-bg: var(--play-button-bg);
+  --vp-button-brand-hover-bg: var(--play-button-bg-hover);
+  --vp-button-brand-active-bg: #a31257;
+
+  /* Playground & inline runner accessible light-mode semantic tokens */
+  --lumen-status-neutral: #3c3c43;
+  --lumen-status-ok: #046c4e;
+  --lumen-status-error: #b91c1c;
+  --lumen-muted-text: #52525b;
+  --lumen-focus-ring: #b81466;
+  --lumen-console-bg: #f6f8fa;
+  --lumen-console-text: #1f2328;
+  --lumen-console-ok: #046c4e;
+  --lumen-console-error: #b91c1c;
+  --lumen-try-btn-text: #a31257;
+  --lumen-try-btn-bg: rgba(194, 24, 106, 0.1);
+  --lumen-try-btn-border: rgba(194, 24, 106, 0.28);
+  --lumen-playground-shadow: 0 18px 40px -12px rgba(15, 23, 42, 0.14);
 }
 
 .VPHome {
@@ -79,9 +100,12 @@
 
 .lumen-toolbar-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
 }
 
 .lumen-toolbar-actions {
@@ -99,34 +123,55 @@
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
   border: 1px solid var(--vp-c-divider);
   color: var(--vp-c-text-2);
   background: var(--vp-c-bg-soft);
 }
 
 .lumen-toolbar-badge.runnable {
-  color: #059669;
+  color: var(--lumen-status-ok);
   border-color: rgba(16, 185, 129, 0.35);
   background: rgba(16, 185, 129, 0.1);
 }
 
 .lumen-toolbar-badge.fragment {
   color: var(--vp-c-brand-1);
-  border-color: rgba(255, 79, 163, 0.3);
-  background: rgba(255, 79, 163, 0.08);
+  border-color: rgba(194, 24, 106, 0.3);
+  background: rgba(194, 24, 106, 0.08);
 }
 
 .lumen-toolbar-badge.tools,
 .lumen-toolbar-badge.imports {
-  color: #d97706;
+  color: #9a4a00;
   border-color: rgba(217, 119, 6, 0.35);
   background: rgba(217, 119, 6, 0.1);
+}
+
+.lumen-toolbar-badge.runtime-error {
+  color: var(--lumen-status-error);
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.1);
 }
 
 .lumen-toolbar-badge.non-runnable,
 .lumen-toolbar-badge.loading,
 .lumen-toolbar-badge.muted {
   color: var(--vp-c-text-2);
+}
+
+.lumen-toolbar-note {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--lumen-status-error);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .lumen-toolbar-btn {
@@ -148,7 +193,7 @@
 .lumen-toolbar-btn.primary {
   background: var(--play-button-bg);
   border-color: var(--play-button-bg);
-  color: #ffffff;
+  color: var(--play-button-text);
 }
 
 .lumen-toolbar-btn.primary:hover:not(:disabled) {
@@ -160,6 +205,12 @@
 .lumen-toolbar-btn.ghost:hover:not(:disabled) {
   border-color: var(--vp-c-brand-1);
   color: var(--vp-c-brand-1);
+}
+
+.lumen-toolbar-btn:focus-visible,
+.lumen-inline-output-close:focus-visible {
+  outline: 2px solid var(--lumen-focus-ring);
+  outline-offset: 2px;
 }
 
 .lumen-toolbar-btn:disabled {
@@ -185,7 +236,7 @@
 .lumen-inline-output.error {
   border-top-color: rgba(239, 68, 68, 0.4);
   background: rgba(239, 68, 68, 0.08);
-  color: #b91c1c;
+  color: #991b1b;
 }
 
 .lumen-inline-output-header {
@@ -203,6 +254,7 @@
 .lumen-inline-output-close {
   background: transparent;
   border: none;
+  border-radius: 4px;
   color: inherit;
   cursor: pointer;
   font-size: 16px;
@@ -232,30 +284,76 @@
   }
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --vp-c-bg: #0D0D0D;
-    --vp-c-bg-alt: #1A1A1A;
-    --vp-c-bg-soft: #242424;
-  }
+/* VitePress dark mode class overrides (driven by html.dark toggle) */
+html.dark {
+  --vp-c-bg: #0d0d0d;
+  --vp-c-bg-alt: #1a1a1a;
+  --vp-c-bg-soft: #242424;
 
-  .VPFeature {
-    background: linear-gradient(145deg, rgba(30, 30, 30, 0.95), rgba(40, 20, 30, 0.92));
-    border-color: rgba(255, 79, 163, 0.22);
-  }
+  /* Accessible dark-mode pink/magenta brand palette (WCAG AA >= 4.5:1) */
+  --vp-c-brand-1: #ff79bc;
+  --vp-c-brand-2: #ff99cc;
+  --vp-c-brand-3: #c2186a;
+  --vp-c-brand-soft: rgba(255, 121, 188, 0.16);
 
-  .VPFeature:hover {
-    border-color: rgba(255, 141, 196, 0.55);
-    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
-  }
+  --vp-home-hero-name-background: linear-gradient(120deg, #ff79bc, #ffb3d9);
 
-  .lumen-toolbar-badge.runnable {
-    color: #34d399;
-  }
+  /* Primary buttons maintain >= 4.79:1 white-on-magenta contrast in dark mode */
+  --play-button-bg: #c2186a;
+  --play-button-bg-hover: #d91c77;
+  --play-button-text: #ffffff;
+  --play-button-success: #34d399;
+  --play-button-error: #ff8080;
 
-  .lumen-inline-output.error {
-    color: #FF6B6B;
-  }
+  /* VitePress brand CTA buttons (e.g. Home hero "Get Started") */
+  --vp-button-brand-bg: var(--play-button-bg);
+  --vp-button-brand-hover-bg: var(--play-button-bg-hover);
+  --vp-button-brand-active-bg: #a31257;
+
+  --lumen-status-neutral: #d4d4d8;
+  --lumen-status-ok: #34d399;
+  --lumen-status-error: #ff8080;
+  --lumen-muted-text: #a1a1aa;
+  --lumen-focus-ring: #ff79bc;
+  --lumen-console-bg: #0d0d0d;
+  --lumen-console-text: #f0f4f8;
+  --lumen-console-ok: #34d399;
+  --lumen-console-error: #ff8080;
+  --lumen-try-btn-text: #ff8ec5;
+  --lumen-try-btn-bg: rgba(255, 121, 188, 0.14);
+  --lumen-try-btn-border: rgba(255, 121, 188, 0.34);
+  --lumen-playground-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+}
+
+html.dark .VPFeature {
+  background: linear-gradient(145deg, rgba(30, 30, 30, 0.95), rgba(40, 20, 30, 0.92));
+  border-color: rgba(255, 121, 188, 0.25);
+}
+
+html.dark .VPFeature:hover {
+  border-color: rgba(255, 141, 196, 0.55);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38);
+}
+
+html.dark .lumen-toolbar-badge.runnable {
+  color: #34d399;
+}
+
+html.dark .lumen-toolbar-badge.tools,
+html.dark .lumen-toolbar-badge.imports {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+html.dark .lumen-toolbar-badge.runtime-error {
+  color: #ff8080;
+  border-color: rgba(255, 128, 128, 0.4);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+html.dark .lumen-inline-output.error {
+  color: #ff8080;
 }
 
 @keyframes hero-rise {

@@ -666,6 +666,13 @@ end
   Cons(value: Int, next: Node)
   Nil
 end
+enum Either
+  Left(Int)
+  Right(String)
+end
+effect Ask
+  cell get() -> Int
+end
 cell sum_dot(list: Node) -> Int
   match list
     Cons -> return list.value + sum_dot(list.next)
@@ -678,15 +685,40 @@ cell sum_named(list: Node) -> Int
     Node.Nil -> return 0
   end
 end
+cell sum_pair(list: Node) -> Int
+  match list
+    Cons(pair) ->
+      let (v, rest) = pair
+      return v + sum_pair(rest)
+    Nil -> return 0
+  end
+end
+cell run_when(abort_now: Bool) -> Int
+  return handle
+    perform Ask.get() + 10
+  with
+    Ask.get() =>
+      when
+        abort_now -> 99
+        _ -> resume(5)
+      end
+  end
+end
 cell main() -> String
-  let xs = Cons(value: 10, next: Cons(next: Nil, value: 32))
-  return "{sum_dot(xs)}:{sum_named(xs)}"
+  let n = 10
+  let xs = Cons(n, Cons(32, Nil))
+  let e = Left(n)
+  let ev = match e
+    Left(v) -> v
+    Right(_) -> 0
+  end
+  return "{sum_dot(xs)}:{sum_named(xs)}:{sum_pair(xs)}:{ev}:{run_when(true)}:{run_when(false)}"
 end
 "#;
         let res = run(valid, None);
-        assert!(res.is_ok(), "L2 named enum must run in WASM: {}", res.to_json());
+        assert!(res.is_ok(), "L2+when must run in WASM: {}", res.to_json());
         assert!(
-            res.to_json().contains("42:42"),
+            res.to_json().contains("42:42:42:10:99:15"),
             "unexpected WASM output: {}",
             res.to_json()
         );

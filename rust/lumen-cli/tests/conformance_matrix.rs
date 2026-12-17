@@ -601,6 +601,10 @@ end
             "cell f(v: Int) -> Int\n  match v\n    x: Float -> return 1\n    _ -> return 0\n  end\nend\n",
         ),
         (
+            "list_any_vs_int_arm.lm",
+            "cell f(v: list[Any]) -> Int\n  match v\n    n: Int -> return n\n    _ -> return 0\n  end\nend\n",
+        ),
+        (
             "match_expr_arm_scope_no_leak.lm",
             "cell f(v: Int | String) -> Int\n  let _x = match v\n    n: Int -> n\n    _ -> 0\n  end\n  return n\nend\n",
         ),
@@ -718,13 +722,34 @@ cell head_open(list: Node) -> Int
   end
 end
 
+cell sum_pair_binding(list: Node) -> Int
+  match list
+    Cons(pair) ->
+      let (v, rest) = pair
+      return v + sum_pair_binding(rest)
+    Nil -> return 0
+  end
+end
+
+enum Either
+  Left(Int)
+  Right(String)
+end
+
 cell main() -> String
+  let x = 42
   let r = MyOk(value: 42)
+  let r_pos_var = MyOk(x)
+  let e_pos_var = Left(x)
+  let ev = match e_pos_var
+    Left(n) -> n
+    Right(_) -> -1
+  end
   let rv = match r
     MyOk(value: v) -> v
     MyErr(_) -> -1
   end
-  let rv_short = match r
+  let rv_short = match r_pos_var
     MyOk(value:) -> value
     MyErr(_) -> -1
   end
@@ -734,21 +759,32 @@ cell main() -> String
   end
   let xs = Cons(value: 10, next: Cons(next: Nil, value: 20))
   let ys = Node.Cons(value: 10, next: Node.Cons(value: 20, next: Node.Nil))
-  let eq_ok = xs == ys
-  return "{rv}:{rv_short}:{rv_pos}:{sum_dot(xs)}:{sum_named(xs)}:{sum_positional(xs)}:{head_open(xs)}:{eq_ok}"
+  let zs = Cons(10, Cons(20, Nil))
+  let eq_ok = xs == ys and xs == zs
+  return "{rv}:{rv_short}:{rv_pos}:{ev}:{sum_dot(xs)}:{sum_named(xs)}:{sum_positional(xs)}:{sum_pair_binding(xs)}:{head_open(xs)}:{eq_ok}"
 end
 ```
 "#,
     );
-    assert_check_and_run_both_modes_contains(&ok_file, tmp.path(), &["42:42:42:30:30:30:10:true"]);
+    assert_check_and_run_both_modes_contains(
+        &ok_file,
+        tmp.path(),
+        &["42:42:42:42:30:30:30:30:10:true"],
+    );
 
-    // Verify the real `examples/linked_list.lm.md` example executes end-to-end without crashing!
+    // Verify real `examples/linked_list.lm.md` and `examples/state_machine.lm.md` execute cleanly!
     let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let linked_list_example = repo_root.join("examples/linked_list.lm.md");
     assert_check_and_run_both_modes_contains(
         &linked_list_example,
         &repo_root,
         &["Length: 3", "Sum: 60"],
+    );
+    let state_machine_example = repo_root.join("examples/state_machine.lm.md");
+    assert_check_and_run_both_modes_contains(
+        &state_machine_example,
+        &repo_root,
+        &["Final state: YELLOW", "After yellow light: Waiting"],
     );
 
     // Negative compile-time diagnostics: unknown field, missing field, wrong type,
@@ -2234,6 +2270,34 @@ end
 "#,
     );
     assert_check_and_run_both_modes_contains(&m2_m4_m5_ok, tmp.path(), &["42:42:60"]);
+
+    // `when` expression runtime execution (both abort and resume arms inside `handle`,
+    // guarding against off-by-one forward jump offsets in `Expr::WhenExpr`).
+    let when_in_handle = write_fixture(
+        tmp.path(),
+        "when_in_handle_runtime.lm",
+        r#"effect Ask
+  cell get() -> Int
+end
+
+cell run_when(abort_now: Bool) -> Int
+  return handle
+    perform Ask.get() + 10
+  with
+    Ask.get() =>
+      when
+        abort_now -> 99
+        _ -> resume(5)
+      end
+  end
+end
+
+cell main() -> String
+  return "{run_when(true)}:{run_when(false)}"
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&when_in_handle, tmp.path(), &["99:15"]);
 
     // Static rejection regressions: QA#1, M1, M2 (`when`), M3 (`defer` & `StringInterp`), M6, M7.
     let static_rejections: &[(&str, &str, &str)] = &[

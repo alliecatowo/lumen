@@ -6055,7 +6055,7 @@ impl Parser {
                     self.advance();
                     self.skip_whitespace_tokens();
                     let val = self.parse_expr(0)?;
-                    let span = val.span();
+                    let span = self.tokens[save].span.merge(val.span());
                     args.push(CallArg::Named(name_clone, val, span));
                 } else {
                     // Property shorthand: Point(x, y) => Point(x: x, y: y)

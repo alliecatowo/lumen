@@ -733,7 +733,10 @@ struct TypeChecker<'a> {
 #[derive(Debug)]
 enum CheckedCallArg {
     Positional(Type, usize),
-    Named(String, Type, usize),
+    /// `(field_name, arg_type, line, is_parser_shorthand)` where `is_parser_shorthand`
+    /// is true when the parser rewrote a bare identifier argument (`Foo(x)`) into
+    /// `CallArg::Named("x", Expr::Ident("x"))` without an explicit `:`.
+    Named(String, Type, usize, bool),
 }
 
 impl<'a> TypeChecker<'a> {
@@ -973,7 +976,7 @@ impl<'a> TypeChecker<'a> {
             required += 1;
             let named = args
                 .iter()
-                .any(|a| matches!(a, CheckedCallArg::Named(n, _, _) if n == pname));
+                .any(|a| matches!(a, CheckedCallArg::Named(n, _, _, _) if n == pname));
             if i >= positional && !named {
                 missing = true;
             }
@@ -1027,7 +1030,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     positional_idx += 1;
                 }
-                CheckedCallArg::Named(name, actual_ty, arg_line) => {
+                CheckedCallArg::Named(name, actual_ty, arg_line, _) => {
                     if let Some((_, expected_expr, _)) = params.iter().find(|(p, _, _)| p == name) {
                         let expected_ty = resolve_type_expr(expected_expr, self.symbols);
                         self.check_compat(&expected_ty, actual_ty, *arg_line);
@@ -1087,7 +1090,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     positional_idx += 1;
                 }
-                CheckedCallArg::Named(name, actual_ty, arg_line) => {
+                CheckedCallArg::Named(name, actual_ty, arg_line, _) => {
                     if let Some((_, expected_expr, _)) = params.iter().find(|(p, _, _)| p == name) {
                         let expected_ty =
                             resolve_type_expr_with_subst(expected_expr, self.symbols, subst);
@@ -2150,12 +2153,17 @@ impl<'a> TypeChecker<'a> {
                             let ty = self.infer_expr(e);
                             checked_args.push(CheckedCallArg::Positional(ty, e.span().line));
                         }
-                        CallArg::Named(name, e, _) => {
+                        CallArg::Named(name, e, arg_span) => {
                             let ty = self.infer_expr(e);
+                            let is_shorthand = matches!(
+                                e,
+                                Expr::Ident(ident, id_span) if ident == name && *id_span == *arg_span
+                            );
                             checked_args.push(CheckedCallArg::Named(
                                 name.clone(),
                                 ty,
                                 e.span().line,
+                                is_shorthand,
                             ));
                         }
                         CallArg::Role(_, _, _) => {}
@@ -2188,7 +2196,8 @@ impl<'a> TypeChecker<'a> {
                                 // Build inference map from named arguments
                                 let mut inferred: HashMap<String, Type> = HashMap::new();
                                 for checked_arg in &checked_args {
-                                    if let CheckedCallArg::Named(fname, arg_ty, _) = checked_arg {
+                                    if let CheckedCallArg::Named(fname, arg_ty, _, _) = checked_arg
+                                    {
                                         if let Some(field_def) =
                                             def.fields.iter().find(|f| f.name == *fname)
                                         {
@@ -2215,7 +2224,7 @@ impl<'a> TypeChecker<'a> {
 
                             // Check constructor arguments match record fields
                             for checked_arg in &checked_args {
-                                if let CheckedCallArg::Named(fname, arg_ty, line) = checked_arg {
+                                if let CheckedCallArg::Named(fname, arg_ty, line, _) = checked_arg {
                                     if let Some(field_def) =
                                         def.fields.iter().find(|f| f.name == *fname)
                                     {
@@ -2249,7 +2258,7 @@ impl<'a> TypeChecker<'a> {
                                 if field_def.default_value.is_none()
                                     && i >= positional
                                     && !checked_args.iter().any(|a| {
-                                        matches!(a, CheckedCallArg::Named(n, _, _) if *n == field_def.name)
+                                        matches!(a, CheckedCallArg::Named(n, _, _, _) if *n == field_def.name)
                                     })
                                 {
                                     self.errors.push(TypeError::Mismatch {
@@ -2275,7 +2284,7 @@ impl<'a> TypeChecker<'a> {
                             .iter()
                             .map(|a| match a {
                                 CheckedCallArg::Positional(ty, _) => ty.clone(),
-                                CheckedCallArg::Named(_, ty, _) => ty.clone(),
+                                CheckedCallArg::Named(_, ty, _, _) => ty.clone(),
                             })
                             .collect();
                         if let Some(ret_ty) = builtin_return_type(name, &arg_types) {
@@ -2894,9 +2903,13 @@ impl<'a> TypeChecker<'a> {
 
                 let mut seen_clauses: HashSet<(String, String)> = HashSet::new();
                 for handler in handlers {
-                    if !seen_clauses
-                        .insert((handler.effect_name.clone(), handler.operation.clone()))
-                    {
+                    let canonical_effect = self
+                        .symbols
+                        .effects
+                        .get(&handler.effect_name)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| handler.effect_name.clone());
+                    if !seen_clauses.insert((canonical_effect, handler.operation.clone())) {
                         self.errors.push(TypeError::Mismatch {
                             expected: format!(
                                 "unique handler clause for '{}.{}'",
@@ -3093,7 +3106,7 @@ impl<'a> TypeChecker<'a> {
                         }
                         positional_idx += 1;
                     }
-                    CheckedCallArg::Named(pname, arg_ty, _) => {
+                    CheckedCallArg::Named(pname, arg_ty, _, _) => {
                         if let Some((_, param_ty_expr, _)) =
                             ci.params.iter().find(|(n, _, _)| n == pname)
                         {
@@ -3253,17 +3266,17 @@ impl<'a> TypeChecker<'a> {
             let (k, ti, v) = candidates[0];
             return Some((k.clone(), ti, v));
         }
-        let has_named = checked_args
+        let has_explicit_named = checked_args
             .iter()
-            .any(|a| matches!(a, CheckedCallArg::Named(..)));
-        if has_named {
+            .any(|a| matches!(a, CheckedCallArg::Named(_, _, _, false)));
+        if has_explicit_named {
             if let Some(&(k, ti, v)) = candidates.iter().find(|(_, _, v)| {
                 !v.fields.is_empty()
                     && checked_args.iter().all(|a| match a {
-                        CheckedCallArg::Named(fname, _, _) => {
+                        CheckedCallArg::Named(fname, _, _, false) => {
                             v.fields.iter().any(|(n, _)| n == fname)
                         }
-                        CheckedCallArg::Positional(..) => true,
+                        _ => true,
                     })
             }) {
                 return Some((k.clone(), ti, v));
@@ -3307,23 +3320,26 @@ impl<'a> TypeChecker<'a> {
         let mut inferred: HashMap<String, Type> = HashMap::new();
 
         if !variant.fields.is_empty() {
+            let has_positional_or_nonfield_shorthand = checked_args.iter().any(|a| match a {
+                CheckedCallArg::Positional(..) => true,
+                CheckedCallArg::Named(fname, _, _, true) => {
+                    !variant.fields.iter().any(|(n, _)| n == fname)
+                }
+                CheckedCallArg::Named(_, _, _, false) => false,
+            });
+            let treat_as_named = |fname: &str, is_shorthand: bool| -> bool {
+                !is_shorthand
+                    || (!has_positional_or_nonfield_shorthand
+                        && variant.fields.iter().any(|(n, _)| n == fname))
+            };
+
             if !generic_params.is_empty() {
                 let mut pos_idx = 0usize;
                 for arg in checked_args {
                     match arg {
-                        CheckedCallArg::Positional(arg_ty, _) => {
-                            if let Some((_, field_ty_expr)) = variant.fields.get(pos_idx) {
-                                unify_for_inference_with_params(
-                                    field_ty_expr,
-                                    arg_ty,
-                                    self.symbols,
-                                    &mut inferred,
-                                    &generic_set,
-                                );
-                            }
-                            pos_idx += 1;
-                        }
-                        CheckedCallArg::Named(fname, arg_ty, _) => {
+                        CheckedCallArg::Named(fname, arg_ty, _, is_shorthand)
+                            if treat_as_named(fname, *is_shorthand) =>
+                        {
                             if let Some((_, field_ty_expr)) =
                                 variant.fields.iter().find(|(n, _)| n == fname)
                             {
@@ -3335,6 +3351,19 @@ impl<'a> TypeChecker<'a> {
                                     &generic_set,
                                 );
                             }
+                        }
+                        CheckedCallArg::Named(_, arg_ty, _, _)
+                        | CheckedCallArg::Positional(arg_ty, _) => {
+                            if let Some((_, field_ty_expr)) = variant.fields.get(pos_idx) {
+                                unify_for_inference_with_params(
+                                    field_ty_expr,
+                                    arg_ty,
+                                    self.symbols,
+                                    &mut inferred,
+                                    &generic_set,
+                                );
+                            }
+                            pos_idx += 1;
                         }
                     }
                 }
@@ -3348,7 +3377,12 @@ impl<'a> TypeChecker<'a> {
 
             let positional_count = checked_args
                 .iter()
-                .filter(|a| matches!(a, CheckedCallArg::Positional(..)))
+                .filter(|a| match a {
+                    CheckedCallArg::Positional(..) => true,
+                    CheckedCallArg::Named(fname, _, _, is_shorthand) => {
+                        !treat_as_named(fname, *is_shorthand)
+                    }
+                })
                 .count();
             if positional_count > variant.fields.len() {
                 self.errors.push(TypeError::ArgCount {
@@ -3362,22 +3396,9 @@ impl<'a> TypeChecker<'a> {
             let mut pos_idx = 0usize;
             for arg in checked_args {
                 match arg {
-                    CheckedCallArg::Positional(arg_ty, arg_line) => {
-                        if let Some((fname, field_ty_expr)) = variant.fields.get(pos_idx) {
-                            if !provided.insert(fname.clone()) {
-                                self.errors.push(TypeError::Mismatch {
-                                    expected: format!("unique field '{}'", fname),
-                                    actual: format!("duplicate field '{}'", fname),
-                                    line: *arg_line,
-                                });
-                            }
-                            let expected =
-                                resolve_type_expr_with_subst(field_ty_expr, self.symbols, &subst);
-                            self.check_compat(&expected, arg_ty, *arg_line);
-                        }
-                        pos_idx += 1;
-                    }
-                    CheckedCallArg::Named(fname, arg_ty, arg_line) => {
+                    CheckedCallArg::Named(fname, arg_ty, arg_line, is_shorthand)
+                        if treat_as_named(fname, *is_shorthand) =>
+                    {
                         if let Some((_, field_ty_expr)) =
                             variant.fields.iter().find(|(n, _)| n == fname)
                         {
@@ -3403,6 +3424,22 @@ impl<'a> TypeChecker<'a> {
                             });
                         }
                     }
+                    CheckedCallArg::Named(_, arg_ty, arg_line, _)
+                    | CheckedCallArg::Positional(arg_ty, arg_line) => {
+                        if let Some((fname, field_ty_expr)) = variant.fields.get(pos_idx) {
+                            if !provided.insert(fname.clone()) {
+                                self.errors.push(TypeError::Mismatch {
+                                    expected: format!("unique field '{}'", fname),
+                                    actual: format!("duplicate field '{}'", fname),
+                                    line: *arg_line,
+                                });
+                            }
+                            let expected =
+                                resolve_type_expr_with_subst(field_ty_expr, self.symbols, &subst);
+                            self.check_compat(&expected, arg_ty, *arg_line);
+                        }
+                        pos_idx += 1;
+                    }
                 }
             }
 
@@ -3424,6 +3461,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Unit or positional variant (`variant.fields.is_empty()`).
+        // Parser shorthand bare idents (`Left(x)`) are positional args for positional variants.
         let expected_types: &[TypeExpr] = match &variant.payload {
             None => &[],
             Some(TypeExpr::Tuple(elems, _)) => elems.as_slice(),
@@ -3434,14 +3472,17 @@ impl<'a> TypeChecker<'a> {
             (&variant.payload, checked_args),
             (
                 Some(TypeExpr::Tuple(elems, _)),
-                [CheckedCallArg::Positional(Type::Tuple(actual_elems), _)]
+                [CheckedCallArg::Positional(Type::Tuple(actual_elems), _)
+                    | CheckedCallArg::Named(_, Type::Tuple(actual_elems), _, true)]
             ) if elems.len() == actual_elems.len()
         );
 
         if !generic_params.is_empty() {
             if single_tuple_arg {
-                if let Some(CheckedCallArg::Positional(Type::Tuple(actual_elems), _)) =
-                    checked_args.first()
+                if let Some(
+                    CheckedCallArg::Positional(Type::Tuple(actual_elems), _)
+                    | CheckedCallArg::Named(_, Type::Tuple(actual_elems), _, true),
+                ) = checked_args.first()
                 {
                     for (exp_expr, actual_ty) in expected_types.iter().zip(actual_elems.iter()) {
                         unify_for_inference_with_params(
@@ -3456,7 +3497,9 @@ impl<'a> TypeChecker<'a> {
             } else {
                 let mut pos_idx = 0usize;
                 for arg in checked_args {
-                    if let CheckedCallArg::Positional(arg_ty, _) = arg {
+                    if let CheckedCallArg::Positional(arg_ty, _)
+                    | CheckedCallArg::Named(_, arg_ty, _, true) = arg
+                    {
                         if let Some(exp_expr) = expected_types.get(pos_idx) {
                             unify_for_inference_with_params(
                                 exp_expr,
@@ -3479,7 +3522,7 @@ impl<'a> TypeChecker<'a> {
         let subst = build_subst(&generic_params, &generic_args);
 
         for arg in checked_args {
-            if let CheckedCallArg::Named(fname, _, arg_line) = arg {
+            if let CheckedCallArg::Named(fname, _, arg_line, false) = arg {
                 self.errors.push(TypeError::Mismatch {
                     expected: format!("positional argument for variant '{}'", variant.name),
                     actual: format!("named argument '{}'", fname),
@@ -3489,8 +3532,10 @@ impl<'a> TypeChecker<'a> {
         }
 
         if single_tuple_arg {
-            if let Some(CheckedCallArg::Positional(Type::Tuple(actual_elems), arg_line)) =
-                checked_args.first()
+            if let Some(
+                CheckedCallArg::Positional(Type::Tuple(actual_elems), arg_line)
+                | CheckedCallArg::Named(_, Type::Tuple(actual_elems), arg_line, true),
+            ) = checked_args.first()
             {
                 for (exp_expr, actual_ty) in expected_types.iter().zip(actual_elems.iter()) {
                     let expected = resolve_type_expr_with_subst(exp_expr, self.symbols, &subst);
@@ -3507,7 +3552,9 @@ impl<'a> TypeChecker<'a> {
             }
             let mut pos_idx = 0usize;
             for arg in checked_args {
-                if let CheckedCallArg::Positional(arg_ty, arg_line) = arg {
+                if let CheckedCallArg::Positional(arg_ty, arg_line)
+                | CheckedCallArg::Named(_, arg_ty, arg_line, true) = arg
+                {
                     if let Some(exp_expr) = expected_types.get(pos_idx) {
                         let expected = resolve_type_expr_with_subst(exp_expr, self.symbols, &subst);
                         self.check_compat(&expected, arg_ty, *arg_line);
@@ -3856,11 +3903,7 @@ impl<'a> TypeChecker<'a> {
     /// side and does not widen `Int` to `Float` because runtime `OpCode::Is`
     /// distinguishes `"Int"` and `"Float"`.
     fn types_overlap(&self, subject: &Type, target: &Type) -> bool {
-        if *subject == Type::Any
-            || *target == Type::Any
-            || type_contains_any(subject)
-            || type_contains_any(target)
-        {
+        if *subject == Type::Any || *target == Type::Any {
             return true;
         }
         if let Type::Union(members) = subject {

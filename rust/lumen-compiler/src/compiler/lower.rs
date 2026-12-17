@@ -226,6 +226,12 @@ fn split_enum_variant(name: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Returns `true` when `CallArg::Named` was synthesized by the parser's uppercase
+/// property-shorthand rule (`Foo(x)`) without an explicit `:`.
+fn is_parser_shorthand_arg(name: &str, expr: &Expr, arg_span: Span) -> bool {
+    matches!(expr, Expr::Ident(ident, id_span) if ident == name && *id_span == arg_span)
+}
+
 fn desugar_pipe_application(input: &Expr, stage: &Expr, span: Span) -> Expr {
     match stage {
         Expr::Call(callee, args, call_span) => {
@@ -3422,13 +3428,20 @@ impl<'a> Lowerer<'a> {
         if matches.len() == 1 {
             return Some(matches[0].1);
         }
-        let has_named = args.iter().any(|a| matches!(a, CallArg::Named(..)));
-        if has_named {
+        let has_explicit_named = args.iter().any(|a| match a {
+            CallArg::Named(fname, expr, span) => !is_parser_shorthand_arg(fname, expr, *span),
+            CallArg::Positional(_) | CallArg::Role(..) => false,
+        });
+        if has_explicit_named {
             if let Some(&(_, v)) = matches.iter().find(|(_, v)| {
                 !v.fields.is_empty()
                     && args.iter().all(|a| match a {
-                        CallArg::Named(fname, _, _) => v.fields.iter().any(|(n, _)| n == fname),
-                        CallArg::Positional(_) | CallArg::Role(..) => true,
+                        CallArg::Named(fname, expr, span)
+                            if !is_parser_shorthand_arg(fname, expr, *span) =>
+                        {
+                            v.fields.iter().any(|(n, _)| n == fname)
+                        }
+                        _ => true,
                     })
             }) {
                 return Some(v);
@@ -3484,14 +3497,29 @@ impl<'a> Lowerer<'a> {
             let rec_reg = ra.alloc_temp();
             let type_idx = self.intern_string(variant_name);
             instrs.push(Instruction::abx(OpCode::NewRecord, rec_reg, type_idx));
+            let has_positional_or_nonfield_shorthand = args.iter().any(|a| match a {
+                CallArg::Positional(_) | CallArg::Role(..) => true,
+                CallArg::Named(field, expr, span)
+                    if is_parser_shorthand_arg(field, expr, *span) =>
+                {
+                    !field_names.iter().any(|n| n == field)
+                }
+                CallArg::Named(..) => false,
+            });
             let mut pos_idx = 0usize;
             for arg in args {
                 match arg {
-                    CallArg::Named(field, expr, _) => {
+                    CallArg::Named(field, expr, span)
+                        if !is_parser_shorthand_arg(field, expr, *span)
+                            || (!has_positional_or_nonfield_shorthand
+                                && field_names.iter().any(|n| n == field)) =>
+                    {
                         let val_reg = self.lower_expr(expr, ra, consts, instrs);
                         self.emit_set_field(rec_reg, field, val_reg, ra, consts, instrs);
                     }
-                    CallArg::Positional(expr) | CallArg::Role(_, expr, _) => {
+                    CallArg::Named(_, expr, _)
+                    | CallArg::Positional(expr)
+                    | CallArg::Role(_, expr, _) => {
                         let val_reg = self.lower_expr(expr, ra, consts, instrs);
                         if let Some(field_name) = field_names.get(pos_idx) {
                             self.emit_set_field(rec_reg, field_name, val_reg, ra, consts, instrs);
@@ -3918,10 +3946,44 @@ impl<'a> Lowerer<'a> {
                                     );
                                 }
                             }
+                        } else if matches!(inner_pattern.as_ref(), Pattern::Wildcard(_)) {
+                            // Wildcard ignores all payload fields; no allocation needed.
                         } else {
+                            // Single-binding pattern on a multi-field named variant (e.g.
+                            // `Cons(pair)`): typechecker types `pair` as a tuple of fields
+                            // in declaration order, so materialize that tuple from the
+                            // boxed record payload.
+                            let block = ra.alloc_block(1 + field_names.len() as u8);
+                            let tuple_reg = block;
+                            for (i, fname) in field_names.iter().enumerate() {
+                                let elem_reg = ra.alloc_temp();
+                                self.emit_get_field(
+                                    elem_reg,
+                                    payload_reg,
+                                    fname,
+                                    ra,
+                                    consts,
+                                    instrs,
+                                );
+                                let target = tuple_reg + 1 + i as u8;
+                                if elem_reg != target {
+                                    instrs.push(Instruction::abc(
+                                        OpCode::Move,
+                                        target,
+                                        elem_reg,
+                                        0,
+                                    ));
+                                }
+                            }
+                            instrs.push(Instruction::abc(
+                                OpCode::NewTuple,
+                                tuple_reg,
+                                field_names.len() as u8,
+                                0,
+                            ));
                             self.lower_match_pattern(
                                 inner_pattern,
-                                payload_reg,
+                                tuple_reg,
                                 ra,
                                 consts,
                                 instrs,
@@ -6098,7 +6160,7 @@ impl<'a> Lowerer<'a> {
                     instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
                     end_jumps.push(instrs.len());
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
-                    let target = instrs.len() as i32 - jmp_idx as i32;
+                    let target = instrs.len() as i32 - jmp_idx as i32 - 1;
                     instrs[jmp_idx] = Instruction::sax(OpCode::Jmp, target);
                 }
                 if let Some(eb) = else_body {
@@ -6108,7 +6170,7 @@ impl<'a> Lowerer<'a> {
                     instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                 }
                 for idx in end_jumps {
-                    let target = instrs.len() as i32 - idx as i32;
+                    let target = instrs.len() as i32 - idx as i32 - 1;
                     instrs[idx] = Instruction::sax(OpCode::Jmp, target);
                 }
                 dest

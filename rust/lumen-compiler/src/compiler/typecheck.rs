@@ -3,7 +3,7 @@
 use crate::compiler::ast::*;
 use crate::compiler::resolve::SymbolTable;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 /// Check if a name is a built-in function
@@ -694,6 +694,10 @@ struct TypeChecker<'a> {
     loop_frames: Vec<(Option<String>, bool)>,
     /// Top-level cell whose body is being checked; gates access to its local cells.
     current_owner: Option<String>,
+    /// Declared return type of the cell currently being checked (for `return` inside `handle`).
+    current_return_type: Option<Type>,
+    /// Stack of expected `resume(val)` argument types for enclosing `with` handler clauses.
+    resume_type_stack: Vec<Type>,
     errors: Vec<TypeError>,
 }
 
@@ -713,6 +717,8 @@ impl<'a> TypeChecker<'a> {
             scopes: Vec::new(),
             loop_frames: Vec::new(),
             current_owner: None,
+            current_return_type: None,
+            resume_type_stack: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -819,6 +825,7 @@ impl<'a> TypeChecker<'a> {
         self.mutables.clear();
         self.scopes.clear();
         self.loop_frames.clear();
+        self.resume_type_stack.clear();
         for p in &cell.params {
             let ty = resolve_type_expr(&p.ty, self.symbols);
             // Variadic params are seen as List[T] inside the function body
@@ -835,12 +842,14 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let saved_return = std::mem::replace(&mut self.current_return_type, return_type.clone());
 
         let body_len = cell.body.len();
         for (i, stmt) in cell.body.iter().enumerate() {
             let is_tail = body_len > 0 && i == body_len - 1;
             self.check_stmt(stmt, return_type.as_ref(), is_tail);
         }
+        self.current_return_type = saved_return;
     }
 
     /// Typecheck the bodies of local cells declared inside `body` (they are lifted to module
@@ -885,6 +894,7 @@ impl<'a> TypeChecker<'a> {
         self.mutables.clear();
         self.scopes.clear();
         self.loop_frames.clear();
+        self.resume_type_stack.clear();
         self.locals.insert("self".into(), Type::Any);
         self.mutables.insert("self".into(), true);
         for p in &cell.params {
@@ -905,9 +915,11 @@ impl<'a> TypeChecker<'a> {
         } else {
             None
         };
+        let saved_return = std::mem::replace(&mut self.current_return_type, return_type.clone());
         for stmt in &cell.body {
             self.check_stmt(stmt, return_type.as_ref(), false);
         }
+        self.current_return_type = saved_return;
     }
 
     /// Report required (non-variadic, no default) parameters that the call
@@ -2278,8 +2290,10 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let saved_locals = self.locals.clone();
                 let saved_mutables = self.mutables.clone();
-                // `break`/`continue` cannot reach loops outside the lambda.
+                // `break`/`continue` and `resume` cannot escape into a lambda body.
                 let saved_loops = std::mem::take(&mut self.loop_frames);
+                let saved_resumes = std::mem::take(&mut self.resume_type_stack);
+                let saved_return = self.current_return_type.take();
                 self.push_scope();
                 let mut param_types = Vec::new();
                 for p in params {
@@ -2291,20 +2305,32 @@ impl<'a> TypeChecker<'a> {
                     self.mutables.insert(p.name.clone(), true);
                     param_types.push(pt);
                 }
-                let ret = if let Some(ref rt) = return_type {
-                    resolve_type_expr(rt, self.symbols)
-                } else {
-                    match body {
-                        LambdaBody::Expr(e) => self.infer_expr(e),
-                        LambdaBody::Block(stmts) => {
-                            for s in stmts {
-                                self.check_stmt(s, None, false);
-                            }
-                            Type::Any
+                let annotated_ret = return_type
+                    .as_ref()
+                    .map(|rt| resolve_type_expr(rt, self.symbols));
+                self.current_return_type = annotated_ret.clone();
+                let ret = match body {
+                    LambdaBody::Expr(e) => {
+                        let body_ty = self.infer_expr(e);
+                        if let Some(ref expected) = annotated_ret {
+                            self.check_compat(expected, &body_ty, e.span().line);
+                            expected.clone()
+                        } else {
+                            body_ty
                         }
+                    }
+                    LambdaBody::Block(stmts) => {
+                        let body_len = stmts.len();
+                        for (i, s) in stmts.iter().enumerate() {
+                            let is_tail = body_len > 0 && i == body_len - 1;
+                            self.check_stmt(s, annotated_ret.as_ref(), is_tail);
+                        }
+                        annotated_ret.unwrap_or(Type::Any)
                     }
                 };
                 self.pop_scope();
+                self.current_return_type = saved_return;
+                self.resume_type_stack = saved_resumes;
                 self.loop_frames = saved_loops;
                 self.locals = saved_locals;
                 self.mutables = saved_mutables;
@@ -2668,13 +2694,19 @@ impl<'a> TypeChecker<'a> {
                 args,
                 span,
             } => {
-                let fq_name = format!("{}.{}", effect_name, operation);
-                let op_info = self.symbols.cells.get(&fq_name).cloned();
                 let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
                     arg_types.push(self.infer_expr(arg));
                 }
+                let op_info = self.lookup_declared_effect_op(effect_name, operation, span.line);
                 if let Some(info) = op_info {
+                    if args.len() != info.params.len() {
+                        self.errors.push(TypeError::ArgCount {
+                            expected: info.params.len(),
+                            actual: args.len(),
+                            line: span.line,
+                        });
+                    }
                     for (idx, arg_ty) in arg_types.iter().enumerate() {
                         if let Some((_, param_ty_expr, _)) = info.params.get(idx) {
                             let expected = resolve_type_expr(param_ty_expr, self.symbols);
@@ -2689,46 +2721,398 @@ impl<'a> TypeChecker<'a> {
                     Type::Any
                 }
             }
-            Expr::HandleExpr { body, handlers, .. } => {
+            Expr::HandleExpr {
+                body,
+                handlers,
+                span,
+            } => {
                 self.push_scope();
-                let mut body_ty = Type::Any;
-                for (idx, stmt) in body.iter().enumerate() {
-                    if idx + 1 == body.len() {
-                        if let Stmt::Expr(es) = stmt {
-                            body_ty = self.infer_expr(&es.expr);
-                            continue;
+                let mut body_tails = Vec::new();
+                self.check_block_and_collect_tails(body, span.line, false, &mut body_tails);
+                self.pop_scope();
+
+                let mut handle_ty: Option<Type> = None;
+                for (tail_ty, tail_line) in body_tails {
+                    match &handle_ty {
+                        None | Some(Type::Any) => handle_ty = Some(tail_ty),
+                        Some(expected) => {
+                            if !Self::compat(expected, &tail_ty) {
+                                self.errors.push(TypeError::Mismatch {
+                                    expected: format!("{}", expected),
+                                    actual: format!("{}", tail_ty),
+                                    line: tail_line,
+                                });
+                            }
                         }
                     }
-                    self.check_stmt(stmt, None, false);
                 }
-                self.pop_scope();
+
+                let mut seen_clauses: HashSet<(String, String)> = HashSet::new();
                 for handler in handlers {
-                    let fq_name = format!("{}.{}", handler.effect_name, handler.operation);
-                    let op_info = self.symbols.cells.get(&fq_name).cloned();
+                    if !seen_clauses
+                        .insert((handler.effect_name.clone(), handler.operation.clone()))
+                    {
+                        self.errors.push(TypeError::Mismatch {
+                            expected: format!(
+                                "unique handler clause for '{}.{}'",
+                                handler.effect_name, handler.operation
+                            ),
+                            actual: format!(
+                                "duplicate handler clause for '{}.{}'",
+                                handler.effect_name, handler.operation
+                            ),
+                            line: handler.span.line,
+                        });
+                    }
+                    let op_info = self.lookup_declared_effect_op(
+                        &handler.effect_name,
+                        &handler.operation,
+                        handler.span.line,
+                    );
+                    if let Some(ref info) = op_info {
+                        if handler.params.len() != info.params.len() {
+                            self.errors.push(TypeError::ArgCount {
+                                expected: info.params.len(),
+                                actual: handler.params.len(),
+                                line: handler.span.line,
+                            });
+                        }
+                    }
+
                     self.push_scope();
                     for (idx, param) in handler.params.iter().enumerate() {
-                        let resolved = resolve_type_expr(&param.ty, self.symbols);
-                        let param_ty = if matches!(resolved, Type::Any) {
-                            op_info
-                                .as_ref()
-                                .and_then(|info| info.params.get(idx))
-                                .map(|(_, ty_expr, _)| resolve_type_expr(ty_expr, self.symbols))
-                                .unwrap_or(Type::Any)
+                        let annotated = resolve_type_expr(&param.ty, self.symbols);
+                        let param_ty = if let Some((_, declared_expr, _)) =
+                            op_info.as_ref().and_then(|info| info.params.get(idx))
+                        {
+                            let declared = resolve_type_expr(declared_expr, self.symbols);
+                            if !matches!(annotated, Type::Any) {
+                                if !Self::compat(&annotated, &declared) {
+                                    self.errors.push(TypeError::Mismatch {
+                                        expected: format!("{}", declared),
+                                        actual: format!("{}", annotated),
+                                        line: param.span.line,
+                                    });
+                                }
+                                annotated
+                            } else {
+                                declared
+                            }
                         } else {
-                            resolved
+                            annotated
                         };
                         self.bind(param.name.clone(), param_ty, false);
                     }
-                    for stmt in &handler.body {
-                        self.check_stmt(stmt, None, false);
+
+                    let expected_resume = op_info
+                        .as_ref()
+                        .and_then(|info| info.return_type.as_ref())
+                        .map(|rt| resolve_type_expr(rt, self.symbols))
+                        .unwrap_or(Type::Any);
+                    self.resume_type_stack.push(expected_resume);
+
+                    let mut aborts = Vec::new();
+                    self.check_block_and_collect_tails(
+                        &handler.body,
+                        handler.span.line,
+                        true,
+                        &mut aborts,
+                    );
+
+                    self.resume_type_stack.pop();
+                    self.pop_scope();
+
+                    for (abort_ty, abort_line) in aborts {
+                        match &handle_ty {
+                            None => handle_ty = Some(abort_ty),
+                            Some(Type::Any) => handle_ty = Some(abort_ty),
+                            Some(expected) => {
+                                if !Self::compat(expected, &abort_ty) {
+                                    self.errors.push(TypeError::Mismatch {
+                                        expected: format!("{}", expected),
+                                        actual: format!("{}", abort_ty),
+                                        line: abort_line,
+                                    });
+                                }
+                            }
+                        }
                     }
+                }
+                handle_ty.unwrap_or(Type::Any)
+            }
+            Expr::ResumeExpr(inner, span) => {
+                let actual_ty = self.infer_expr(inner);
+                match self.resume_type_stack.last().cloned() {
+                    Some(expected_ty) => {
+                        self.check_compat(&expected_ty, &actual_ty, span.line);
+                        if !self.allow_placeholders {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: "tail position of effect handler clause".to_string(),
+                                actual: "non-tail resume(...) (VM resume is tail-resumptive)"
+                                    .to_string(),
+                                line: span.line,
+                            });
+                        }
+                    }
+                    None => {
+                        if !self.allow_placeholders {
+                            self.errors.push(TypeError::Mismatch {
+                                expected: "effect handler clause (`with Effect.op(...) => ...`)"
+                                    .to_string(),
+                                actual: "resume(...) outside of effect handler".to_string(),
+                                line: span.line,
+                            });
+                        }
+                    }
+                }
+                Type::Any
+            }
+        }
+    }
+
+    /// Look up a declared `effect` operation by exact `(effect_name, operation)`.
+    /// Reports mismatches when `effect_name` matches a declared effect with the wrong
+    /// casing or references an undeclared operation on that effect.
+    fn lookup_declared_effect_op(
+        &mut self,
+        effect_name: &str,
+        operation: &str,
+        line: usize,
+    ) -> Option<crate::compiler::resolve::CellInfo> {
+        let declared_effect = self.symbols.effects.get(effect_name).or_else(|| {
+            self.symbols
+                .effects
+                .values()
+                .find(|e| e.name.eq_ignore_ascii_case(effect_name))
+        })?;
+        if declared_effect.name != effect_name {
+            self.errors.push(TypeError::Mismatch {
+                expected: format!("effect '{}'", declared_effect.name),
+                actual: format!("effect '{}'", effect_name),
+                line,
+            });
+            return None;
+        }
+        let fq_name = format!("{}.{}", effect_name, operation);
+        let op_info = if declared_effect.operations.iter().any(|op| op == operation) {
+            self.symbols.cells.get(&fq_name).cloned()
+        } else {
+            None
+        };
+        if op_info.is_none() {
+            self.errors.push(TypeError::Mismatch {
+                expected: format!(
+                    "operation of effect '{}' ({})",
+                    declared_effect.name,
+                    declared_effect.operations.join(", ")
+                ),
+                actual: fq_name,
+                line,
+            });
+            return None;
+        }
+        op_info
+    }
+
+    /// Check enum and integer range exhaustiveness for a `match` statement/expression.
+    fn check_match_exhaustiveness(
+        &mut self,
+        subject_type: &Type,
+        arms: &[MatchArm],
+        covered_variants: &[String],
+        has_catchall: bool,
+        line: usize,
+    ) {
+        if has_catchall {
+            return;
+        }
+        if let Type::Enum(ref name) = subject_type {
+            if let Some(ti) = self.symbols.types.get(name) {
+                if let crate::compiler::resolve::TypeInfoKind::Enum(def) = &ti.kind {
+                    let missing: Vec<_> = def
+                        .variants
+                        .iter()
+                        .filter(|v| !covered_variants.contains(&v.name))
+                        .map(|v| v.name.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.errors.push(TypeError::IncompleteMatch {
+                            enum_name: name.clone(),
+                            missing,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        if *subject_type == Type::Int {
+            check_int_match_exhaustiveness(arms, line, &mut self.errors);
+        }
+    }
+
+    /// Check a `handle` body or handler clause body and collect `(tail_type, line)` for
+    /// every path that yields a value (excluding `return`, `halt`, `break`, `continue`,
+    /// and — when `skip_resume` is true — handler `resume(...)` tails).
+    fn check_block_and_collect_tails(
+        &mut self,
+        stmts: &[Stmt],
+        fallback_line: usize,
+        skip_resume: bool,
+        tails: &mut Vec<(Type, usize)>,
+    ) {
+        let ret_ty = self.current_return_type.clone();
+        if stmts.is_empty() {
+            tails.push((Type::Null, fallback_line));
+            return;
+        }
+        for stmt in &stmts[..stmts.len() - 1] {
+            self.check_stmt(stmt, ret_ty.as_ref(), false);
+        }
+        let last = &stmts[stmts.len() - 1];
+        match last {
+            Stmt::Return(_) | Stmt::Halt(_) | Stmt::Break(_) | Stmt::Continue(_) => {
+                self.check_stmt(last, ret_ty.as_ref(), false);
+            }
+            Stmt::Expr(es) => {
+                self.check_tail_expr(&es.expr, skip_resume, tails);
+            }
+            Stmt::If(if_stmt) => {
+                let ct = self.infer_expr(&if_stmt.condition);
+                self.check_compat(&Type::Bool, &ct, if_stmt.condition.span().line);
+                self.push_scope();
+                self.check_block_and_collect_tails(
+                    &if_stmt.then_body,
+                    if_stmt.span.line,
+                    skip_resume,
+                    tails,
+                );
+                self.pop_scope();
+                if let Some(ref eb) = if_stmt.else_body {
+                    self.push_scope();
+                    self.check_block_and_collect_tails(eb, if_stmt.span.line, skip_resume, tails);
+                    self.pop_scope();
+                } else {
+                    tails.push((Type::Null, if_stmt.span.line));
+                }
+            }
+            Stmt::Match(match_stmt) => {
+                let subject_type = self.infer_expr(&match_stmt.subject);
+                let mut covered_variants = Vec::new();
+                let mut has_catchall = false;
+                if match_stmt.arms.is_empty() {
+                    tails.push((Type::Null, match_stmt.span.line));
+                }
+                for arm in &match_stmt.arms {
+                    self.push_scope();
+                    self.bind_match_pattern(
+                        &arm.pattern,
+                        &subject_type,
+                        &mut covered_variants,
+                        &mut has_catchall,
+                        arm.span.line,
+                    );
+                    self.check_block_and_collect_tails(
+                        &arm.body,
+                        arm.span.line,
+                        skip_resume,
+                        tails,
+                    );
                     self.pop_scope();
                 }
-                body_ty
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    &match_stmt.arms,
+                    &covered_variants,
+                    has_catchall,
+                    match_stmt.span.line,
+                );
             }
-            Expr::ResumeExpr(inner, _) => {
-                self.infer_expr(inner);
-                Type::Any
+            _ => {
+                self.check_stmt(last, ret_ty.as_ref(), false);
+                tails.push((Type::Null, last.span().line));
+            }
+        }
+    }
+
+    fn check_tail_expr(&mut self, expr: &Expr, skip_resume: bool, tails: &mut Vec<(Type, usize)>) {
+        match expr {
+            Expr::ResumeExpr(inner, span) if skip_resume => {
+                let actual_ty = self.infer_expr(inner);
+                if let Some(expected_ty) = self.resume_type_stack.last().cloned() {
+                    self.check_compat(&expected_ty, &actual_ty, span.line);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                let ct = self.infer_expr(cond);
+                self.check_compat(&Type::Bool, &ct, cond.span().line);
+                self.check_tail_expr(then_val, skip_resume, tails);
+                self.check_tail_expr(else_val, skip_resume, tails);
+            }
+            Expr::MatchExpr {
+                subject,
+                arms,
+                span,
+            } => {
+                let subject_type = self.infer_expr(subject);
+                let mut covered_variants = Vec::new();
+                let mut has_catchall = false;
+                if arms.is_empty() {
+                    tails.push((Type::Null, span.line));
+                }
+                for arm in arms {
+                    self.push_scope();
+                    self.bind_match_pattern(
+                        &arm.pattern,
+                        &subject_type,
+                        &mut covered_variants,
+                        &mut has_catchall,
+                        arm.span.line,
+                    );
+                    self.check_block_and_collect_tails(
+                        &arm.body,
+                        arm.span.line,
+                        skip_resume,
+                        tails,
+                    );
+                    self.pop_scope();
+                }
+                self.check_match_exhaustiveness(
+                    &subject_type,
+                    arms,
+                    &covered_variants,
+                    has_catchall,
+                    span.line,
+                );
+            }
+            Expr::WhenExpr {
+                arms,
+                else_body,
+                span,
+            } => {
+                for arm in arms {
+                    let ct = self.infer_expr(&arm.condition);
+                    self.check_compat(&Type::Bool, &ct, arm.condition.span().line);
+                    self.check_tail_expr(&arm.body, skip_resume, tails);
+                }
+                if let Some(eb) = else_body {
+                    self.check_tail_expr(eb, skip_resume, tails);
+                } else {
+                    tails.push((Type::Null, span.line));
+                }
+            }
+            Expr::BlockExpr(stmts, span) => {
+                self.push_scope();
+                self.check_block_and_collect_tails(stmts, span.line, skip_resume, tails);
+                self.pop_scope();
+            }
+            _ => {
+                let ty = self.infer_expr(expr);
+                tails.push((ty, expr.span().line));
             }
         }
     }

@@ -7,7 +7,7 @@ use crate::compiler::resolve::SymbolTable;
 use crate::compiler::tokens::Span;
 use num_bigint::BigInt;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Map a string name to an IntrinsicId, if it corresponds to a built-in function.
 fn get_intrinsic_id(name: &str) -> Option<IntrinsicId> {
@@ -1718,6 +1718,14 @@ fn map_lit_needs_incremental_lowering(pairs: &[(Expr, Expr)]) -> bool {
             .any(|(k, _)| matches!(k, Expr::StringLit(name, _) if name == MAP_SPREAD_KEY))
 }
 
+/// Tracks an active enclosing `handle` body or handler clause so `break` and
+/// `continue` statements can emit matching `HandlePop` cleanup instructions.
+#[derive(Clone, Copy, Debug)]
+enum ActiveHandleScope {
+    Body { clause_count: usize },
+    Clause,
+}
+
 /// Tracks a loop for break/continue patching
 struct LoopContext {
     label: Option<String>,
@@ -1729,6 +1737,9 @@ struct LoopContext {
     /// rather than to `start` (which would skip the increment and cause
     /// infinite loops).
     continue_jumps: Vec<usize>,
+    /// Depth of `active_handle_scopes` when this loop was entered.
+    /// `break`/`continue` targeting this loop must unwind any handle scopes above this depth.
+    handle_scope_depth: usize,
 }
 
 struct Lowerer<'a> {
@@ -1752,6 +1763,11 @@ struct Lowerer<'a> {
     /// Accumulated effect handler metadata for the current cell being lowered.
     /// Each entry corresponds to one HandlePush instruction emitted.
     effect_handler_metas: Vec<LirEffectHandlerMeta>,
+    /// Nesting depth of active `handle` bodies and handler clauses in the current cell.
+    /// When `> 0`, `OpCode::TailCall` is disabled so `OpCode::Return` cleans up handlers.
+    handle_depth: usize,
+    /// Stack of active `handle` bodies and handler clauses in the current cell.
+    active_handle_scopes: Vec<ActiveHandleScope>,
     /// Parameter lists of the module's top-level cells: (name, default, variadic).
     /// Used to bind named arguments by name and to fill in defaults at call sites.
     cell_params: HashMap<String, Vec<(String, Option<Expr>, bool)>>,
@@ -1782,7 +1798,28 @@ impl<'a> Lowerer<'a> {
             defer_flags: Vec::new(),
             pending_loop_result: None,
             effect_handler_metas: Vec::new(),
+            handle_depth: 0,
+            active_handle_scopes: Vec::new(),
             cell_params: HashMap::new(),
+        }
+    }
+
+    /// Emit `HandlePop` instructions in reverse order for every active `handle`
+    /// body or handler clause entered after `target_depth`.
+    fn emit_handle_pops_to_depth(&self, target_depth: usize, instrs: &mut Vec<Instruction>) {
+        if target_depth < self.active_handle_scopes.len() {
+            for scope in self.active_handle_scopes[target_depth..].iter().rev() {
+                match *scope {
+                    ActiveHandleScope::Body { clause_count } => {
+                        for _ in 0..clause_count {
+                            instrs.push(Instruction::ax(OpCode::HandlePop, 0));
+                        }
+                    }
+                    ActiveHandleScope::Clause => {
+                        instrs.push(Instruction::ax(OpCode::HandlePop, 1));
+                    }
+                }
+            }
         }
     }
 
@@ -2254,8 +2291,10 @@ impl<'a> Lowerer<'a> {
         // Save and reset defer stack for this cell scope
         let saved_defers = std::mem::take(&mut self.defer_stack);
         let saved_defer_flags = std::mem::take(&mut self.defer_flags);
-        // Save and reset effect handler metas for this cell scope
+        // Save and reset effect handler state for this cell scope
         let saved_metas = std::mem::take(&mut self.effect_handler_metas);
+        let saved_handle_depth = std::mem::take(&mut self.handle_depth);
+        let saved_active_handle_scopes = std::mem::take(&mut self.active_handle_scopes);
 
         // Allocate param registers
         let params: Vec<LirParam> = cell
@@ -2354,6 +2393,8 @@ impl<'a> Lowerer<'a> {
         self.defer_stack = saved_defers;
         self.defer_flags = saved_defer_flags;
         let effect_handler_metas = std::mem::replace(&mut self.effect_handler_metas, saved_metas);
+        self.handle_depth = saved_handle_depth;
+        self.active_handle_scopes = saved_active_handle_scopes;
 
         // Peephole optimizations
         hoist_loop_invariants(&mut instructions);
@@ -2486,6 +2527,7 @@ impl<'a> Lowerer<'a> {
                     result_reg: None,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    handle_scope_depth: self.active_handle_scopes.len(),
                 });
 
                 // If there's a filter condition, skip the body if it's false
@@ -2580,11 +2622,12 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::Return(rs) => {
                 // Tail call optimization: if returning a direct call to a
-                // user-defined cell with no pending defers, emit TailCall
+                // user-defined cell with no pending defers and outside any
+                // active `handle` body or handler clause, emit TailCall
                 // instead of Call+Return.  Only applies to plain cell calls —
                 // intrinsics, tool calls, record/enum constructors are excluded
                 // because they lower to different opcodes.
-                if self.defer_stack.is_empty() {
+                if self.defer_stack.is_empty() && self.handle_depth == 0 {
                     if let Expr::Call(ref callee, ref args, _) = rs.value {
                         if let Expr::Ident(ref name, _) = **callee {
                             let is_user_cell = self.symbols.cells.contains_key(name);
@@ -2725,6 +2768,7 @@ impl<'a> Lowerer<'a> {
                     result_reg: None,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    handle_scope_depth: self.active_handle_scopes.len(),
                 });
 
                 let cond_reg = self.lower_expr(&ws.condition, ra, consts, instrs);
@@ -2766,6 +2810,7 @@ impl<'a> Lowerer<'a> {
                     result_reg,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    handle_scope_depth: self.active_handle_scopes.len(),
                 });
 
                 for s in &ls.body {
@@ -2785,8 +2830,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Break(bs) => {
-                // `break <value>`: evaluate it and store it in the target loop's
-                // result register before jumping out.
+                // `break <value>`: evaluate it while still inside any active
+                // `handle` scope, unwind any crossed `handle` boundaries, and
+                // jump out of the target loop.
                 let target_idx = if let Some(label) = &bs.label {
                     self.loop_stack
                         .iter()
@@ -2800,6 +2846,10 @@ impl<'a> Lowerer<'a> {
                         instrs.push(Instruction::abc(OpCode::Move, dest, v, 0));
                     }
                 }
+                if let Some(i) = target_idx {
+                    let target_depth = self.loop_stack[i].handle_scope_depth;
+                    self.emit_handle_pops_to_depth(target_depth, instrs);
+                }
                 let jmp_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // patched when the loop ends
                 if let Some(i) = target_idx {
@@ -2807,18 +2857,21 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Continue(cs) => {
+                let target_idx = if let Some(label) = &cs.label {
+                    self.loop_stack
+                        .iter()
+                        .rposition(|ctx| ctx.label.as_deref() == Some(label))
+                } else {
+                    self.loop_stack.len().checked_sub(1)
+                };
+                if let Some(i) = target_idx {
+                    let target_depth = self.loop_stack[i].handle_scope_depth;
+                    self.emit_handle_pops_to_depth(target_depth, instrs);
+                }
                 let jmp_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // placeholder
-                let target = if let Some(label) = &cs.label {
-                    self.loop_stack
-                        .iter_mut()
-                        .rev()
-                        .find(|ctx| ctx.label.as_deref() == Some(label))
-                } else {
-                    self.loop_stack.last_mut()
-                };
-                if let Some(ctx) = target {
-                    ctx.continue_jumps.push(jmp_idx);
+                if let Some(i) = target_idx {
+                    self.loop_stack[i].continue_jumps.push(jmp_idx);
                 }
             }
             Stmt::Emit(es) => {
@@ -2914,12 +2967,17 @@ impl<'a> Lowerer<'a> {
         let jmp_to_else = instrs.len();
         instrs.push(Instruction::sax(OpCode::Jmp, 0)); // placeholder
 
+        // Snapshot lexical bindings so shadowing `let` bindings in `then`
+        // cannot leak into `else` or enclosing code.
+        let saved_bindings = ra.snapshot_bindings();
+
         // Then branch
         self.lower_branch_as_tail(&ifs.then_body, result_reg, ra, consts, instrs);
         let jmp_over_else = instrs.len();
         instrs.push(Instruction::sax(OpCode::Jmp, 0)); // placeholder
 
         // Else branch
+        ra.restore_bindings(saved_bindings.clone());
         let else_start = instrs.len();
         instrs[jmp_to_else] = Instruction::sax(OpCode::Jmp, (else_start - jmp_to_else - 1) as i32);
 
@@ -2939,6 +2997,7 @@ impl<'a> Lowerer<'a> {
             instrs.push(Instruction::abc(OpCode::LoadNil, result_reg, 0, 0));
         }
 
+        ra.restore_bindings(saved_bindings);
         let end = instrs.len();
         instrs[jmp_over_else] = Instruction::sax(OpCode::Jmp, (end - jmp_over_else - 1) as i32);
     }
@@ -3049,6 +3108,7 @@ impl<'a> Lowerer<'a> {
             result_reg: None,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
+            handle_scope_depth: self.active_handle_scopes.len(),
         });
 
         // Optional filter
@@ -4768,25 +4828,23 @@ impl<'a> Lowerer<'a> {
                 body,
                 ..
             } => {
-                // Collect identifiers referenced in the lambda body
+                // Collect free identifiers referenced in the lambda body,
+                // excluding parameters and local bindings introduced inside it.
                 let mut referenced = Vec::new();
+                let mut bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
                 match body {
-                    LambdaBody::Expr(e) => collect_free_idents_expr(e, &mut referenced),
+                    LambdaBody::Expr(e) => collect_free_idents_expr(e, &bound, &mut referenced),
                     LambdaBody::Block(stmts) => {
                         for s in stmts {
-                            collect_free_idents_stmt(s, &mut referenced);
+                            collect_free_idents_stmt(s, &mut bound, &mut referenced);
                         }
                     }
                 }
 
                 // Determine which referenced names are captures from the enclosing scope
-                let param_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
                 let mut captures: Vec<(String, u8)> = Vec::new(); // (name, outer_reg)
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 for name in &referenced {
-                    if param_names.contains(&name.as_str()) {
-                        continue;
-                    }
                     if !seen.insert(name.clone()) {
                         continue;
                     }
@@ -4833,9 +4891,12 @@ impl<'a> Lowerer<'a> {
                     });
                 }
 
-                // Save and reset defer stack for lambda scope
+                // Save and reset defer stack and effect handler state for lambda scope
                 let saved_defers = std::mem::take(&mut self.defer_stack);
                 let saved_defer_flags = std::mem::take(&mut self.defer_flags);
+                let saved_metas = std::mem::take(&mut self.effect_handler_metas);
+                let saved_handle_depth = std::mem::take(&mut self.handle_depth);
+                let saved_active_handle_scopes = std::mem::take(&mut self.active_handle_scopes);
 
                 match body {
                     LambdaBody::Expr(e) => {
@@ -4865,6 +4926,10 @@ impl<'a> Lowerer<'a> {
                 Self::prepend_defer_flag_init(&self.defer_flags, &mut linstrs);
                 self.defer_stack = saved_defers;
                 self.defer_flags = saved_defer_flags;
+                let lambda_effect_handler_metas =
+                    std::mem::replace(&mut self.effect_handler_metas, saved_metas);
+                self.handle_depth = saved_handle_depth;
+                self.active_handle_scopes = saved_active_handle_scopes;
 
                 let proto_idx = self.lambda_cells.len() as u16;
                 self.lambda_cells.push(LirCell {
@@ -4874,7 +4939,7 @@ impl<'a> Lowerer<'a> {
                     registers: lra.max_regs(),
                     constants: lconsts,
                     instructions: linstrs,
-                    effect_handler_metas: vec![],
+                    effect_handler_metas: lambda_effect_handler_metas,
                 });
 
                 let dest = ra.alloc_temp();
@@ -5467,9 +5532,11 @@ impl<'a> Lowerer<'a> {
             Expr::MatchExpr { subject, arms, .. } => {
                 let subj_reg = self.lower_expr(subject, ra, consts, instrs);
                 let dest = ra.alloc_temp();
+                instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                 let mut end_jumps = Vec::new();
 
                 for arm in arms {
+                    let saved_bindings = ra.snapshot_bindings();
                     let mut fail_jumps = Vec::new();
                     self.lower_match_pattern(
                         &arm.pattern,
@@ -5481,21 +5548,9 @@ impl<'a> Lowerer<'a> {
                     );
 
                     // Lower arm body; last statement's value goes into dest
-                    for (idx, s) in arm.body.iter().enumerate() {
-                        if idx == arm.body.len() - 1 {
-                            if let Stmt::Expr(es) = s {
-                                let val = self.lower_expr(&es.expr, ra, consts, instrs);
-                                instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
-                            } else if let Stmt::Return(rs) = s {
-                                let val = self.lower_expr(&rs.value, ra, consts, instrs);
-                                instrs.push(Instruction::abc(OpCode::Return, val, 1, 0));
-                            } else {
-                                self.lower_stmt(s, ra, consts, instrs);
-                            }
-                        } else {
-                            self.lower_stmt(s, ra, consts, instrs);
-                        }
-                    }
+                    self.lower_branch_as_tail(&arm.body, dest, ra, consts, instrs);
+                    ra.restore_bindings(saved_bindings);
+
                     end_jumps.push(instrs.len());
                     instrs.push(Instruction::sax(OpCode::Jmp, 0));
 
@@ -5696,6 +5751,13 @@ impl<'a> Lowerer<'a> {
                 args,
                 ..
             } => {
+                assert!(
+                    args.len() < u8::MAX as usize,
+                    "perform '{}.{}' exceeds maximum of {} arguments",
+                    effect_name,
+                    operation,
+                    u8::MAX - 1
+                );
                 // First, lower all args to get their register locations
                 let mut arg_regs = Vec::new();
                 for arg in args {
@@ -5713,13 +5775,46 @@ impl<'a> Lowerer<'a> {
                         instrs.push(Instruction::abc(OpCode::Move, target, *ar, 0));
                     }
                 }
-                // Load effect_name and operation as constants
-                let eff_kidx = consts.len() as u16;
-                consts.push(Constant::String(effect_name.clone()));
-                let op_kidx = consts.len() as u16;
-                consts.push(Constant::String(operation.clone()));
+                // Load effect_name and operation as constants, deduplicating
+                // within the 8-bit constant index range (0..=255) so repeated
+                // `perform` sites do not exhaust the 8-bit operand space.
+                let eff_kidx = consts
+                    .iter()
+                    .take(usize::from(u8::MAX) + 1)
+                    .position(|c| matches!(c, Constant::String(s) if s == effect_name))
+                    .unwrap_or_else(|| {
+                        let idx = consts.len();
+                        consts.push(Constant::String(effect_name.clone()));
+                        idx
+                    });
+                let op_kidx = consts
+                    .iter()
+                    .take(usize::from(u8::MAX) + 1)
+                    .position(|c| matches!(c, Constant::String(s) if s == operation))
+                    .unwrap_or_else(|| {
+                        let idx = consts.len();
+                        consts.push(Constant::String(operation.clone()));
+                        idx
+                    });
+                assert!(
+                    eff_kidx <= u8::MAX as usize && op_kidx <= u8::MAX as usize,
+                    "perform '{}.{}' constant index exceeds 8-bit opcode encoding limit",
+                    effect_name,
+                    operation
+                );
+                // Place supplied argument count in `dest` before Perform so the VM
+                // verifies exact arity against the matched handler clause (no
+                // silent Null fallback or adjacent register reads).
+                let argc_kidx = consts.len();
+                assert!(
+                    argc_kidx <= u16::MAX as usize,
+                    "constant pool overflow while lowering perform '{}.{}'",
+                    effect_name,
+                    operation
+                );
+                consts.push(Constant::Int(args.len() as i64));
+                instrs.push(Instruction::abx(OpCode::LoadK, dest, argc_kidx as u16));
                 // Perform opcode: A=dest, B=effect_name const, C=operation const
-                // We use bx to pack both indices: effect in b, operation in c
                 instrs.push(Instruction::abc(
                     OpCode::Perform,
                     dest,
@@ -5730,17 +5825,36 @@ impl<'a> Lowerer<'a> {
             }
             Expr::HandleExpr { body, handlers, .. } => {
                 let dest = ra.alloc_temp();
+                let saved_hw = ra.pin_live_temps();
 
                 // Emit one HandlePush per handler clause (each with its own metadata).
                 // HandlePush uses abx encoding: a = meta_index, bx = offset to handler code.
                 // Offsets and param_base are patched after handler code is emitted.
+                assert!(
+                    handlers.len() <= u8::MAX as usize,
+                    "handle expression exceeds maximum of {} handler clauses",
+                    u8::MAX
+                );
                 let mut handle_push_indices: Vec<(usize, usize)> = Vec::new();
                 for (clause_idx, handler) in handlers.iter().enumerate() {
                     let meta_idx = self.effect_handler_metas.len();
+                    assert!(
+                        meta_idx <= u8::MAX as usize,
+                        "cell exceeds maximum of {} inline effect handler clauses",
+                        u8::MAX
+                    );
+                    let param_count = u8::try_from(handler.params.len()).unwrap_or_else(|_| {
+                        panic!(
+                            "effect handler '{}.{}' exceeds maximum of {} parameters",
+                            handler.effect_name,
+                            handler.operation,
+                            u8::MAX
+                        )
+                    });
                     self.effect_handler_metas.push(LirEffectHandlerMeta {
                         effect_name: handler.effect_name.clone(),
                         operation: handler.operation.clone(),
-                        param_count: handler.params.len() as u8,
+                        param_count,
                         handler_ip: 0, // patched later
                         param_base: None,
                         group_offset: clause_idx as u8,
@@ -5751,21 +5865,17 @@ impl<'a> Lowerer<'a> {
                     handle_push_indices.push((push_idx, meta_idx));
                 }
 
-                // Emit body code; capture the last expression's value into dest
-                for (idx, stmt) in body.iter().enumerate() {
-                    if idx == body.len() - 1 {
-                        if let Stmt::Expr(es) = stmt {
-                            let val = self.lower_expr(&es.expr, ra, consts, instrs);
-                            if val != dest {
-                                instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
-                            }
-                        } else {
-                            self.lower_stmt(stmt, ra, consts, instrs);
-                        }
-                    } else {
-                        self.lower_stmt(stmt, ra, consts, instrs);
-                    }
-                }
+                // Emit body code in its own lexical binding snapshot so `let` bindings
+                // inside `handle` body cannot shadow outer variables seen by handler clauses.
+                let saved_outer_bindings = ra.snapshot_bindings();
+                self.handle_depth += 1;
+                self.active_handle_scopes.push(ActiveHandleScope::Body {
+                    clause_count: handlers.len(),
+                });
+                self.lower_branch_as_tail(body, dest, ra, consts, instrs);
+                self.active_handle_scopes.pop();
+                self.handle_depth -= 1;
+                ra.restore_bindings(saved_outer_bindings.clone());
 
                 // Emit HandlePop for each handler (in reverse order — LIFO)
                 for _ in handlers {
@@ -5776,9 +5886,10 @@ impl<'a> Lowerer<'a> {
                 let jmp_past_handlers_idx = instrs.len();
                 instrs.push(Instruction::sax(OpCode::Jmp, 0)); // patched later
 
-                // Prevent handler temporaries from aliasing body temporaries in the
-                // same cell (which may be live across an in-frame perform/resume).
-                ra.clear_free_temps();
+                // Pin live body temporaries so `free_statement_temps()` inside
+                // handler clauses cannot clobber registers live across an
+                // in-frame perform/resume (e.g. `100 + perform Ask.get()`).
+                let _ = ra.pin_live_temps();
 
                 // Emit handler code blocks, one per handler clause.
                 // Record the start IP and parameter register base, then patch HandlePush.
@@ -5787,13 +5898,19 @@ impl<'a> Lowerer<'a> {
                     let handler_code_start = instrs.len();
                     let (push_idx, meta_idx) = handle_push_indices[i];
                     let offset = handler_code_start - push_idx;
+                    assert!(
+                        offset <= u16::MAX as usize,
+                        "effect handler jump offset exceeds 16-bit encoding limit"
+                    );
 
-                    let param_count = handler.params.len() as u8;
-                    let param_base = if param_count > 0 {
-                        Some(ra.alloc_block(param_count))
+                    let param_count = self.effect_handler_metas[meta_idx].param_count;
+                    // Always record `Some(base)` for compiled handlers (including 0-arg clauses)
+                    // so the VM enforces exact arity against the `perform` site.
+                    let param_base = Some(if param_count > 0 {
+                        ra.alloc_block(param_count)
                     } else {
-                        None
-                    };
+                        0
+                    });
 
                     // Patch the HandlePush instruction with the correct offset
                     instrs[push_idx] =
@@ -5803,41 +5920,26 @@ impl<'a> Lowerer<'a> {
                     self.effect_handler_metas[meta_idx].handler_ip = handler_code_start;
                     self.effect_handler_metas[meta_idx].param_base = param_base;
 
-                    // Bind handler parameters (saving any shadowed names)
-                    let mut saved_bindings: Vec<(String, Option<u8>)> =
-                        Vec::with_capacity(handler.params.len());
+                    // Bind handler parameters inside a fresh snapshot of outer bindings
+                    // so clause locals/params cannot leak into sibling clauses or enclosing code.
+                    ra.restore_bindings(saved_outer_bindings.clone());
                     if let Some(base_reg) = param_base {
                         for (p_idx, param) in handler.params.iter().enumerate() {
-                            saved_bindings.push((param.name.clone(), ra.lookup(&param.name)));
                             ra.bind(&param.name, base_reg + p_idx as u8);
                         }
                     }
 
                     // Emit handler body; if the handler aborts without calling `resume`,
-                    // capture the last expression's value into `dest`.
-                    for (stmt_idx, stmt) in handler.body.iter().enumerate() {
-                        if stmt_idx + 1 == handler.body.len() {
-                            if let Stmt::Expr(es) = stmt {
-                                let val = self.lower_expr(&es.expr, ra, consts, instrs);
-                                if val != dest {
-                                    instrs.push(Instruction::abc(OpCode::Move, dest, val, 0));
-                                }
-                            } else {
-                                self.lower_stmt(stmt, ra, consts, instrs);
-                            }
-                        } else {
-                            self.lower_stmt(stmt, ra, consts, instrs);
-                        }
-                    }
+                    // capture the tail value (including `if`/`match` branches) into `dest`
+                    // (or `Null` if the clause does not end in a value).
+                    self.handle_depth += 1;
+                    self.active_handle_scopes.push(ActiveHandleScope::Clause);
+                    self.lower_branch_as_tail(&handler.body, dest, ra, consts, instrs);
+                    self.active_handle_scopes.pop();
+                    self.handle_depth -= 1;
 
-                    // Restore any shadowed bindings
-                    for (name, old_reg) in saved_bindings.into_iter().rev() {
-                        if let Some(reg) = old_reg {
-                            ra.bind(&name, reg);
-                        } else {
-                            ra.unbind(&name);
-                        }
-                    }
+                    // Restore outer lexical bindings
+                    ra.restore_bindings(saved_outer_bindings.clone());
 
                     // Reached only when the handler aborts instead of calling `resume`:
                     // discard the abandoned continuation and skip remaining handler clauses.
@@ -5856,6 +5958,7 @@ impl<'a> Lowerer<'a> {
                     instrs[end_jmp_idx] = Instruction::sax(OpCode::Jmp, end_offset);
                 }
 
+                ra.unpin_live_temps(saved_hw);
                 dest
             }
             Expr::ResumeExpr(inner, _) => {
@@ -5942,58 +6045,123 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-/// Collect identifiers referenced in an expression (non-recursive into lambdas).
-fn collect_free_idents_expr(expr: &Expr, out: &mut Vec<String>) {
+/// Collect pattern-bound variable names into `bound`, while also scanning any
+/// expressions embedded in the pattern (guards, ranges, literals) for free idents.
+fn collect_pattern_bound_idents(
+    pattern: &Pattern,
+    bound: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    match pattern {
+        Pattern::Literal(e) => collect_free_idents_expr(e, bound, out),
+        Pattern::Variant(_, inner, _) => {
+            if let Some(pat) = inner {
+                collect_pattern_bound_idents(pat, bound, out);
+            }
+        }
+        Pattern::Wildcard(_) => {}
+        Pattern::Ident(name, _) => {
+            bound.insert(name.clone());
+        }
+        Pattern::Guard {
+            inner, condition, ..
+        } => {
+            collect_pattern_bound_idents(inner, bound, out);
+            collect_free_idents_expr(condition, bound, out);
+        }
+        Pattern::Or { patterns, .. } => {
+            for p in patterns {
+                collect_pattern_bound_idents(p, bound, out);
+            }
+        }
+        Pattern::ListDestructure { elements, rest, .. } => {
+            for e in elements {
+                collect_pattern_bound_idents(e, bound, out);
+            }
+            if let Some(r) = rest {
+                bound.insert(r.clone());
+            }
+        }
+        Pattern::TupleDestructure { elements, .. } => {
+            for e in elements {
+                collect_pattern_bound_idents(e, bound, out);
+            }
+        }
+        Pattern::RecordDestructure { fields, .. } => {
+            for (field_name, pat) in fields {
+                if let Some(p) = pat {
+                    collect_pattern_bound_idents(p, bound, out);
+                } else {
+                    bound.insert(field_name.clone());
+                }
+            }
+        }
+        Pattern::TypeCheck { name, .. } => {
+            bound.insert(name.clone());
+        }
+        Pattern::Range { start, end, .. } => {
+            collect_free_idents_expr(start, bound, out);
+            collect_free_idents_expr(end, bound, out);
+        }
+    }
+}
+
+/// Collect free identifiers referenced in an expression, excluding names in `bound`.
+fn collect_free_idents_expr(expr: &Expr, bound: &HashSet<String>, out: &mut Vec<String>) {
     match expr {
-        Expr::Ident(name, _) => out.push(name.clone()),
+        Expr::Ident(name, _) => {
+            if !bound.contains(name) {
+                out.push(name.clone());
+            }
+        }
         Expr::BinOp(lhs, _, rhs, _) => {
-            collect_free_idents_expr(lhs, out);
-            collect_free_idents_expr(rhs, out);
+            collect_free_idents_expr(lhs, bound, out);
+            collect_free_idents_expr(rhs, bound, out);
         }
         Expr::Pipe { left, right, .. } => {
-            collect_free_idents_expr(left, out);
-            collect_free_idents_expr(right, out);
+            collect_free_idents_expr(left, bound, out);
+            collect_free_idents_expr(right, bound, out);
         }
-        Expr::UnaryOp(_, inner, _) => collect_free_idents_expr(inner, out),
+        Expr::UnaryOp(_, inner, _) => collect_free_idents_expr(inner, bound, out),
         Expr::Call(callee, args, _) | Expr::ToolCall(callee, args, _) => {
-            collect_free_idents_expr(callee, out);
+            collect_free_idents_expr(callee, bound, out);
             for arg in args {
                 match arg {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        collect_free_idents_expr(e, out);
+                        collect_free_idents_expr(e, bound, out);
                     }
                 }
             }
         }
-        Expr::DotAccess(obj, _, _) => collect_free_idents_expr(obj, out),
+        Expr::DotAccess(obj, _, _) => collect_free_idents_expr(obj, bound, out),
         Expr::IndexAccess(obj, idx, _) => {
-            collect_free_idents_expr(obj, out);
-            collect_free_idents_expr(idx, out);
+            collect_free_idents_expr(obj, bound, out);
+            collect_free_idents_expr(idx, bound, out);
         }
         Expr::ListLit(elems, _) | Expr::TupleLit(elems, _) | Expr::SetLit(elems, _) => {
             for e in elems {
-                collect_free_idents_expr(e, out);
+                collect_free_idents_expr(e, bound, out);
             }
         }
         Expr::MapLit(pairs, _) => {
             for (k, v) in pairs {
-                collect_free_idents_expr(k, out);
-                collect_free_idents_expr(v, out);
+                collect_free_idents_expr(k, bound, out);
+                collect_free_idents_expr(v, bound, out);
             }
         }
         Expr::RecordLit(_, fields, _) => {
             for (_, v) in fields {
-                collect_free_idents_expr(v, out);
+                collect_free_idents_expr(v, bound, out);
             }
         }
         Expr::StringInterp(segs, _) => {
             for seg in segs {
                 match seg {
                     StringSegment::Interpolation(e) => {
-                        collect_free_idents_expr(e, out);
+                        collect_free_idents_expr(e, bound, out);
                     }
                     StringSegment::FormattedInterpolation(e, _) => {
-                        collect_free_idents_expr(e, out);
+                        collect_free_idents_expr(e, bound, out);
                     }
                     StringSegment::Literal(_) => {}
                 }
@@ -6005,188 +6173,246 @@ fn collect_free_idents_expr(expr: &Expr, out: &mut Vec<String>) {
             else_val,
             ..
         } => {
-            collect_free_idents_expr(cond, out);
-            collect_free_idents_expr(then_val, out);
-            collect_free_idents_expr(else_val, out);
+            collect_free_idents_expr(cond, bound, out);
+            collect_free_idents_expr(then_val, bound, out);
+            collect_free_idents_expr(else_val, bound, out);
         }
         Expr::NullCoalesce(l, r, _) => {
-            collect_free_idents_expr(l, out);
-            collect_free_idents_expr(r, out);
+            collect_free_idents_expr(l, bound, out);
+            collect_free_idents_expr(r, bound, out);
         }
-        Expr::NullSafeAccess(obj, _, _) => collect_free_idents_expr(obj, out),
+        Expr::NullSafeAccess(obj, _, _) => collect_free_idents_expr(obj, bound, out),
         Expr::NullSafeIndex(obj, idx, _) => {
-            collect_free_idents_expr(obj, out);
-            collect_free_idents_expr(idx, out);
+            collect_free_idents_expr(obj, bound, out);
+            collect_free_idents_expr(idx, bound, out);
         }
         Expr::NullAssert(inner, _)
         | Expr::SpreadExpr(inner, _)
         | Expr::TryExpr(inner, _)
-        | Expr::AwaitExpr(inner, _) => {
-            collect_free_idents_expr(inner, out);
+        | Expr::AwaitExpr(inner, _)
+        | Expr::ResumeExpr(inner, _) => {
+            collect_free_idents_expr(inner, bound, out);
         }
         Expr::TryElse {
             expr: inner,
+            error_binding,
             handler,
             ..
         } => {
-            collect_free_idents_expr(inner, out);
-            collect_free_idents_expr(handler, out);
+            collect_free_idents_expr(inner, bound, out);
+            let mut handler_bound = bound.clone();
+            handler_bound.insert(error_binding.clone());
+            collect_free_idents_expr(handler, &handler_bound, out);
         }
-        Expr::ExpectSchema(inner, _, _) => collect_free_idents_expr(inner, out),
+        Expr::ExpectSchema(inner, _, _) => collect_free_idents_expr(inner, bound, out),
         Expr::IsType { expr: inner, .. } | Expr::TypeCast { expr: inner, .. } => {
-            collect_free_idents_expr(inner, out);
+            collect_free_idents_expr(inner, bound, out);
         }
-        Expr::RoleBlock(_, content, _) => collect_free_idents_expr(content, out),
+        Expr::RoleBlock(_, content, _) => collect_free_idents_expr(content, bound, out),
         Expr::RangeExpr { start, end, .. } => {
             if let Some(s) = start {
-                collect_free_idents_expr(s, out);
+                collect_free_idents_expr(s, bound, out);
             }
             if let Some(e) = end {
-                collect_free_idents_expr(e, out);
+                collect_free_idents_expr(e, bound, out);
             }
         }
         Expr::Comprehension {
             body,
+            var,
             iter,
             extra_clauses,
             condition,
             ..
         } => {
-            collect_free_idents_expr(body, out);
-            collect_free_idents_expr(iter, out);
+            collect_free_idents_expr(iter, bound, out);
+            let mut comp_bound = bound.clone();
+            comp_bound.insert(var.clone());
             for clause in extra_clauses {
-                collect_free_idents_expr(&clause.iter, out);
+                collect_free_idents_expr(&clause.iter, &comp_bound, out);
+                comp_bound.insert(clause.var.clone());
             }
             if let Some(c) = condition {
-                collect_free_idents_expr(c, out);
+                collect_free_idents_expr(c, &comp_bound, out);
             }
+            collect_free_idents_expr(body, &comp_bound, out);
         }
-        Expr::Lambda { body, .. } => {
-            // Don't recurse into nested lambdas - they handle their own captures
+        Expr::Lambda { params, body, .. } => {
+            // Nested lambdas still need outer captures forwarded through enclosing
+            // lambdas, excluding the nested lambda's own parameters.
+            let mut inner_bound = bound.clone();
+            for p in params {
+                inner_bound.insert(p.name.clone());
+            }
             match body {
-                LambdaBody::Expr(e) => collect_free_idents_expr(e, out),
+                LambdaBody::Expr(e) => collect_free_idents_expr(e, &inner_bound, out),
                 LambdaBody::Block(stmts) => {
                     for s in stmts {
-                        collect_free_idents_stmt(s, out);
+                        collect_free_idents_stmt(s, &mut inner_bound, out);
                     }
                 }
             }
         }
         Expr::MatchExpr { subject, arms, .. } => {
-            collect_free_idents_expr(subject, out);
+            collect_free_idents_expr(subject, bound, out);
             for arm in arms {
+                let mut arm_bound = bound.clone();
+                collect_pattern_bound_idents(&arm.pattern, &mut arm_bound, out);
                 for s in &arm.body {
-                    collect_free_idents_stmt(s, out);
+                    collect_free_idents_stmt(s, &mut arm_bound, out);
                 }
             }
         }
         Expr::BlockExpr(stmts, _) => {
+            let mut block_bound = bound.clone();
             for s in stmts {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut block_bound, out);
             }
         }
         Expr::WhenExpr {
             arms, else_body, ..
         } => {
             for arm in arms {
-                collect_free_idents_expr(&arm.condition, out);
-                collect_free_idents_expr(&arm.body, out);
+                collect_free_idents_expr(&arm.condition, bound, out);
+                collect_free_idents_expr(&arm.body, bound, out);
             }
             if let Some(eb) = else_body {
-                collect_free_idents_expr(eb, out);
+                collect_free_idents_expr(eb, bound, out);
             }
         }
         Expr::ComptimeExpr(inner, _) => {
-            collect_free_idents_expr(inner, out);
+            collect_free_idents_expr(inner, bound, out);
+        }
+        Expr::Perform { args, .. } => {
+            for arg in args {
+                collect_free_idents_expr(arg, bound, out);
+            }
+        }
+        Expr::HandleExpr { body, handlers, .. } => {
+            let mut body_bound = bound.clone();
+            for s in body {
+                collect_free_idents_stmt(s, &mut body_bound, out);
+            }
+            for handler in handlers {
+                let mut handler_bound = bound.clone();
+                for p in &handler.params {
+                    handler_bound.insert(p.name.clone());
+                }
+                for s in &handler.body {
+                    collect_free_idents_stmt(s, &mut handler_bound, out);
+                }
+            }
         }
         _ => {
-            // Leaf expressions (literals, range bounds, etc.) contain no free identifiers.
+            // Leaf expressions (literals, etc.) contain no free identifiers.
         }
     }
 }
 
-fn collect_free_idents_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+fn collect_free_idents_stmt(stmt: &Stmt, bound: &mut HashSet<String>, out: &mut Vec<String>) {
     match stmt {
-        Stmt::Let(ls) => collect_free_idents_expr(&ls.value, out),
+        Stmt::Let(ls) => {
+            collect_free_idents_expr(&ls.value, bound, out);
+            if let Some(ref pattern) = ls.pattern {
+                collect_pattern_bound_idents(pattern, bound, out);
+            } else {
+                bound.insert(ls.name.clone());
+            }
+        }
         Stmt::Assign(a) => {
-            collect_free_idents_expr(&a.value, out);
+            collect_free_idents_expr(&a.value, bound, out);
             // Also collect free idents from Index/Field target base expressions
             match &a.target {
                 AssignTarget::Index(base, idx) => {
-                    collect_free_idents_expr(base, out);
-                    collect_free_idents_expr(idx, out);
+                    collect_free_idents_expr(base, bound, out);
+                    collect_free_idents_expr(idx, bound, out);
                 }
                 AssignTarget::Field(base, _) => {
-                    collect_free_idents_expr(base, out);
+                    collect_free_idents_expr(base, bound, out);
                 }
                 AssignTarget::Variable(_) => {}
             }
         }
-        Stmt::Return(r) => collect_free_idents_expr(&r.value, out),
-        Stmt::Halt(h) => collect_free_idents_expr(&h.message, out),
-        Stmt::Expr(e) => collect_free_idents_expr(&e.expr, out),
-        Stmt::Emit(e) => collect_free_idents_expr(&e.value, out),
+        Stmt::Return(r) => collect_free_idents_expr(&r.value, bound, out),
+        Stmt::Halt(h) => collect_free_idents_expr(&h.message, bound, out),
+        Stmt::Expr(e) => collect_free_idents_expr(&e.expr, bound, out),
+        Stmt::Emit(e) => collect_free_idents_expr(&e.value, bound, out),
         Stmt::If(ifs) => {
-            collect_free_idents_expr(&ifs.condition, out);
+            collect_free_idents_expr(&ifs.condition, bound, out);
+            let mut then_bound = bound.clone();
             for s in &ifs.then_body {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut then_bound, out);
             }
             if let Some(ref eb) = ifs.else_body {
+                let mut else_bound = bound.clone();
                 for s in eb {
-                    collect_free_idents_stmt(s, out);
+                    collect_free_idents_stmt(s, &mut else_bound, out);
                 }
             }
         }
         Stmt::While(ws) => {
-            collect_free_idents_expr(&ws.condition, out);
+            collect_free_idents_expr(&ws.condition, bound, out);
+            let mut body_bound = bound.clone();
             for s in &ws.body {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut body_bound, out);
             }
         }
         Stmt::For(fs) => {
-            collect_free_idents_expr(&fs.iter, out);
+            collect_free_idents_expr(&fs.iter, bound, out);
+            let mut body_bound = bound.clone();
+            body_bound.insert(fs.var.clone());
+            if let Some(ref pat) = fs.pattern {
+                collect_pattern_bound_idents(pat, &mut body_bound, out);
+            }
             if let Some(filter) = &fs.filter {
-                collect_free_idents_expr(filter, out);
+                collect_free_idents_expr(filter, &body_bound, out);
             }
             for s in &fs.body {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut body_bound, out);
             }
         }
         Stmt::Loop(ls) => {
+            let mut body_bound = bound.clone();
             for s in &ls.body {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut body_bound, out);
             }
         }
         Stmt::Match(ms) => {
-            collect_free_idents_expr(&ms.subject, out);
+            collect_free_idents_expr(&ms.subject, bound, out);
             for arm in &ms.arms {
+                let mut arm_bound = bound.clone();
+                collect_pattern_bound_idents(&arm.pattern, &mut arm_bound, out);
                 for s in &arm.body {
-                    collect_free_idents_stmt(s, out);
+                    collect_free_idents_stmt(s, &mut arm_bound, out);
                 }
             }
         }
         Stmt::CompoundAssign(ca) => {
-            collect_free_idents_expr(&ca.value, out);
+            collect_free_idents_expr(&ca.value, bound, out);
             match &ca.target {
                 AssignTarget::Index(base, idx) => {
-                    collect_free_idents_expr(base, out);
-                    collect_free_idents_expr(idx, out);
+                    collect_free_idents_expr(base, bound, out);
+                    collect_free_idents_expr(idx, bound, out);
                 }
                 AssignTarget::Field(base, _) => {
-                    collect_free_idents_expr(base, out);
+                    collect_free_idents_expr(base, bound, out);
                 }
                 AssignTarget::Variable(_) => {}
             }
         }
         Stmt::Defer(ds) => {
+            let mut defer_bound = bound.clone();
             for s in &ds.body {
-                collect_free_idents_stmt(s, out);
+                collect_free_idents_stmt(s, &mut defer_bound, out);
             }
         }
-        Stmt::Yield(ys) => collect_free_idents_expr(&ys.value, out),
-        Stmt::Break(_) | Stmt::Continue(_) => {
-            // Control flow statements with no sub-expressions to scan.
+        Stmt::Yield(ys) => collect_free_idents_expr(&ys.value, bound, out),
+        Stmt::Break(bs) => {
+            if let Some(ref v) = bs.value {
+                collect_free_idents_expr(v, bound, out);
+            }
         }
+        Stmt::Continue(_) => {}
         // Local definitions contain no free identifiers to capture.
         Stmt::LocalRecord(_) | Stmt::LocalEnum(_) | Stmt::LocalCell(_) => {}
     }

@@ -2339,36 +2339,64 @@ fn effect_from_tool(alias: &str, table: &SymbolTable) -> Option<String> {
     None
 }
 
+/// Exact `(effect_name, operation)` pairs handled by enclosing `handle` blocks.
+type HandledOps = BTreeSet<(String, String)>;
+
+/// Returns true only when `effect` matches a declared `effect` block with at
+/// least one operation and EVERY declared operation of that effect is handled
+/// in `handled_ops`. Partial handlers (handling only a subset of operations)
+/// return `false` so opaque cell calls `/ {E}` conservatively retain `E`.
+fn is_effect_completely_handled(
+    effect: &str,
+    table: &SymbolTable,
+    handled_ops: &HandledOps,
+) -> bool {
+    let norm_eff = normalize_effect(effect);
+    let Some((_, eff_info)) = table
+        .effects
+        .iter()
+        .find(|(name, _)| normalize_effect(name) == norm_eff)
+    else {
+        return false;
+    };
+    !eff_info.operations.is_empty()
+        && eff_info
+            .operations
+            .iter()
+            .all(|op| handled_ops.contains(&(eff_info.name.clone(), op.clone())))
+}
+
 fn infer_pattern_effects(
     pat: &Pattern,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut BTreeSet<String>,
 ) {
     match pat {
         Pattern::Variant(_, Some(inner), _) => {
-            infer_pattern_effects(inner, table, current, out);
+            infer_pattern_effects(inner, table, current, handled_ops, out);
         }
         Pattern::Guard {
             inner, condition, ..
         } => {
-            infer_pattern_effects(inner, table, current, out);
-            infer_expr_effects(condition, table, current, out);
+            infer_pattern_effects(inner, table, current, handled_ops, out);
+            infer_expr_effects(condition, table, current, handled_ops, out);
         }
         Pattern::Or { patterns, .. } => {
             for p in patterns {
-                infer_pattern_effects(p, table, current, out);
+                infer_pattern_effects(p, table, current, handled_ops, out);
             }
         }
         Pattern::ListDestructure { elements, .. } | Pattern::TupleDestructure { elements, .. } => {
             for p in elements {
-                infer_pattern_effects(p, table, current, out);
+                infer_pattern_effects(p, table, current, handled_ops, out);
             }
         }
         Pattern::RecordDestructure { fields, .. } => {
             for (_, p) in fields {
                 if let Some(p) = p {
-                    infer_pattern_effects(p, table, current, out);
+                    infer_pattern_effects(p, table, current, handled_ops, out);
                 }
             }
         }
@@ -2403,21 +2431,28 @@ fn push_effect_evidence(out: &mut Vec<EffectEvidence>, effect: &str, line: usize
     });
 }
 
+/// Resolve the callee of an `Expr::Call` to `(target_name, effects, is_tool)`.
+/// Tool aliases return `is_tool = true` so inline algebraic effect handlers
+/// do not discharge external tool effects.
 fn resolve_call_target_effects(
     callee: &Expr,
     table: &SymbolTable,
-) -> Option<(String, BTreeSet<String>)> {
+) -> Option<(String, BTreeSet<String>, bool)> {
     match callee {
         Expr::Ident(name, _) => {
             if let Some(info) = table.cells.get(name) {
-                return Some((name.clone(), normalized_non_pure_effects(&info.effects)));
+                return Some((
+                    name.clone(),
+                    normalized_non_pure_effects(&info.effects),
+                    false,
+                ));
             }
             if table.tools.contains_key(name) {
                 let mut effects = BTreeSet::new();
                 effects.insert(
                     effect_from_tool(name, table).unwrap_or_else(|| "external".to_string()),
                 );
-                return Some((format!("tool {}", name), effects));
+                return Some((format!("tool {}", name), effects, true));
             }
             None
         }
@@ -2427,7 +2462,7 @@ fn resolve_call_target_effects(
                 table
                     .cells
                     .get(&fq)
-                    .map(|info| (fq, normalized_non_pure_effects(&info.effects)))
+                    .map(|info| (fq, normalized_non_pure_effects(&info.effects), false))
             } else {
                 None
             }
@@ -2475,32 +2510,33 @@ fn desugar_pipe_application(
 fn collect_pattern_call_requirements(
     pat: &Pattern,
     table: &SymbolTable,
+    handled_ops: &HandledOps,
     out: &mut Vec<CallRequirement>,
 ) {
     match pat {
         Pattern::Variant(_, Some(inner), _) => {
-            collect_pattern_call_requirements(inner, table, out);
+            collect_pattern_call_requirements(inner, table, handled_ops, out);
         }
         Pattern::Guard {
             inner, condition, ..
         } => {
-            collect_pattern_call_requirements(inner, table, out);
-            collect_expr_call_requirements(condition, table, out);
+            collect_pattern_call_requirements(inner, table, handled_ops, out);
+            collect_expr_call_requirements(condition, table, handled_ops, out);
         }
         Pattern::Or { patterns, .. } => {
             for p in patterns {
-                collect_pattern_call_requirements(p, table, out);
+                collect_pattern_call_requirements(p, table, handled_ops, out);
             }
         }
         Pattern::ListDestructure { elements, .. } | Pattern::TupleDestructure { elements, .. } => {
             for p in elements {
-                collect_pattern_call_requirements(p, table, out);
+                collect_pattern_call_requirements(p, table, handled_ops, out);
             }
         }
         Pattern::RecordDestructure { fields, .. } => {
             for (_, p) in fields {
                 if let Some(p) = p {
-                    collect_pattern_call_requirements(p, table, out);
+                    collect_pattern_call_requirements(p, table, handled_ops, out);
                 }
             }
         }
@@ -2512,61 +2548,93 @@ fn collect_pattern_call_requirements(
 fn collect_stmt_call_requirements(
     stmt: &Stmt,
     table: &SymbolTable,
+    handled_ops: &HandledOps,
     out: &mut Vec<CallRequirement>,
 ) {
     match stmt {
-        Stmt::Let(s) => collect_expr_call_requirements(&s.value, table, out),
+        Stmt::Let(s) => collect_expr_call_requirements(&s.value, table, handled_ops, out),
         Stmt::If(s) => {
-            collect_expr_call_requirements(&s.condition, table, out);
+            collect_expr_call_requirements(&s.condition, table, handled_ops, out);
             for st in &s.then_body {
-                collect_stmt_call_requirements(st, table, out);
+                collect_stmt_call_requirements(st, table, handled_ops, out);
             }
             if let Some(else_body) = &s.else_body {
                 for st in else_body {
-                    collect_stmt_call_requirements(st, table, out);
+                    collect_stmt_call_requirements(st, table, handled_ops, out);
                 }
             }
         }
         Stmt::For(s) => {
-            collect_expr_call_requirements(&s.iter, table, out);
+            collect_expr_call_requirements(&s.iter, table, handled_ops, out);
             if let Some(filter) = &s.filter {
-                collect_expr_call_requirements(filter, table, out);
+                collect_expr_call_requirements(filter, table, handled_ops, out);
             }
             for st in &s.body {
-                collect_stmt_call_requirements(st, table, out);
+                collect_stmt_call_requirements(st, table, handled_ops, out);
             }
         }
         Stmt::Match(s) => {
-            collect_expr_call_requirements(&s.subject, table, out);
+            collect_expr_call_requirements(&s.subject, table, handled_ops, out);
             for arm in &s.arms {
-                collect_pattern_call_requirements(&arm.pattern, table, out);
+                collect_pattern_call_requirements(&arm.pattern, table, handled_ops, out);
                 for st in &arm.body {
-                    collect_stmt_call_requirements(st, table, out);
+                    collect_stmt_call_requirements(st, table, handled_ops, out);
                 }
             }
         }
-        Stmt::Return(s) => collect_expr_call_requirements(&s.value, table, out),
-        Stmt::Halt(s) => collect_expr_call_requirements(&s.message, table, out),
-        Stmt::Assign(s) => collect_expr_call_requirements(&s.value, table, out),
-        Stmt::Expr(s) => collect_expr_call_requirements(&s.expr, table, out),
+        Stmt::Return(s) => collect_expr_call_requirements(&s.value, table, handled_ops, out),
+        Stmt::Halt(s) => collect_expr_call_requirements(&s.message, table, handled_ops, out),
+        Stmt::Assign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    collect_expr_call_requirements(obj, table, handled_ops, out);
+                    collect_expr_call_requirements(idx, table, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    collect_expr_call_requirements(obj, table, handled_ops, out);
+                }
+            }
+            collect_expr_call_requirements(&s.value, table, handled_ops, out);
+        }
+        Stmt::Expr(s) => collect_expr_call_requirements(&s.expr, table, handled_ops, out),
         Stmt::While(s) => {
-            collect_expr_call_requirements(&s.condition, table, out);
+            collect_expr_call_requirements(&s.condition, table, handled_ops, out);
             for st in &s.body {
-                collect_stmt_call_requirements(st, table, out);
+                collect_stmt_call_requirements(st, table, handled_ops, out);
             }
         }
         Stmt::Loop(s) => {
             for st in &s.body {
-                collect_stmt_call_requirements(st, table, out);
+                collect_stmt_call_requirements(st, table, handled_ops, out);
             }
         }
-        Stmt::Emit(s) => collect_expr_call_requirements(&s.value, table, out),
-        Stmt::Yield(s) => collect_expr_call_requirements(&s.value, table, out),
-        Stmt::CompoundAssign(s) => collect_expr_call_requirements(&s.value, table, out),
-        Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Emit(s) => collect_expr_call_requirements(&s.value, table, handled_ops, out),
+        Stmt::Yield(s) => collect_expr_call_requirements(&s.value, table, handled_ops, out),
+        Stmt::CompoundAssign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    collect_expr_call_requirements(obj, table, handled_ops, out);
+                    collect_expr_call_requirements(idx, table, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    collect_expr_call_requirements(obj, table, handled_ops, out);
+                }
+            }
+            collect_expr_call_requirements(&s.value, table, handled_ops, out);
+        }
+        Stmt::Break(bs) => {
+            if let Some(ref val) = bs.value {
+                collect_expr_call_requirements(val, table, handled_ops, out);
+            }
+        }
+        Stmt::Continue(_) => {}
         Stmt::Defer(s) => {
+            // Deferred blocks run at cell return, after any enclosing `handle` exits.
+            let empty_handled = HandledOps::new();
             for stmt in &s.body {
-                collect_stmt_call_requirements(stmt, table, out);
+                collect_stmt_call_requirements(stmt, table, &empty_handled, out);
             }
         }
         // Local definitions — no call requirements to collect.
@@ -2577,16 +2645,17 @@ fn collect_stmt_call_requirements(
 fn collect_expr_call_requirements(
     expr: &Expr,
     table: &SymbolTable,
+    handled_ops: &HandledOps,
     out: &mut Vec<CallRequirement>,
 ) {
     match expr {
         Expr::BinOp(lhs, _, rhs, _) | Expr::NullCoalesce(lhs, rhs, _) => {
-            collect_expr_call_requirements(lhs, table, out);
-            collect_expr_call_requirements(rhs, table, out);
+            collect_expr_call_requirements(lhs, table, handled_ops, out);
+            collect_expr_call_requirements(rhs, table, handled_ops, out);
         }
         Expr::Pipe { left, right, span } => {
             let call_expr = desugar_pipe_application(left, right, *span);
-            collect_expr_call_requirements(&call_expr, table, out);
+            collect_expr_call_requirements(&call_expr, table, handled_ops, out);
         }
         Expr::UnaryOp(_, inner, _)
         | Expr::ExpectSchema(inner, _, _)
@@ -2595,25 +2664,31 @@ fn collect_expr_call_requirements(
         | Expr::NullAssert(inner, _)
         | Expr::SpreadExpr(inner, _)
         | Expr::IsType { expr: inner, .. }
-        | Expr::TypeCast { expr: inner, .. } => collect_expr_call_requirements(inner, table, out),
+        | Expr::TypeCast { expr: inner, .. } => {
+            collect_expr_call_requirements(inner, table, handled_ops, out)
+        }
         Expr::TryElse {
             expr: inner,
             handler,
             ..
         } => {
-            collect_expr_call_requirements(inner, table, out);
-            collect_expr_call_requirements(handler, table, out);
+            collect_expr_call_requirements(inner, table, handled_ops, out);
+            collect_expr_call_requirements(handler, table, handled_ops, out);
         }
         Expr::Call(callee, args, span) => {
-            collect_expr_call_requirements(callee, table, out);
+            collect_expr_call_requirements(callee, table, handled_ops, out);
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        collect_expr_call_requirements(e, table, out)
+                        collect_expr_call_requirements(e, table, handled_ops, out)
                     }
                 }
             }
-            if let Some((target, effects)) = resolve_call_target_effects(callee, table) {
+            if let Some((target, mut effects, is_tool)) = resolve_call_target_effects(callee, table)
+            {
+                if !is_tool {
+                    effects.retain(|e| !is_effect_completely_handled(e, table, handled_ops));
+                }
                 if !effects.is_empty() {
                     out.push(CallRequirement {
                         callee: target,
@@ -2627,7 +2702,7 @@ fn collect_expr_call_requirements(
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        collect_expr_call_requirements(e, table, out)
+                        collect_expr_call_requirements(e, table, handled_ops, out)
                     }
                 }
             }
@@ -2642,45 +2717,53 @@ fn collect_expr_call_requirements(
         }
         Expr::ListLit(items, _) | Expr::TupleLit(items, _) | Expr::SetLit(items, _) => {
             for e in items {
-                collect_expr_call_requirements(e, table, out);
+                collect_expr_call_requirements(e, table, handled_ops, out);
             }
         }
         Expr::MapLit(items, _) => {
             for (k, v) in items {
-                collect_expr_call_requirements(k, table, out);
-                collect_expr_call_requirements(v, table, out);
+                collect_expr_call_requirements(k, table, handled_ops, out);
+                collect_expr_call_requirements(v, table, handled_ops, out);
             }
         }
         Expr::RecordLit(_, fields, _) => {
             for (_, e) in fields {
-                collect_expr_call_requirements(e, table, out);
+                collect_expr_call_requirements(e, table, handled_ops, out);
             }
         }
         Expr::DotAccess(obj, _, _) | Expr::NullSafeAccess(obj, _, _) => {
-            collect_expr_call_requirements(obj, table, out);
+            collect_expr_call_requirements(obj, table, handled_ops, out);
         }
         Expr::IndexAccess(obj, idx, _) | Expr::NullSafeIndex(obj, idx, _) => {
-            collect_expr_call_requirements(obj, table, out);
-            collect_expr_call_requirements(idx, table, out);
+            collect_expr_call_requirements(obj, table, handled_ops, out);
+            collect_expr_call_requirements(idx, table, handled_ops, out);
         }
-        Expr::RoleBlock(_, inner, _) => collect_expr_call_requirements(inner, table, out),
-        Expr::Lambda { body, .. } => match body {
-            LambdaBody::Expr(e) => collect_expr_call_requirements(e, table, out),
-            LambdaBody::Block(stmts) => {
-                for s in stmts {
-                    collect_stmt_call_requirements(s, table, out);
+        Expr::RoleBlock(_, inner, _) => {
+            collect_expr_call_requirements(inner, table, handled_ops, out)
+        }
+        Expr::Lambda { body, .. } => {
+            // Closures can escape the enclosing handle scope; do not discharge their effects.
+            let empty_handled = HandledOps::new();
+            match body {
+                LambdaBody::Expr(e) => {
+                    collect_expr_call_requirements(e, table, &empty_handled, out)
+                }
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        collect_stmt_call_requirements(s, table, &empty_handled, out);
+                    }
                 }
             }
-        },
+        }
         Expr::IfExpr {
             cond,
             then_val,
             else_val,
             ..
         } => {
-            collect_expr_call_requirements(cond, table, out);
-            collect_expr_call_requirements(then_val, table, out);
-            collect_expr_call_requirements(else_val, table, out);
+            collect_expr_call_requirements(cond, table, handled_ops, out);
+            collect_expr_call_requirements(then_val, table, handled_ops, out);
+            collect_expr_call_requirements(else_val, table, handled_ops, out);
         }
         Expr::Comprehension {
             body,
@@ -2689,89 +2772,93 @@ fn collect_expr_call_requirements(
             condition,
             ..
         } => {
-            collect_expr_call_requirements(iter, table, out);
+            collect_expr_call_requirements(iter, table, handled_ops, out);
             for clause in extra_clauses {
-                collect_expr_call_requirements(&clause.iter, table, out);
+                collect_expr_call_requirements(&clause.iter, table, handled_ops, out);
             }
             if let Some(c) = condition {
-                collect_expr_call_requirements(c, table, out);
+                collect_expr_call_requirements(c, table, handled_ops, out);
             }
-            collect_expr_call_requirements(body, table, out);
+            collect_expr_call_requirements(body, table, handled_ops, out);
         }
         Expr::RangeExpr {
             start, end, step, ..
         } => {
             if let Some(s) = start {
-                collect_expr_call_requirements(s, table, out);
+                collect_expr_call_requirements(s, table, handled_ops, out);
             }
             if let Some(e) = end {
-                collect_expr_call_requirements(e, table, out);
+                collect_expr_call_requirements(e, table, handled_ops, out);
             }
             if let Some(st) = step {
-                collect_expr_call_requirements(st, table, out);
+                collect_expr_call_requirements(st, table, handled_ops, out);
             }
         }
         Expr::MatchExpr { subject, arms, .. } => {
-            collect_expr_call_requirements(subject, table, out);
+            collect_expr_call_requirements(subject, table, handled_ops, out);
             for arm in arms {
+                collect_pattern_call_requirements(&arm.pattern, table, handled_ops, out);
                 for s in &arm.body {
-                    collect_stmt_call_requirements(s, table, out);
+                    collect_stmt_call_requirements(s, table, handled_ops, out);
                 }
             }
         }
         Expr::BlockExpr(stmts, _) => {
             for s in stmts {
-                collect_stmt_call_requirements(s, table, out);
+                collect_stmt_call_requirements(s, table, handled_ops, out);
             }
         }
         Expr::WhenExpr {
             arms, else_body, ..
         } => {
             for arm in arms {
-                collect_expr_call_requirements(&arm.condition, table, out);
-                collect_expr_call_requirements(&arm.body, table, out);
+                collect_expr_call_requirements(&arm.condition, table, handled_ops, out);
+                collect_expr_call_requirements(&arm.body, table, handled_ops, out);
             }
             if let Some(eb) = else_body {
-                collect_expr_call_requirements(eb, table, out);
+                collect_expr_call_requirements(eb, table, handled_ops, out);
             }
         }
         Expr::ComptimeExpr(inner, _) => {
-            collect_expr_call_requirements(inner, table, out);
+            collect_expr_call_requirements(inner, table, handled_ops, out);
         }
         Expr::Perform { args, .. } => {
             for arg in args {
-                collect_expr_call_requirements(arg, table, out);
+                collect_expr_call_requirements(arg, table, handled_ops, out);
             }
         }
         Expr::HandleExpr { body, handlers, .. } => {
-            let handled: BTreeSet<String> = handlers
-                .iter()
-                .map(|h| normalize_effect(&h.effect_name))
-                .collect();
-            let mut body_reqs = Vec::new();
+            let mut body_handled = handled_ops.clone();
+            for h in handlers {
+                body_handled.insert((h.effect_name.clone(), h.operation.clone()));
+            }
             for stmt in body {
-                collect_stmt_call_requirements(stmt, table, &mut body_reqs);
+                collect_stmt_call_requirements(stmt, table, &body_handled, out);
             }
-            for mut req in body_reqs {
-                req.effects
-                    .retain(|e| !handled.contains(&normalize_effect(e)));
-                if !req.effects.is_empty() {
-                    out.push(req);
-                }
-            }
+            // Handler clauses execute under the enclosing handler scope, not their own.
             for handler in handlers {
                 for stmt in &handler.body {
-                    collect_stmt_call_requirements(stmt, table, out);
+                    collect_stmt_call_requirements(stmt, table, handled_ops, out);
                 }
             }
         }
         Expr::ResumeExpr(inner, _) => {
-            collect_expr_call_requirements(inner, table, out);
+            collect_expr_call_requirements(inner, table, handled_ops, out);
+        }
+        Expr::StringInterp(segments, _) => {
+            for seg in segments {
+                match seg {
+                    StringSegment::Literal(_) => {}
+                    StringSegment::Interpolation(e)
+                    | StringSegment::FormattedInterpolation(e, _) => {
+                        collect_expr_call_requirements(e, table, handled_ops, out);
+                    }
+                }
+            }
         }
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
         | Expr::StringLit(_, _)
-        | Expr::StringInterp(_, _)
         | Expr::BoolLit(_, _)
         | Expr::NullLit(_)
         | Expr::Ident(_, _)
@@ -2785,32 +2872,33 @@ fn collect_pattern_effect_evidence(
     pat: &Pattern,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut Vec<EffectEvidence>,
 ) {
     match pat {
         Pattern::Variant(_, Some(inner), _) => {
-            collect_pattern_effect_evidence(inner, table, current, out);
+            collect_pattern_effect_evidence(inner, table, current, handled_ops, out);
         }
         Pattern::Guard {
             inner, condition, ..
         } => {
-            collect_pattern_effect_evidence(inner, table, current, out);
-            collect_expr_effect_evidence(condition, table, current, out);
+            collect_pattern_effect_evidence(inner, table, current, handled_ops, out);
+            collect_expr_effect_evidence(condition, table, current, handled_ops, out);
         }
         Pattern::Or { patterns, .. } => {
             for p in patterns {
-                collect_pattern_effect_evidence(p, table, current, out);
+                collect_pattern_effect_evidence(p, table, current, handled_ops, out);
             }
         }
         Pattern::ListDestructure { elements, .. } | Pattern::TupleDestructure { elements, .. } => {
             for p in elements {
-                collect_pattern_effect_evidence(p, table, current, out);
+                collect_pattern_effect_evidence(p, table, current, handled_ops, out);
             }
         }
         Pattern::RecordDestructure { fields, .. } => {
             for (_, p) in fields {
                 if let Some(p) = p {
-                    collect_pattern_effect_evidence(p, table, current, out);
+                    collect_pattern_effect_evidence(p, table, current, handled_ops, out);
                 }
             }
         }
@@ -2823,67 +2911,99 @@ fn collect_stmt_effect_evidence(
     stmt: &Stmt,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut Vec<EffectEvidence>,
 ) {
     match stmt {
-        Stmt::Let(s) => collect_expr_effect_evidence(&s.value, table, current, out),
+        Stmt::Let(s) => collect_expr_effect_evidence(&s.value, table, current, handled_ops, out),
         Stmt::If(s) => {
-            collect_expr_effect_evidence(&s.condition, table, current, out);
+            collect_expr_effect_evidence(&s.condition, table, current, handled_ops, out);
             for st in &s.then_body {
-                collect_stmt_effect_evidence(st, table, current, out);
+                collect_stmt_effect_evidence(st, table, current, handled_ops, out);
             }
             if let Some(else_body) = &s.else_body {
                 for st in else_body {
-                    collect_stmt_effect_evidence(st, table, current, out);
+                    collect_stmt_effect_evidence(st, table, current, handled_ops, out);
                 }
             }
         }
         Stmt::For(s) => {
-            collect_expr_effect_evidence(&s.iter, table, current, out);
+            collect_expr_effect_evidence(&s.iter, table, current, handled_ops, out);
             if let Some(filter) = &s.filter {
-                collect_expr_effect_evidence(filter, table, current, out);
+                collect_expr_effect_evidence(filter, table, current, handled_ops, out);
             }
             for st in &s.body {
-                collect_stmt_effect_evidence(st, table, current, out);
+                collect_stmt_effect_evidence(st, table, current, handled_ops, out);
             }
         }
         Stmt::Match(s) => {
-            collect_expr_effect_evidence(&s.subject, table, current, out);
+            collect_expr_effect_evidence(&s.subject, table, current, handled_ops, out);
             for arm in &s.arms {
-                collect_pattern_effect_evidence(&arm.pattern, table, current, out);
+                collect_pattern_effect_evidence(&arm.pattern, table, current, handled_ops, out);
                 for st in &arm.body {
-                    collect_stmt_effect_evidence(st, table, current, out);
+                    collect_stmt_effect_evidence(st, table, current, handled_ops, out);
                 }
             }
         }
-        Stmt::Return(s) => collect_expr_effect_evidence(&s.value, table, current, out),
-        Stmt::Halt(s) => collect_expr_effect_evidence(&s.message, table, current, out),
-        Stmt::Assign(s) => collect_expr_effect_evidence(&s.value, table, current, out),
-        Stmt::Expr(s) => collect_expr_effect_evidence(&s.expr, table, current, out),
+        Stmt::Return(s) => collect_expr_effect_evidence(&s.value, table, current, handled_ops, out),
+        Stmt::Halt(s) => collect_expr_effect_evidence(&s.message, table, current, handled_ops, out),
+        Stmt::Assign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    collect_expr_effect_evidence(obj, table, current, handled_ops, out);
+                    collect_expr_effect_evidence(idx, table, current, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    collect_expr_effect_evidence(obj, table, current, handled_ops, out);
+                }
+            }
+            collect_expr_effect_evidence(&s.value, table, current, handled_ops, out);
+        }
+        Stmt::Expr(s) => collect_expr_effect_evidence(&s.expr, table, current, handled_ops, out),
         Stmt::While(s) => {
-            collect_expr_effect_evidence(&s.condition, table, current, out);
+            collect_expr_effect_evidence(&s.condition, table, current, handled_ops, out);
             for st in &s.body {
-                collect_stmt_effect_evidence(st, table, current, out);
+                collect_stmt_effect_evidence(st, table, current, handled_ops, out);
             }
         }
         Stmt::Loop(s) => {
             for st in &s.body {
-                collect_stmt_effect_evidence(st, table, current, out);
+                collect_stmt_effect_evidence(st, table, current, handled_ops, out);
             }
         }
         Stmt::Emit(s) => {
-            collect_expr_effect_evidence(&s.value, table, current, out);
+            collect_expr_effect_evidence(&s.value, table, current, handled_ops, out);
             push_effect_evidence(out, "emit", s.span.line, "emit statement".to_string());
         }
         Stmt::Yield(s) => {
-            collect_expr_effect_evidence(&s.value, table, current, out);
+            collect_expr_effect_evidence(&s.value, table, current, handled_ops, out);
             push_effect_evidence(out, "emit", s.span.line, "yield statement".to_string());
         }
-        Stmt::CompoundAssign(s) => collect_expr_effect_evidence(&s.value, table, current, out),
-        Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::CompoundAssign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    collect_expr_effect_evidence(obj, table, current, handled_ops, out);
+                    collect_expr_effect_evidence(idx, table, current, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    collect_expr_effect_evidence(obj, table, current, handled_ops, out);
+                }
+            }
+            collect_expr_effect_evidence(&s.value, table, current, handled_ops, out);
+        }
+        Stmt::Break(bs) => {
+            if let Some(ref val) = bs.value {
+                collect_expr_effect_evidence(val, table, current, handled_ops, out);
+            }
+        }
+        Stmt::Continue(_) => {}
         Stmt::Defer(s) => {
+            // Deferred blocks run at cell return, after any enclosing `handle` exits.
+            let empty_handled = HandledOps::new();
             for stmt in &s.body {
-                collect_stmt_effect_evidence(stmt, table, current, out);
+                collect_stmt_effect_evidence(stmt, table, current, &empty_handled, out);
             }
         }
         // Local definitions — no effect evidence to collect.
@@ -2895,16 +3015,17 @@ fn collect_expr_effect_evidence(
     expr: &Expr,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut Vec<EffectEvidence>,
 ) {
     match expr {
         Expr::BinOp(lhs, _, rhs, _) | Expr::NullCoalesce(lhs, rhs, _) => {
-            collect_expr_effect_evidence(lhs, table, current, out);
-            collect_expr_effect_evidence(rhs, table, current, out);
+            collect_expr_effect_evidence(lhs, table, current, handled_ops, out);
+            collect_expr_effect_evidence(rhs, table, current, handled_ops, out);
         }
         Expr::Pipe { left, right, span } => {
             let call_expr = desugar_pipe_application(left, right, *span);
-            collect_expr_effect_evidence(&call_expr, table, current, out);
+            collect_expr_effect_evidence(&call_expr, table, current, handled_ops, out);
         }
         Expr::UnaryOp(_, inner, _)
         | Expr::ExpectSchema(inner, _, _)
@@ -2913,26 +3034,26 @@ fn collect_expr_effect_evidence(
         | Expr::SpreadExpr(inner, _)
         | Expr::IsType { expr: inner, .. }
         | Expr::TypeCast { expr: inner, .. } => {
-            collect_expr_effect_evidence(inner, table, current, out);
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out);
         }
         Expr::TryElse {
             expr: inner,
             handler,
             ..
         } => {
-            collect_expr_effect_evidence(inner, table, current, out);
-            collect_expr_effect_evidence(handler, table, current, out);
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out);
+            collect_expr_effect_evidence(handler, table, current, handled_ops, out);
         }
         Expr::AwaitExpr(inner, span) => {
-            collect_expr_effect_evidence(inner, table, current, out);
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out);
             push_effect_evidence(out, "async", span.line, "await expression".to_string());
         }
         Expr::Call(callee, args, span) => {
-            collect_expr_effect_evidence(callee, table, current, out);
+            collect_expr_effect_evidence(callee, table, current, handled_ops, out);
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        collect_expr_effect_evidence(e, table, current, out)
+                        collect_expr_effect_evidence(e, table, current, handled_ops, out)
                     }
                 }
             }
@@ -2940,12 +3061,14 @@ fn collect_expr_effect_evidence(
                 Expr::Ident(name, _) => {
                     if let Some(effects) = current.get(name) {
                         for effect in effects {
-                            push_effect_evidence(
-                                out,
-                                effect,
-                                span.line,
-                                format!("call to '{}'", name),
-                            );
+                            if !is_effect_completely_handled(effect, table, handled_ops) {
+                                push_effect_evidence(
+                                    out,
+                                    effect,
+                                    span.line,
+                                    format!("call to '{}'", name),
+                                );
+                            }
                         }
                     }
                     if table.tools.contains_key(name) {
@@ -2989,12 +3112,14 @@ fn collect_expr_effect_evidence(
                         let fq = format!("{}.{}", owner, field);
                         if let Some(effects) = current.get(&fq) {
                             for effect in effects {
-                                push_effect_evidence(
-                                    out,
-                                    effect,
-                                    span.line,
-                                    format!("call to '{}'", fq),
-                                );
+                                if !is_effect_completely_handled(effect, table, handled_ops) {
+                                    push_effect_evidence(
+                                        out,
+                                        effect,
+                                        span.line,
+                                        format!("call to '{}'", fq),
+                                    );
+                                }
                             }
                         }
                         if let Some(process) = table.processes.values().find(|p| p.name == *owner) {
@@ -3049,7 +3174,7 @@ fn collect_expr_effect_evidence(
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        collect_expr_effect_evidence(e, table, current, out)
+                        collect_expr_effect_evidence(e, table, current, handled_ops, out)
                     }
                 }
             }
@@ -3069,45 +3194,52 @@ fn collect_expr_effect_evidence(
         }
         Expr::ListLit(items, _) | Expr::TupleLit(items, _) | Expr::SetLit(items, _) => {
             for e in items {
-                collect_expr_effect_evidence(e, table, current, out);
+                collect_expr_effect_evidence(e, table, current, handled_ops, out);
             }
         }
         Expr::MapLit(items, _) => {
             for (k, v) in items {
-                collect_expr_effect_evidence(k, table, current, out);
-                collect_expr_effect_evidence(v, table, current, out);
+                collect_expr_effect_evidence(k, table, current, handled_ops, out);
+                collect_expr_effect_evidence(v, table, current, handled_ops, out);
             }
         }
         Expr::RecordLit(_, fields, _) => {
             for (_, e) in fields {
-                collect_expr_effect_evidence(e, table, current, out);
+                collect_expr_effect_evidence(e, table, current, handled_ops, out);
             }
         }
         Expr::DotAccess(obj, _, _) | Expr::NullSafeAccess(obj, _, _) => {
-            collect_expr_effect_evidence(obj, table, current, out);
+            collect_expr_effect_evidence(obj, table, current, handled_ops, out);
         }
         Expr::IndexAccess(obj, idx, _) | Expr::NullSafeIndex(obj, idx, _) => {
-            collect_expr_effect_evidence(obj, table, current, out);
-            collect_expr_effect_evidence(idx, table, current, out);
+            collect_expr_effect_evidence(obj, table, current, handled_ops, out);
+            collect_expr_effect_evidence(idx, table, current, handled_ops, out);
         }
-        Expr::RoleBlock(_, inner, _) => collect_expr_effect_evidence(inner, table, current, out),
-        Expr::Lambda { body, .. } => match body {
-            LambdaBody::Expr(e) => collect_expr_effect_evidence(e, table, current, out),
-            LambdaBody::Block(stmts) => {
-                for s in stmts {
-                    collect_stmt_effect_evidence(s, table, current, out);
+        Expr::RoleBlock(_, inner, _) => {
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out)
+        }
+        Expr::Lambda { body, .. } => {
+            let empty_handled = HandledOps::new();
+            match body {
+                LambdaBody::Expr(e) => {
+                    collect_expr_effect_evidence(e, table, current, &empty_handled, out)
+                }
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        collect_stmt_effect_evidence(s, table, current, &empty_handled, out);
+                    }
                 }
             }
-        },
+        }
         Expr::IfExpr {
             cond,
             then_val,
             else_val,
             ..
         } => {
-            collect_expr_effect_evidence(cond, table, current, out);
-            collect_expr_effect_evidence(then_val, table, current, out);
-            collect_expr_effect_evidence(else_val, table, current, out);
+            collect_expr_effect_evidence(cond, table, current, handled_ops, out);
+            collect_expr_effect_evidence(then_val, table, current, handled_ops, out);
+            collect_expr_effect_evidence(else_val, table, current, handled_ops, out);
         }
         Expr::Comprehension {
             body,
@@ -3116,98 +3248,105 @@ fn collect_expr_effect_evidence(
             condition,
             ..
         } => {
-            collect_expr_effect_evidence(iter, table, current, out);
+            collect_expr_effect_evidence(iter, table, current, handled_ops, out);
             for clause in extra_clauses {
-                collect_expr_effect_evidence(&clause.iter, table, current, out);
+                collect_expr_effect_evidence(&clause.iter, table, current, handled_ops, out);
             }
             if let Some(c) = condition {
-                collect_expr_effect_evidence(c, table, current, out);
+                collect_expr_effect_evidence(c, table, current, handled_ops, out);
             }
-            collect_expr_effect_evidence(body, table, current, out);
+            collect_expr_effect_evidence(body, table, current, handled_ops, out);
         }
         Expr::RangeExpr {
             start, end, step, ..
         } => {
             if let Some(s) = start {
-                collect_expr_effect_evidence(s, table, current, out);
+                collect_expr_effect_evidence(s, table, current, handled_ops, out);
             }
             if let Some(e) = end {
-                collect_expr_effect_evidence(e, table, current, out);
+                collect_expr_effect_evidence(e, table, current, handled_ops, out);
             }
             if let Some(st) = step {
-                collect_expr_effect_evidence(st, table, current, out);
+                collect_expr_effect_evidence(st, table, current, handled_ops, out);
             }
         }
         Expr::MatchExpr { subject, arms, .. } => {
-            collect_expr_effect_evidence(subject, table, current, out);
+            collect_expr_effect_evidence(subject, table, current, handled_ops, out);
             for arm in arms {
+                collect_pattern_effect_evidence(&arm.pattern, table, current, handled_ops, out);
                 for s in &arm.body {
-                    collect_stmt_effect_evidence(s, table, current, out);
+                    collect_stmt_effect_evidence(s, table, current, handled_ops, out);
                 }
             }
         }
         Expr::BlockExpr(stmts, _) => {
             for s in stmts {
-                collect_stmt_effect_evidence(s, table, current, out);
+                collect_stmt_effect_evidence(s, table, current, handled_ops, out);
             }
         }
         Expr::WhenExpr {
             arms, else_body, ..
         } => {
             for arm in arms {
-                collect_expr_effect_evidence(&arm.condition, table, current, out);
-                collect_expr_effect_evidence(&arm.body, table, current, out);
+                collect_expr_effect_evidence(&arm.condition, table, current, handled_ops, out);
+                collect_expr_effect_evidence(&arm.body, table, current, handled_ops, out);
             }
             if let Some(eb) = else_body {
-                collect_expr_effect_evidence(eb, table, current, out);
+                collect_expr_effect_evidence(eb, table, current, handled_ops, out);
             }
         }
         Expr::ComptimeExpr(inner, _) => {
-            collect_expr_effect_evidence(inner, table, current, out);
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out);
         }
         Expr::Perform {
             effect_name,
+            operation,
             args,
             span,
-            ..
         } => {
             for arg in args {
-                collect_expr_effect_evidence(arg, table, current, out);
+                collect_expr_effect_evidence(arg, table, current, handled_ops, out);
             }
-            push_effect_evidence(
-                out,
-                &effect_name.to_ascii_lowercase(),
-                span.line,
-                format!("perform {}", effect_name),
-            );
+            if !handled_ops.contains(&(effect_name.clone(), operation.clone())) {
+                push_effect_evidence(
+                    out,
+                    &effect_name.to_ascii_lowercase(),
+                    span.line,
+                    format!("perform {}.{}", effect_name, operation),
+                );
+            }
         }
         Expr::HandleExpr { body, handlers, .. } => {
-            let handled: BTreeSet<String> = handlers
-                .iter()
-                .map(|h| normalize_effect(&h.effect_name))
-                .collect();
-            let mut body_evidence = Vec::new();
-            for stmt in body {
-                collect_stmt_effect_evidence(stmt, table, current, &mut body_evidence);
+            let mut body_handled = handled_ops.clone();
+            for h in handlers {
+                body_handled.insert((h.effect_name.clone(), h.operation.clone()));
             }
-            for ev in body_evidence {
-                if !handled.contains(&ev.effect) {
-                    out.push(ev);
-                }
+            for stmt in body {
+                collect_stmt_effect_evidence(stmt, table, current, &body_handled, out);
             }
             for handler in handlers {
                 for stmt in &handler.body {
-                    collect_stmt_effect_evidence(stmt, table, current, out);
+                    collect_stmt_effect_evidence(stmt, table, current, handled_ops, out);
                 }
             }
         }
         Expr::ResumeExpr(inner, _) => {
-            collect_expr_effect_evidence(inner, table, current, out);
+            collect_expr_effect_evidence(inner, table, current, handled_ops, out);
+        }
+        Expr::StringInterp(segments, _) => {
+            for seg in segments {
+                match seg {
+                    StringSegment::Literal(_) => {}
+                    StringSegment::Interpolation(e)
+                    | StringSegment::FormattedInterpolation(e, _) => {
+                        collect_expr_effect_evidence(e, table, current, handled_ops, out);
+                    }
+                }
+            }
         }
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
         | Expr::StringLit(_, _)
-        | Expr::StringInterp(_, _)
         | Expr::BoolLit(_, _)
         | Expr::NullLit(_)
         | Expr::Ident(_, _)
@@ -3223,8 +3362,9 @@ fn collect_cell_effect_evidence(
     current: &HashMap<String, BTreeSet<String>>,
 ) -> HashMap<String, EffectEvidence> {
     let mut raw = Vec::new();
+    let empty_handled = HandledOps::new();
     for stmt in &cell.body {
-        collect_stmt_effect_evidence(stmt, table, current, &mut raw);
+        collect_stmt_effect_evidence(stmt, table, current, &empty_handled, &mut raw);
     }
 
     let mut by_effect: HashMap<String, EffectEvidence> = HashMap::new();
@@ -3243,67 +3383,99 @@ fn infer_stmt_effects(
     stmt: &Stmt,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut BTreeSet<String>,
 ) {
     match stmt {
-        Stmt::Let(s) => infer_expr_effects(&s.value, table, current, out),
+        Stmt::Let(s) => infer_expr_effects(&s.value, table, current, handled_ops, out),
         Stmt::If(s) => {
-            infer_expr_effects(&s.condition, table, current, out);
+            infer_expr_effects(&s.condition, table, current, handled_ops, out);
             for st in &s.then_body {
-                infer_stmt_effects(st, table, current, out);
+                infer_stmt_effects(st, table, current, handled_ops, out);
             }
             if let Some(else_body) = &s.else_body {
                 for st in else_body {
-                    infer_stmt_effects(st, table, current, out);
+                    infer_stmt_effects(st, table, current, handled_ops, out);
                 }
             }
         }
         Stmt::For(s) => {
-            infer_expr_effects(&s.iter, table, current, out);
+            infer_expr_effects(&s.iter, table, current, handled_ops, out);
             if let Some(filter) = &s.filter {
-                infer_expr_effects(filter, table, current, out);
+                infer_expr_effects(filter, table, current, handled_ops, out);
             }
             for st in &s.body {
-                infer_stmt_effects(st, table, current, out);
+                infer_stmt_effects(st, table, current, handled_ops, out);
             }
         }
         Stmt::Match(s) => {
-            infer_expr_effects(&s.subject, table, current, out);
+            infer_expr_effects(&s.subject, table, current, handled_ops, out);
             for arm in &s.arms {
-                infer_pattern_effects(&arm.pattern, table, current, out);
+                infer_pattern_effects(&arm.pattern, table, current, handled_ops, out);
                 for st in &arm.body {
-                    infer_stmt_effects(st, table, current, out);
+                    infer_stmt_effects(st, table, current, handled_ops, out);
                 }
             }
         }
-        Stmt::Return(s) => infer_expr_effects(&s.value, table, current, out),
-        Stmt::Halt(s) => infer_expr_effects(&s.message, table, current, out),
-        Stmt::Assign(s) => infer_expr_effects(&s.value, table, current, out),
-        Stmt::Expr(s) => infer_expr_effects(&s.expr, table, current, out),
+        Stmt::Return(s) => infer_expr_effects(&s.value, table, current, handled_ops, out),
+        Stmt::Halt(s) => infer_expr_effects(&s.message, table, current, handled_ops, out),
+        Stmt::Assign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    infer_expr_effects(obj, table, current, handled_ops, out);
+                    infer_expr_effects(idx, table, current, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    infer_expr_effects(obj, table, current, handled_ops, out);
+                }
+            }
+            infer_expr_effects(&s.value, table, current, handled_ops, out);
+        }
+        Stmt::Expr(s) => infer_expr_effects(&s.expr, table, current, handled_ops, out),
         Stmt::While(s) => {
-            infer_expr_effects(&s.condition, table, current, out);
+            infer_expr_effects(&s.condition, table, current, handled_ops, out);
             for st in &s.body {
-                infer_stmt_effects(st, table, current, out);
+                infer_stmt_effects(st, table, current, handled_ops, out);
             }
         }
         Stmt::Loop(s) => {
             for st in &s.body {
-                infer_stmt_effects(st, table, current, out);
+                infer_stmt_effects(st, table, current, handled_ops, out);
             }
         }
         Stmt::Emit(s) => {
-            infer_expr_effects(&s.value, table, current, out);
+            infer_expr_effects(&s.value, table, current, handled_ops, out);
             out.insert("emit".into());
         }
         Stmt::Yield(s) => {
-            infer_expr_effects(&s.value, table, current, out);
+            infer_expr_effects(&s.value, table, current, handled_ops, out);
             out.insert("emit".into());
         }
-        Stmt::CompoundAssign(s) => infer_expr_effects(&s.value, table, current, out),
-        Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::CompoundAssign(s) => {
+            match &s.target {
+                AssignTarget::Variable(_) => {}
+                AssignTarget::Index(obj, idx) => {
+                    infer_expr_effects(obj, table, current, handled_ops, out);
+                    infer_expr_effects(idx, table, current, handled_ops, out);
+                }
+                AssignTarget::Field(obj, _) => {
+                    infer_expr_effects(obj, table, current, handled_ops, out);
+                }
+            }
+            infer_expr_effects(&s.value, table, current, handled_ops, out);
+        }
+        Stmt::Break(bs) => {
+            if let Some(ref val) = bs.value {
+                infer_expr_effects(val, table, current, handled_ops, out);
+            }
+        }
+        Stmt::Continue(_) => {}
         Stmt::Defer(s) => {
+            // Deferred blocks run at cell return, after any enclosing `handle` exits.
+            let empty_handled = HandledOps::new();
             for stmt in &s.body {
-                infer_stmt_effects(stmt, table, current, out);
+                infer_stmt_effects(stmt, table, current, &empty_handled, out);
             }
         }
         // Local definitions — no effects to infer.
@@ -3315,16 +3487,17 @@ fn infer_expr_effects(
     expr: &Expr,
     table: &SymbolTable,
     current: &HashMap<String, BTreeSet<String>>,
+    handled_ops: &HandledOps,
     out: &mut BTreeSet<String>,
 ) {
     match expr {
         Expr::BinOp(lhs, _, rhs, _) | Expr::NullCoalesce(lhs, rhs, _) => {
-            infer_expr_effects(lhs, table, current, out);
-            infer_expr_effects(rhs, table, current, out);
+            infer_expr_effects(lhs, table, current, handled_ops, out);
+            infer_expr_effects(rhs, table, current, handled_ops, out);
         }
         Expr::Pipe { left, right, span } => {
             let call_expr = desugar_pipe_application(left, right, *span);
-            infer_expr_effects(&call_expr, table, current, out);
+            infer_expr_effects(&call_expr, table, current, handled_ops, out);
         }
         Expr::UnaryOp(_, inner, _)
         | Expr::ExpectSchema(inner, _, _)
@@ -3334,7 +3507,7 @@ fn infer_expr_effects(
         | Expr::SpreadExpr(inner, _)
         | Expr::IsType { expr: inner, .. }
         | Expr::TypeCast { expr: inner, .. } => {
-            infer_expr_effects(inner, table, current, out);
+            infer_expr_effects(inner, table, current, handled_ops, out);
             if matches!(expr, Expr::AwaitExpr(_, _)) {
                 out.insert("async".into());
             }
@@ -3344,29 +3517,31 @@ fn infer_expr_effects(
             handler,
             ..
         } => {
-            infer_expr_effects(inner, table, current, out);
-            infer_expr_effects(handler, table, current, out);
+            infer_expr_effects(inner, table, current, handled_ops, out);
+            infer_expr_effects(handler, table, current, handled_ops, out);
         }
         Expr::Call(callee, args, _) => {
-            infer_expr_effects(callee, table, current, out);
+            infer_expr_effects(callee, table, current, handled_ops, out);
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        infer_expr_effects(e, table, current, out)
+                        infer_expr_effects(e, table, current, handled_ops, out)
                     }
                 }
             }
             match callee.as_ref() {
                 Expr::Ident(name, _) => {
                     if let Some(effects) = current.get(name) {
-                        out.extend(effects.iter().cloned());
+                        for effect in effects {
+                            if !is_effect_completely_handled(effect, table, handled_ops) {
+                                out.insert(effect.clone());
+                            }
+                        }
                     }
                     if table.tools.contains_key(name) {
-                        if let Some(effect) = effect_from_tool(name, table) {
-                            out.insert(effect);
-                        } else {
-                            out.insert("external".into());
-                        }
+                        let effect =
+                            effect_from_tool(name, table).unwrap_or_else(|| "external".into());
+                        out.insert(effect);
                     }
                     if name == "emit" || name == "print" {
                         out.insert("emit".into());
@@ -3388,7 +3563,11 @@ fn infer_expr_effects(
                     if let Expr::Ident(owner, _) = obj.as_ref() {
                         let fq = format!("{}.{}", owner, field);
                         if let Some(effects) = current.get(&fq) {
-                            out.extend(effects.iter().cloned());
+                            for effect in effects {
+                                if !is_effect_completely_handled(effect, table, handled_ops) {
+                                    out.insert(effect.clone());
+                                }
+                            }
                         }
                         if let Some(process) = table.processes.values().find(|p| p.name == *owner) {
                             match process.kind.as_str() {
@@ -3432,61 +3611,61 @@ fn infer_expr_effects(
             for a in args {
                 match a {
                     CallArg::Positional(e) | CallArg::Named(_, e, _) | CallArg::Role(_, e, _) => {
-                        infer_expr_effects(e, table, current, out)
+                        infer_expr_effects(e, table, current, handled_ops, out)
                     }
                 }
             }
             if let Expr::Ident(alias, _) = callee.as_ref() {
-                if let Some(effect) = effect_from_tool(alias, table) {
-                    out.insert(effect);
-                } else {
-                    out.insert("external".into());
-                }
+                let effect = effect_from_tool(alias, table).unwrap_or_else(|| "external".into());
+                out.insert(effect);
             } else {
                 out.insert("external".into());
             }
         }
         Expr::ListLit(items, _) | Expr::TupleLit(items, _) | Expr::SetLit(items, _) => {
             for e in items {
-                infer_expr_effects(e, table, current, out);
+                infer_expr_effects(e, table, current, handled_ops, out);
             }
         }
         Expr::MapLit(items, _) => {
             for (k, v) in items {
-                infer_expr_effects(k, table, current, out);
-                infer_expr_effects(v, table, current, out);
+                infer_expr_effects(k, table, current, handled_ops, out);
+                infer_expr_effects(v, table, current, handled_ops, out);
             }
         }
         Expr::RecordLit(_, fields, _) => {
             for (_, e) in fields {
-                infer_expr_effects(e, table, current, out);
+                infer_expr_effects(e, table, current, handled_ops, out);
             }
         }
         Expr::DotAccess(obj, _, _) | Expr::NullSafeAccess(obj, _, _) => {
-            infer_expr_effects(obj, table, current, out);
+            infer_expr_effects(obj, table, current, handled_ops, out);
         }
         Expr::IndexAccess(obj, idx, _) | Expr::NullSafeIndex(obj, idx, _) => {
-            infer_expr_effects(obj, table, current, out);
-            infer_expr_effects(idx, table, current, out);
+            infer_expr_effects(obj, table, current, handled_ops, out);
+            infer_expr_effects(idx, table, current, handled_ops, out);
         }
-        Expr::RoleBlock(_, inner, _) => infer_expr_effects(inner, table, current, out),
-        Expr::Lambda { body, .. } => match body {
-            LambdaBody::Expr(e) => infer_expr_effects(e, table, current, out),
-            LambdaBody::Block(stmts) => {
-                for s in stmts {
-                    infer_stmt_effects(s, table, current, out);
+        Expr::RoleBlock(_, inner, _) => infer_expr_effects(inner, table, current, handled_ops, out),
+        Expr::Lambda { body, .. } => {
+            let empty_handled = HandledOps::new();
+            match body {
+                LambdaBody::Expr(e) => infer_expr_effects(e, table, current, &empty_handled, out),
+                LambdaBody::Block(stmts) => {
+                    for s in stmts {
+                        infer_stmt_effects(s, table, current, &empty_handled, out);
+                    }
                 }
             }
-        },
+        }
         Expr::IfExpr {
             cond,
             then_val,
             else_val,
             ..
         } => {
-            infer_expr_effects(cond, table, current, out);
-            infer_expr_effects(then_val, table, current, out);
-            infer_expr_effects(else_val, table, current, out);
+            infer_expr_effects(cond, table, current, handled_ops, out);
+            infer_expr_effects(then_val, table, current, handled_ops, out);
+            infer_expr_effects(else_val, table, current, handled_ops, out);
         }
         Expr::Comprehension {
             body,
@@ -3495,84 +3674,106 @@ fn infer_expr_effects(
             condition,
             ..
         } => {
-            infer_expr_effects(iter, table, current, out);
+            infer_expr_effects(iter, table, current, handled_ops, out);
             for clause in extra_clauses {
-                infer_expr_effects(&clause.iter, table, current, out);
+                infer_expr_effects(&clause.iter, table, current, handled_ops, out);
             }
             if let Some(c) = condition {
-                infer_expr_effects(c, table, current, out);
+                infer_expr_effects(c, table, current, handled_ops, out);
             }
-            infer_expr_effects(body, table, current, out);
+            infer_expr_effects(body, table, current, handled_ops, out);
         }
         Expr::MatchExpr { subject, arms, .. } => {
-            infer_expr_effects(subject, table, current, out);
+            infer_expr_effects(subject, table, current, handled_ops, out);
             for arm in arms {
+                infer_pattern_effects(&arm.pattern, table, current, handled_ops, out);
                 for s in &arm.body {
-                    infer_stmt_effects(s, table, current, out);
+                    infer_stmt_effects(s, table, current, handled_ops, out);
                 }
             }
         }
         Expr::BlockExpr(stmts, _) => {
             for s in stmts {
-                infer_stmt_effects(s, table, current, out);
+                infer_stmt_effects(s, table, current, handled_ops, out);
             }
         }
         Expr::WhenExpr {
             arms, else_body, ..
         } => {
             for arm in arms {
-                infer_expr_effects(&arm.condition, table, current, out);
-                infer_expr_effects(&arm.body, table, current, out);
+                infer_expr_effects(&arm.condition, table, current, handled_ops, out);
+                infer_expr_effects(&arm.body, table, current, handled_ops, out);
             }
             if let Some(eb) = else_body {
-                infer_expr_effects(eb, table, current, out);
+                infer_expr_effects(eb, table, current, handled_ops, out);
             }
         }
         Expr::ComptimeExpr(inner, _) => {
-            infer_expr_effects(inner, table, current, out);
+            infer_expr_effects(inner, table, current, handled_ops, out);
         }
         Expr::Perform {
-            effect_name, args, ..
+            effect_name,
+            operation,
+            args,
+            ..
         } => {
             for arg in args {
-                infer_expr_effects(arg, table, current, out);
+                infer_expr_effects(arg, table, current, handled_ops, out);
             }
-            out.insert(effect_name.to_ascii_lowercase());
+            if !handled_ops.contains(&(effect_name.clone(), operation.clone())) {
+                out.insert(effect_name.to_ascii_lowercase());
+            }
         }
         Expr::HandleExpr { body, handlers, .. } => {
-            let handled: BTreeSet<String> = handlers
-                .iter()
-                .map(|h| normalize_effect(&h.effect_name))
-                .collect();
-            let mut body_effects = BTreeSet::new();
-            for stmt in body {
-                infer_stmt_effects(stmt, table, current, &mut body_effects);
+            let mut body_handled = handled_ops.clone();
+            for h in handlers {
+                body_handled.insert((h.effect_name.clone(), h.operation.clone()));
             }
-            for eff in body_effects {
-                if !handled.contains(&eff) {
-                    out.insert(eff);
-                }
+            for stmt in body {
+                infer_stmt_effects(stmt, table, current, &body_handled, out);
             }
             for handler in handlers {
                 for stmt in &handler.body {
-                    infer_stmt_effects(stmt, table, current, out);
+                    infer_stmt_effects(stmt, table, current, handled_ops, out);
                 }
             }
         }
         Expr::ResumeExpr(inner, _) => {
-            infer_expr_effects(inner, table, current, out);
+            infer_expr_effects(inner, table, current, handled_ops, out);
+        }
+        Expr::StringInterp(segments, _) => {
+            for seg in segments {
+                match seg {
+                    StringSegment::Literal(_) => {}
+                    StringSegment::Interpolation(e)
+                    | StringSegment::FormattedInterpolation(e, _) => {
+                        infer_expr_effects(e, table, current, handled_ops, out);
+                    }
+                }
+            }
+        }
+        Expr::RangeExpr {
+            start, end, step, ..
+        } => {
+            if let Some(s) = start {
+                infer_expr_effects(s, table, current, handled_ops, out);
+            }
+            if let Some(e) = end {
+                infer_expr_effects(e, table, current, handled_ops, out);
+            }
+            if let Some(st) = step {
+                infer_expr_effects(st, table, current, handled_ops, out);
+            }
         }
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
         | Expr::StringLit(_, _)
-        | Expr::StringInterp(_, _)
         | Expr::BoolLit(_, _)
         | Expr::NullLit(_)
         | Expr::Ident(_, _)
         | Expr::RawStringLit(_, _)
         | Expr::BytesLit(_, _)
-        | Expr::BigIntLit(_, _)
-        | Expr::RangeExpr { .. } => {}
+        | Expr::BigIntLit(_, _) => {}
     }
 }
 
@@ -3582,8 +3783,9 @@ fn infer_cell_effects(
     current: &HashMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    let empty_handled = HandledOps::new();
     for s in &cell.body {
-        infer_stmt_effects(s, table, current, &mut out);
+        infer_stmt_effects(s, table, current, &empty_handled, &mut out);
     }
     out
 }
@@ -3692,8 +3894,9 @@ fn enforce_effect_call_compatibility(
         let caller_effects = normalized_non_pure_effects(&info.effects);
 
         let mut reqs = Vec::new();
+        let empty_handled = HandledOps::new();
         for stmt in &cell.body {
-            collect_stmt_call_requirements(stmt, table, &mut reqs);
+            collect_stmt_call_requirements(stmt, table, &empty_handled, &mut reqs);
         }
 
         let mut seen = BTreeSet::new();

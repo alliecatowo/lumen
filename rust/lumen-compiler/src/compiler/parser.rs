@@ -3817,12 +3817,12 @@ impl Parser {
     }
 
     /// Check if the current position looks like the start of an effect handler arm:
-    /// Ident . Ident (
+    /// `<ident> . <ident> ( ... ) =>`
     fn is_effect_handler_start(&self) -> bool {
-        if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+        if !Self::can_be_ident(self.peek_kind()) {
             return false;
         }
-        // Lookahead: Ident . Ident (
+        // Lookahead: <ident> . <ident> ( ... ) =>
         let mut look = self.pos + 1;
         // Skip any newlines
         while matches!(
@@ -3842,10 +3842,11 @@ impl Parser {
         ) {
             look += 1;
         }
-        if !matches!(
-            self.tokens.get(look).map(|t| &t.kind),
-            Some(TokenKind::Ident(_))
-        ) {
+        if !self
+            .tokens
+            .get(look)
+            .is_some_and(|t| Self::can_be_ident(&t.kind))
+        {
             return false;
         }
         look += 1;
@@ -3856,9 +3857,46 @@ impl Parser {
         ) {
             look += 1;
         }
-        matches!(
+        if !matches!(
             self.tokens.get(look).map(|t| &t.kind),
             Some(TokenKind::LParen)
+        ) {
+            return false;
+        }
+        // Require a matching `)` followed by `=>` so method calls like `buf.append(x)`
+        // inside a handler clause body are not misread as the start of another clause.
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(look) {
+            match tok.kind {
+                TokenKind::LParen => {
+                    depth += 1;
+                    look += 1;
+                }
+                TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    look += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {
+                    look += 1;
+                }
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+        while matches!(
+            self.tokens.get(look).map(|t| &t.kind),
+            Some(TokenKind::Newline)
+        ) {
+            look += 1;
+        }
+        matches!(
+            self.tokens.get(look).map(|t| &t.kind),
+            Some(TokenKind::FatArrow)
         )
     }
 
@@ -6469,6 +6507,53 @@ impl Parser {
     }
 
     // ── Helpers ──
+
+    /// Returns `true` for identifiers and every contextual keyword accepted by
+    /// [`Self::expect_ident`].
+    fn can_be_ident(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Ident(_)
+                | TokenKind::Result
+                | TokenKind::Ok_
+                | TokenKind::Err_
+                | TokenKind::List
+                | TokenKind::Map
+                | TokenKind::Json
+                | TokenKind::Bytes
+                | TokenKind::Bool
+                | TokenKind::Int_
+                | TokenKind::Float_
+                | TokenKind::Set
+                | TokenKind::Tuple
+                | TokenKind::Type
+                | TokenKind::String_
+                | TokenKind::Cell
+                | TokenKind::Record
+                | TokenKind::SelfKw
+                | TokenKind::Schema
+                | TokenKind::Try
+                | TokenKind::When
+                | TokenKind::Step
+                | TokenKind::Comptime
+                | TokenKind::Macro
+                | TokenKind::Extern
+                | TokenKind::Union
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::Loop
+                | TokenKind::Async
+                | TokenKind::With
+                | TokenKind::Perform
+                | TokenKind::Handle
+                | TokenKind::Resume
+                | TokenKind::Tool
+                | TokenKind::Role
+                | TokenKind::Parallel
+                | TokenKind::From
+                | TokenKind::Where
+        )
+    }
 
     fn expect_ident(&mut self) -> Result<String, ParseError> {
         let tok = self.current().clone();

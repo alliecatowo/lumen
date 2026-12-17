@@ -306,6 +306,8 @@ pub(crate) struct EffectScope {
     pub param_base: Option<u8>,
     /// Stack depth of `effect_handlers` before this `handle` group was pushed
     pub scope_base: usize,
+    /// Stack depth of `suspended_continuations` when this `handle` was installed
+    pub suspended_cont_base: usize,
 }
 
 /// A suspended continuation for algebraic effects (one-shot).
@@ -319,6 +321,9 @@ pub(crate) struct SuspendedContinuation {
     pub saved_register_top: usize,
     pub effect_handlers: Vec<EffectScope>,
     pub handler_frame_idx: usize,
+    /// Stack depth of `suspended_continuations` when the owning `handle` was installed.
+    /// Used on abort (`HandlePop(1)`) to drop any inner continuations pushed since then.
+    pub suspended_cont_base: usize,
     #[allow(dead_code)]
     pub resume_ip: usize,
     #[allow(dead_code)]
@@ -1118,6 +1123,16 @@ impl VM {
         )
     }
 
+    /// Remove any effect handler scopes and suspended continuations owned by
+    /// frames at or above `popped_frame_idx` when a call frame exits.
+    #[inline]
+    fn cleanup_frame_effects(&mut self, popped_frame_idx: usize) {
+        self.effect_handlers
+            .retain(|h| h.frame_idx < popped_frame_idx);
+        self.suspended_continuations
+            .retain(|c| c.handler_frame_idx < popped_frame_idx);
+    }
+
     fn current_future_id(&self) -> Option<u64> {
         self.frames.last().and_then(|f| f.future_id)
     }
@@ -1126,7 +1141,10 @@ impl VM {
         let Some(fid) = self.current_future_id() else {
             return false;
         };
-        let _ = self.frames.pop();
+        if self.frames.pop().is_some() {
+            let popped_frame_idx = self.frames.len();
+            self.cleanup_frame_effects(popped_frame_idx);
+        }
         self.future_states.insert(fid, FutureState::Error(message));
         true
     }
@@ -1489,7 +1507,10 @@ impl VM {
         loop {
             // Check if IP is past end of instructions (implicit return)
             if ip >= cell.instructions.len() {
-                self.frames.pop();
+                if self.frames.pop().is_some() {
+                    let popped_frame_idx = self.frames.len();
+                    self.cleanup_frame_effects(popped_frame_idx);
+                }
                 if self.frames.len() <= limit {
                     return Ok(Value::Null);
                 }
@@ -1739,6 +1760,8 @@ impl VM {
                                     })?;
 
                                     self.shrink_registers(frame.base_register);
+                                    let popped_frame_idx = self.frames.len();
+                                    self.cleanup_frame_effects(popped_frame_idx);
 
                                     if let Some(fid) = frame.future_id {
                                         self.future_states
@@ -2496,21 +2519,8 @@ impl VM {
                     // Clean up any effect scopes or suspended continuations owned
                     // by the frame that just returned (e.g. early `return` out of
                     // a `handle` body or handler clause).
-                    let remaining_frames = self.frames.len();
-                    while self
-                        .effect_handlers
-                        .last()
-                        .is_some_and(|h| h.frame_idx >= remaining_frames)
-                    {
-                        self.effect_handlers.pop();
-                    }
-                    while self
-                        .suspended_continuations
-                        .last()
-                        .is_some_and(|c| c.handler_frame_idx >= remaining_frames)
-                    {
-                        self.suspended_continuations.pop();
-                    }
+                    let popped_frame_idx = self.frames.len();
+                    self.cleanup_frame_effects(popped_frame_idx);
 
                     if let Some(fid) = frame.future_id {
                         self.future_states
@@ -2541,7 +2551,10 @@ impl VM {
                     let msg =
                         value_to_str_cow(&self.registers[base + a], &self.strings).into_owned();
                     if let Some(fid) = self.current_future_id() {
-                        let _ = self.frames.pop();
+                        if self.frames.pop().is_some() {
+                            let popped_frame_idx = self.frames.len();
+                            self.cleanup_frame_effects(popped_frame_idx);
+                        }
                         self.future_states.insert(fid, FutureState::Error(msg));
                         // Reload frame state
                         if self.frames.len() <= limit {
@@ -2970,6 +2983,7 @@ impl VM {
                         };
 
                     let scope_base = self.effect_handlers.len().saturating_sub(group_offset);
+                    let suspended_cont_base = self.suspended_continuations.len();
                     self.effect_handlers.push(EffectScope {
                         handler_ip,
                         frame_idx: self.frames.len() - 1,
@@ -2980,32 +2994,49 @@ impl VM {
                         param_count,
                         param_base,
                         scope_base,
+                        suspended_cont_base,
                     });
                 }
                 OpCode::HandlePop => {
                     if instr.ax_val() == 1 {
-                        // Abort-path cleanup: drop abandoned suspended continuation.
-                        self.suspended_continuations.pop();
+                        // Abort-path cleanup: drop abandoned suspended continuation and
+                        // any inner continuations pushed after the handler was installed.
+                        if let Some(cont) = self.suspended_continuations.pop() {
+                            self.suspended_continuations
+                                .truncate(cont.suspended_cont_base);
+                        }
                     } else {
                         self.effect_handlers.pop();
                     }
                 }
                 OpCode::Perform => {
                     // Use cached cell reference directly (no re-borrow needed)
-                    let eff_name = match &cell.constants[b] {
-                        Constant::String(s) => s.clone(),
-                        _ => {
+                    let eff_name = match cell.constants.get(b) {
+                        Some(Constant::String(s)) => s.clone(),
+                        Some(_) => {
                             return Err(VmError::Runtime(
                                 "perform: expected string constant for effect name".into(),
                             ))
                         }
+                        None => {
+                            return Err(VmError::Runtime(format!(
+                                "perform: effect name constant index {} out of bounds",
+                                b
+                            )))
+                        }
                     };
-                    let op_name = match &cell.constants[c] {
-                        Constant::String(s) => s.clone(),
-                        _ => {
+                    let op_name = match cell.constants.get(c) {
+                        Some(Constant::String(s)) => s.clone(),
+                        Some(_) => {
                             return Err(VmError::Runtime(
                                 "perform: expected string constant for operation".into(),
                             ))
+                        }
+                        None => {
+                            return Err(VmError::Runtime(format!(
+                                "perform: operation constant index {} out of bounds",
+                                c
+                            )))
                         }
                     };
 
@@ -3026,15 +3057,48 @@ impl VM {
                         .cloned();
 
                     if let Some(scope) = handler_scope {
-                        // Capture perform arguments from registers [base + a + 1 ..]
+                        // Guard against unwinding across a re-entrant native higher-order
+                        // builtin boundary (e.g. `call_closure_sync` with `limit > 0`).
+                        if scope.frame_idx < limit {
+                            return Err(VmError::Runtime(format!(
+                                "cannot perform effect '{}.{}' across native higher-order builtin boundary",
+                                eff_name, op_name
+                            )));
+                        }
+
+                        // Capture perform arguments from registers [base + a + 1 ..].
+                        // Compiled handlers always set `param_base: Some(...)` and compiled
+                        // `perform` sites place the supplied argument count in `registers[base + a]`.
                         let mut perform_args = Vec::with_capacity(scope.param_count as usize);
                         if scope.param_base.is_some() {
-                            for i in 0..scope.param_count as usize {
-                                let src_reg = base + a + 1 + i;
-                                let val =
-                                    self.registers.get(src_reg).cloned().unwrap_or(Value::Null);
-                                perform_args.push(val);
+                            let actual_argc = match self.registers.get(base + a) {
+                                Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                                _ => {
+                                    return Err(VmError::Runtime(format!(
+                                        "perform '{}.{}': missing argument count metadata",
+                                        eff_name, op_name
+                                    )));
+                                }
+                            };
+                            let expected_argc = scope.param_count as usize;
+                            if actual_argc != expected_argc {
+                                return Err(VmError::Runtime(format!(
+                                    "effect arity mismatch for '{}.{}': handler expects {} argument(s), perform supplied {}",
+                                    eff_name, op_name, expected_argc, actual_argc
+                                )));
                             }
+                            let frame_end = base + cell.registers as usize;
+                            let arg_end = base + a + 1 + actual_argc;
+                            if arg_end > frame_end || arg_end > self.registers.len() {
+                                return Err(VmError::Runtime(format!(
+                                    "perform '{}.{}': argument register range out of bounds",
+                                    eff_name, op_name
+                                )));
+                            }
+                            for i in 0..actual_argc {
+                                perform_args.push(self.registers[base + a + 1 + i].clone());
+                            }
+                            self.registers[base + a] = Value::Null;
                         }
 
                         // Sync IP back before saving continuation
@@ -3063,6 +3127,7 @@ impl VM {
                             saved_register_top: self.register_top,
                             effect_handlers: self.effect_handlers.clone(),
                             handler_frame_idx: scope.frame_idx,
+                            suspended_cont_base: scope.suspended_cont_base,
                             resume_ip: ip,
                             resume_frame_count: self.frames.len(),
                             result_reg: base + a,
@@ -3128,15 +3193,35 @@ impl VM {
                             self.shrink_registers(cont.saved_register_top);
                         }
                         self.register_top = cont.saved_register_top;
-                        let end = cont.restore_from + cont.saved_callee_registers.len();
-                        for (slot, val) in self.registers[cont.restore_from..end]
-                            .iter_mut()
-                            .zip(cont.saved_callee_registers)
-                        {
-                            *slot = val;
+                        if !cont.saved_callee_registers.is_empty() {
+                            let end = cont
+                                .restore_from
+                                .checked_add(cont.saved_callee_registers.len())
+                                .ok_or_else(|| {
+                                    VmError::Runtime(
+                                        "resume: register restore range overflow".into(),
+                                    )
+                                })?;
+                            if end > self.registers.len() {
+                                return Err(VmError::Runtime(format!(
+                                    "resume: register restore range {}..{} out of bounds (len {})",
+                                    cont.restore_from,
+                                    end,
+                                    self.registers.len()
+                                )));
+                            }
+                            for (slot, val) in self.registers[cont.restore_from..end]
+                                .iter_mut()
+                                .zip(cont.saved_callee_registers)
+                            {
+                                *slot = val;
+                            }
                         }
                         self.effect_handlers = cont.effect_handlers;
                         // Put the resume value into the result register
+                        if cont.result_reg >= self.registers.len() {
+                            return Err(VmError::RegisterOutOfBounds(cont.result_reg));
+                        }
                         self.registers[cont.result_reg] = resume_value;
                         // Reload frame state after restoration
                         let f = self.frames.last().ok_or_else(|| {
@@ -3311,6 +3396,9 @@ impl VM {
                     let cell_regs = callee_cell.registers;
                     let _ = module;
                     self.copy_args_to_params(&params, base, base + a + 1, nargs, 0, cell_regs)?;
+                    if let Some(frame_idx) = self.frames.len().checked_sub(1) {
+                        self.cleanup_frame_effects(frame_idx);
+                    }
                     if let Some(f) = self.frames.last_mut() {
                         f.cell_idx = idx;
                         f.ip = 0;
@@ -3334,6 +3422,9 @@ impl VM {
                 }
                 let cap_count = cv.captures.len();
                 self.copy_args_to_params(&params, base, base + a + 1, nargs, cap_count, cell_regs)?;
+                if let Some(frame_idx) = self.frames.len().checked_sub(1) {
+                    self.cleanup_frame_effects(frame_idx);
+                }
                 if let Some(f) = self.frames.last_mut() {
                     f.cell_idx = cv.cell_idx;
                     f.ip = 0;
@@ -6764,6 +6855,7 @@ end
             param_count: 0,
             param_base: None,
             scope_base: 0,
+            suspended_cont_base: 0,
         });
         assert_eq!(vm.effect_handlers.len(), 1);
         vm.effect_handlers.pop();
@@ -7081,6 +7173,175 @@ end
 "#,
         );
         assert_eq!(result, Value::Int(377));
+    }
+
+    #[test]
+    fn test_algebraic_effect_two_op_with_and_without_outer_handler() {
+        let with_outer = run_main(
+            r#"
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String
+  let mut written = ""
+  let res = handle
+    handle
+      let v = perform IO.read()
+      perform IO.write("out:" + v)
+      v
+    with
+      IO.read() => resume("data")
+    end
+  with
+    IO.write(msg) =>
+      written = msg
+      resume(null)
+  end
+  return res + "|" + written
+end
+"#,
+        );
+        assert_eq!(
+            with_outer,
+            Value::String(StringRef::Owned("data|out:data".into()))
+        );
+
+        let err = try_run_main(
+            r#"
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {IO}
+  return handle
+    let v = perform IO.read()
+    perform IO.write(v)
+    v
+  with
+    IO.read() => resume("data")
+  end
+end
+"#,
+        )
+        .expect_err("unhandled IO.write must escape partial handler");
+        assert!(
+            format!("{}", err).contains("unhandled effect: IO.write"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_runtime_arity_mismatch_rejected() {
+        let err = try_run_main(
+            r#"
+cell main() -> Int
+  return handle
+    perform Ghost.ping()
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#,
+        )
+        .expect_err("runtime arity mismatch must fail instead of falling back to Null");
+        let msg = format!("{}", err);
+        assert!(
+            msg.contains("effect arity mismatch")
+                && msg.contains("handler expects 1 argument(s), perform supplied 0"),
+            "unexpected error: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_resume_bytecode_outside_handler_errors() {
+        let module = LirModule {
+            version: "1.0.0".into(),
+            doc_hash: "test".into(),
+            strings: vec![],
+            types: vec![],
+            cells: vec![LirCell {
+                name: "main".into(),
+                params: vec![],
+                returns: Some("Int".into()),
+                registers: 2,
+                constants: vec![Constant::Int(1)],
+                instructions: vec![
+                    Instruction::abx(OpCode::LoadK, 0, 0),
+                    Instruction::abc(OpCode::Resume, 1, 0, 0),
+                    Instruction::abc(OpCode::Return, 1, 1, 0),
+                ],
+                effect_handler_metas: vec![],
+            }],
+            tools: vec![],
+            policies: vec![],
+            agents: vec![],
+            addons: vec![],
+            effects: vec![],
+            effect_binds: vec![],
+            handlers: vec![],
+        };
+        let mut vm = VM::new();
+        vm.load(module);
+        let err = vm
+            .execute("main", vec![])
+            .expect_err("Resume bytecode without active continuation must error");
+        assert!(
+            format!("{}", err).contains("resume called outside of effect handler"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_algebraic_effect_outer_abort_truncates_inner_continuations() {
+        let src = r#"
+```lumen
+effect A
+  cell op() -> Int
+end
+
+effect B
+  cell abort_it() -> Int
+end
+
+cell main() -> Int
+  let mut sum = 0
+  for i in [1, 2, 3]
+    let r = handle
+      handle
+        perform A.op()
+      with
+        A.op() => perform B.abort_it()
+      end
+    with
+      B.abort_it() => i * 10
+    end
+    sum = sum + r
+  end
+  return sum
+end
+```
+"#;
+        let module = compile_lumen(src).expect("should compile");
+        let mut vm = VM::new();
+        vm.load(module);
+        let result = vm.execute("main", vec![]).expect("should succeed");
+        assert_eq!(result, Value::Int(60));
+        assert!(
+            vm.suspended_continuations.is_empty(),
+            "outer aborts must truncate abandoned inner continuations, found {} leaked",
+            vm.suspended_continuations.len()
+        );
+        assert!(
+            vm.effect_handlers.is_empty(),
+            "all effect handlers must be cleaned up, found {} leaked",
+            vm.effect_handlers.len()
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════

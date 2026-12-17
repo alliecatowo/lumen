@@ -355,3 +355,143 @@ fn every_feature_survives_non_ascii_markdown_and_code_documents() {
         c.assert_alive();
     }
 }
+
+#[test]
+fn lsp_diagnostics_parity_for_algebraic_effects_and_where_constraints() {
+    let mut c = Client::start();
+
+    let open_and_wait_diags = |c: &mut Client, uri: &str, text: &str| -> Vec<Value> {
+        c.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri, "languageId": "lumen", "version": 1, "text": text } }),
+        );
+        loop {
+            let msg =
+                c.rx.recv_timeout(Duration::from_secs(20))
+                    .expect("publishDiagnostics");
+            if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri {
+                return msg["params"]["diagnostics"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+    };
+
+    // 1. Valid two-operation nested algebraic effects -> zero diagnostics.
+    let valid_two_op = r#"@strict true
+
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  let mut log = ""
+  let v = handle
+    handle
+      let s = perform IO.read()
+      perform IO.write(s)
+      s
+    with
+      IO.read() => resume("hello")
+    end
+  with
+    IO.write(msg) =>
+      log = msg
+      resume(null)
+  end
+  return v + ":" + log
+end
+"#;
+    let diags = open_and_wait_diags(&mut c, "file:///effects_valid_two_op.lm", valid_two_op);
+    assert!(
+        diags.is_empty(),
+        "valid two-op nested handler should produce 0 diagnostics, got: {diags:?}"
+    );
+
+    // 2. Failing effect & constraint cases must produce non-empty diagnostics matching CLI/WASM.
+    let error_cases: &[(&str, &str, &str)] = &[
+        (
+            "file:///effects_partial.lm",
+            "@strict true\neffect IO\n  cell read() -> String\n  cell write(msg: String) -> Null\nend\ncell main() -> String / {emit}\n  emit \"go\"\n  return handle\n    let s = perform IO.read()\n    perform IO.write(s)\n    s\n  with\n    IO.read() => resume(\"hello\")\n  end\nend\n",
+            "io",
+        ),
+        (
+            "file:///effects_wrong_abort.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 42\n  end\nend\n",
+            "expected String, got Int",
+        ),
+        (
+            "file:///effects_wrong_resume.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(42)\n  end\nend\n",
+            "expected String, got Int",
+        ),
+        (
+            "file:///effects_arity.lm",
+            "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+            "arguments",
+        ),
+        (
+            "file:///effects_clause_sig.lm",
+            "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a: String, b: Int) => resume(b)\n  end\nend\n",
+            "expected Int, got String",
+        ),
+        (
+            "file:///effects_stray_resume.lm",
+            "cell main() -> Int\n  resume(99)\n  return 0\nend\n",
+            "outside of effect handler",
+        ),
+        (
+            "file:///where_method_err.lm",
+            "record User\n  email: String where email.contains(\"@\")\nend\ncell main() -> String\n  return User(email: \"a@b.com\").email\nend\n",
+            "unsupported call target in constraint",
+        ),
+        (
+            "file:///effects_annotated_lambda_resume.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  let f = handle\n    let s = perform Ask.get()\n    fn() -> String => s\n  with\n    Ask.get() =>\n      let g = fn() -> String => resume(\"x\")\n      g\n  end\n  return f()\nend\n",
+            "outside of effect handler",
+        ),
+        (
+            "file:///effects_nontail_resume.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 1 + resume(5)\n  end\nend\n",
+            "non-tail resume(...)",
+        ),
+        (
+            "file:///effects_duplicate_clause.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(1)\n    Ask.get() => resume(2)\n  end\nend\n",
+            "duplicate handler clause",
+        ),
+        (
+            "file:///effects_when_wrong_abort.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() =>\n      when\n        true -> \"WRONG\"\n        _ -> resume(5)\n      end\n  end\nend\n",
+            "expected Int, got String",
+        ),
+        (
+            "file:///effects_defer_escape.lm",
+            "@strict true\neffect Log\n  cell write(msg: String) -> Null\nend\ncell main() -> String / {emit}\n  emit \"go\"\n  return handle\n    defer\n      perform Log.write(\"escaped\")\n    end\n    \"ok\"\n  with\n    Log.write(m) => resume(null)\n  end\nend\n",
+            "perform Log.write",
+        ),
+        (
+            "file:///where_local_record_arity.lm",
+            "cell main() -> String\n  record Bad\n    name: String where contains(name)\n  end\n  return Bad(name: \"hi\").name\nend\n",
+            "expects 2 argument(s), got 1",
+        ),
+    ];
+
+    for (uri, src, expected_substr) in error_cases {
+        let diags = open_and_wait_diags(&mut c, uri, src);
+        let joined: String = diags
+            .iter()
+            .filter_map(|d| d["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !diags.is_empty() && joined.contains(expected_substr),
+            "LSP diagnostics for {uri} should contain {expected_substr:?}, got: {diags:?}"
+        );
+    }
+
+    c.assert_alive();
+}

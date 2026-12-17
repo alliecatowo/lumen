@@ -236,6 +236,39 @@ impl RegAlloc {
     pub fn clear_free_temps(&mut self) {
         self.free_temps.clear();
     }
+
+    /// Pin all currently allocated temporaries by raising the high-water mark
+    /// to `self.next_reg` and clearing the temporary free list.
+    ///
+    /// Subsequent calls to [`Self::free_statement_temps`] will not recycle any
+    /// register allocated before this pin, protecting live temporaries across
+    /// `handle` bodies and handler clauses. Returns the previous high-water
+    /// mark to pass to [`Self::unpin_live_temps`].
+    pub fn pin_live_temps(&mut self) -> u16 {
+        let saved_hw = self.named_bindings_high_water;
+        self.named_bindings_high_water = self.named_bindings_high_water.max(self.next_reg);
+        self.free_temps.clear();
+        saved_hw
+    }
+
+    /// Unpin live temporaries by clearing the temporary free list and
+    /// restoring the high-water mark returned by [`Self::pin_live_temps`].
+    pub fn unpin_live_temps(&mut self, saved_hw: u16) {
+        self.free_temps.clear();
+        self.named_bindings_high_water = saved_hw;
+    }
+
+    /// Snapshot the current variable-to-register binding map so lexical sub-scopes
+    /// (such as `handle` bodies and handler clauses) cannot leak shadowed bindings
+    /// into sibling clauses or enclosing code.
+    pub fn snapshot_bindings(&self) -> HashMap<String, u16> {
+        self.bindings.clone()
+    }
+
+    /// Restore a previously snapshotted variable-to-register binding map.
+    pub fn restore_bindings(&mut self, saved: HashMap<String, u16>) {
+        self.bindings = saved;
+    }
 }
 
 #[cfg(test)]
@@ -444,5 +477,41 @@ mod tests {
         // Recycle - still the same high-water mark
         let _ = ra.alloc_temp();
         assert_eq!(ra.register_file_size(), 4);
+    }
+
+    #[test]
+    fn test_pin_and_unpin_live_temps() {
+        let mut ra = RegAlloc::new("test");
+        let _x = ra.alloc_named("x"); // r0
+        let t1 = ra.alloc_temp(); // r1
+        let t2 = ra.alloc_temp(); // r2
+        ra.free_temp(t2);
+        assert_eq!(ra.free_temp_count(), 1);
+
+        // Pinning clears free_temps and protects r1, r2 from free_statement_temps
+        let saved_hw = ra.pin_live_temps();
+        assert_eq!(saved_hw, 1);
+        assert_eq!(ra.free_temp_count(), 0);
+        assert_eq!(ra.named_bindings_count(), 3);
+
+        let t3 = ra.alloc_temp(); // r3
+        assert_eq!(t3, 3);
+        ra.free_statement_temps();
+        // Only r3 (>= pinned high-water mark 3) should be freed; r1 and r2 stay pinned
+        assert_eq!(ra.free_temp_count(), 1);
+        let t4 = ra.alloc_temp();
+        assert_eq!(t4, t3);
+        assert_ne!(t4, t1);
+        assert_ne!(t4, t2);
+
+        // Unpinning clears free_temps and restores the original high-water mark
+        ra.free_statement_temps();
+        ra.unpin_live_temps(saved_hw);
+        assert_eq!(ra.free_temp_count(), 0);
+        assert_eq!(ra.named_bindings_count(), 1);
+
+        // Now free_statement_temps can recycle temps above the original high-water mark
+        ra.free_statement_temps();
+        assert_eq!(ra.free_temp_count(), 3);
     }
 }

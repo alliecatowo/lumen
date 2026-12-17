@@ -78,6 +78,25 @@ fn assert_check_and_run_contains(file: &Path, cwd: &Path, expected_fragments: &[
     }
 }
 
+fn assert_check_and_run_both_modes_contains(file: &Path, cwd: &Path, expected_fragments: &[&str]) {
+    assert_check_and_run_contains(file, cwd, expected_fragments);
+
+    let (ok, stdout, stderr) = run_file(file, cwd, false);
+    assert!(
+        ok,
+        "lumen run (JIT enabled) failed for {}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        file.display()
+    );
+    for fragment in expected_fragments {
+        assert!(
+            stdout.contains(fragment),
+            "expected JIT-enabled stdout for {} to contain {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            file.display(),
+            fragment
+        );
+    }
+}
+
 fn write_fixture(dir: &Path, rel_path: &str, content: &str) -> std::path::PathBuf {
     let path = dir.join(rel_path);
     if let Some(parent) = path.parent() {
@@ -286,6 +305,80 @@ end
     assert!(
         combined.contains("Constraint failed for field 'balance'"),
         "expected constraint failure diagnostic, got:\n{combined}"
+    );
+
+    // Function-call `contains(email, "@")` and unary negation `-v` work in where constraints.
+    let fn_constraint = write_fixture(
+        tmp.path(),
+        "records_where_contains_ok.lm.md",
+        r#"```lumen
+record Contact
+  email: String where contains(email, "@")
+  delta: Int where -delta < 100
+end
+
+cell main() -> String
+  let c = Contact(email: "ada@example.com", delta: -10)
+  return "{c.email}:{c.delta}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&fn_constraint, tmp.path(), &["ada@example.com:-10"]);
+
+    let fn_constraint_violated = write_fixture(
+        tmp.path(),
+        "records_where_contains_fail.lm.md",
+        r#"```lumen
+record Contact
+  email: String where contains(email, "@")
+end
+
+cell main() -> String
+  let c = Contact(email: "missing-at-sign")
+  return c.email
+end
+```
+"#,
+    );
+    let (run_ok, stdout, stderr) = run_file(&fn_constraint_violated, tmp.path(), true);
+    assert!(
+        !run_ok,
+        "violated contains() constraint must fail at runtime"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("Constraint failed for field 'email'"),
+        "expected runtime constraint failure for email, got:\n{combined}"
+    );
+
+    // Method call in `where` (`email.contains("@")`) is rejected cleanly at compile time
+    // instead of crashing the VM with `cannot call Null`.
+    let method_constraint = write_fixture(
+        tmp.path(),
+        "records_where_method_err.lm.md",
+        r#"```lumen
+record User
+  email: String where email.contains("@")
+end
+
+cell main() -> String
+  let u = User(email: "a@b.com")
+  return u.email
+end
+```
+"#,
+    );
+    let (check_ok, stdout, stderr) = check_file(&method_constraint, tmp.path());
+    assert!(
+        !check_ok,
+        "method call in where constraint must fail compile-time constraint validation"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("CONSTRAINT ERROR")
+            && combined.contains("unsupported call target in constraint"),
+        "expected ConstraintError for method call in where clause, got:\n{combined}"
     );
 }
 
@@ -851,7 +944,7 @@ end
         "expected unhandled effect diagnostic, got:\n{combined}"
     );
 
-    // Calling resume after an aborted handle must still reject stray resume.
+    // Calling resume outside an effect handler is rejected at compile time (exact scope).
     let stray_resume = write_fixture(
         tmp.path(),
         "stray_resume.lm.md",
@@ -873,13 +966,1187 @@ end
 ```
 "#,
     );
-    let (run_ok, stdout, stderr) = run_file(&stray_resume, tmp.path(), true);
-    assert!(!run_ok, "stray resume after aborted handle must fail");
+    let (check_ok, stdout, stderr) = check_file(&stray_resume, tmp.path());
+    assert!(
+        !check_ok,
+        "stray resume after aborted handle must fail compile-time scope check"
+    );
     let combined = format!("{stdout}\n{stderr}");
     assert!(
-        combined.contains("resume called outside of effect handler"),
-        "expected stray resume diagnostic, got:\n{combined}"
+        combined.contains("resume(...) outside of effect handler"),
+        "expected compile-time out-of-scope resume diagnostic, got:\n{combined}"
     );
+}
+
+#[test]
+fn effects_algebraic_two_op_partial_handler_with_and_without_outer() {
+    let tmp = TempDir::new("conf-effects-two-op");
+
+    // 1. Partial handler WITHOUT outer handler (direct perform escape) must fail @strict check.
+    let partial_direct = write_fixture(
+        tmp.path(),
+        "partial_direct.lm.md",
+        r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell run_io() -> String / {emit}
+  emit "go"
+  return handle
+    let v = perform IO.read()
+    perform IO.write(v)
+    v
+  with
+    IO.read() =>
+      resume("hello")
+  end
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&partial_direct, tmp.path());
+    assert!(
+        !ok,
+        "partial handler missing IO.write must NOT hide escaping IO.write under @strict"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("UNDECLARED EFFECT") && combined.contains("IO.write"),
+        "expected UNDECLARED EFFECT pointing to perform IO.write, got:\n{combined}"
+    );
+
+    // 2. Partial handler WITHOUT outer handler wrapping a helper cell `/ {IO}` must fail @strict.
+    let partial_helper = write_fixture(
+        tmp.path(),
+        "partial_helper.lm.md",
+        r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell do_io() -> String / {IO}
+  let v = perform IO.read()
+  perform IO.write(v)
+  return v
+end
+
+cell wrapper() -> String / {emit}
+  emit "go"
+  return handle
+    do_io()
+  with
+    IO.read() =>
+      resume("hello")
+  end
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&partial_helper, tmp.path());
+    assert!(
+        !ok,
+        "partial handler must conservatively retain IO for helper cell requiring / {{IO}}"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("UNDECLARED EFFECT") && combined.contains("io"),
+        "expected UNDECLARED EFFECT for retained io, got:\n{combined}"
+    );
+
+    // 3. Partial handler WITHOUT outer handler declared `/ {IO}` propagates IO.write at runtime
+    //    (both JIT off and JIT on).
+    let partial_runtime_escape = write_fixture(
+        tmp.path(),
+        "partial_runtime_escape.lm.md",
+        r#"```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {IO}
+  return handle
+    let v = perform IO.read()
+    perform IO.write(v)
+    v
+  with
+    IO.read() =>
+      resume("hello")
+  end
+end
+```
+"#,
+    );
+    let (check_ok, _, check_err) = check_file(&partial_runtime_escape, tmp.path());
+    assert!(
+        check_ok,
+        "declared / {{IO}} partial handler should compile: {check_err}"
+    );
+    for no_jit in [true, false] {
+        let (run_ok, stdout, stderr) = run_file(&partial_runtime_escape, tmp.path(), no_jit);
+        assert!(
+            !run_ok,
+            "escaping IO.write without outer handler must fail at runtime (no_jit={no_jit})"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("unhandled effect: IO.write"),
+            "expected unhandled effect: IO.write (no_jit={no_jit}), got:\n{combined}"
+        );
+    }
+
+    // 4. Two-operation case WITH outer handler (direct perform AND helper cell `/ {IO}`):
+    //    both operations are handled across inner+outer, discharging `IO` cleanly under @strict,
+    //    and executing deterministically with JIT off and JIT on.
+    let with_outer = write_fixture(
+        tmp.path(),
+        "two_op_with_outer.lm.md",
+        r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell read_and_echo() -> String / {IO}
+  let v = perform IO.read()
+  perform IO.write("echo:" + v)
+  return v
+end
+
+cell main() -> String / {emit}
+  emit "start"
+  let mut written = ""
+  let res = handle
+    handle
+      let a = read_and_echo()
+      perform IO.write(written + "+" + a)
+      a
+    with
+      IO.read() =>
+        resume("hello")
+    end
+  with
+    IO.write(msg) =>
+      written = msg
+      resume(null)
+  end
+  return "{res}|{written}"
+end
+```
+"#,
+    );
+    assert_check_and_run_both_modes_contains(
+        &with_outer,
+        tmp.path(),
+        &["start", "hello|echo:hello+hello"],
+    );
+
+    // 5. Exact scope: handler clause body performing an op is NOT handled by its own handle block,
+    //    and a closure constructed inside handle is NOT discharged by that handle block.
+    let handler_self_escape = write_fixture(
+        tmp.path(),
+        "handler_self_escape.lm.md",
+        r#"@strict true
+
+```lumen
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  return handle
+    perform IO.read()
+  with
+    IO.read() =>
+      perform IO.write("inside-handler")
+      resume("ok")
+    IO.write(msg) =>
+      resume(null)
+  end
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&handler_self_escape, tmp.path());
+    assert!(
+        !ok,
+        "handler clause performing IO.write must not be discharged by sibling clause"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("UNDECLARED EFFECT") && combined.contains("IO.write"),
+        "expected UNDECLARED EFFECT for handler-body IO.write, got:\n{combined}"
+    );
+
+    let closure_escape = write_fixture(
+        tmp.path(),
+        "closure_escape.lm.md",
+        r#"@strict true
+
+```lumen
+effect Ask
+  cell val() -> Int
+end
+
+cell main() -> Int / {emit}
+  emit "go"
+  let deferred = handle
+    fn() => perform Ask.val()
+  with
+    Ask.val() =>
+      resume(7)
+  end
+  return deferred()
+end
+```
+"#,
+    );
+    let (ok, stdout, stderr) = check_file(&closure_escape, tmp.path());
+    assert!(
+        !ok,
+        "closure performing Ask.val inside handle must not be discharged by that handle"
+    );
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("UNDECLARED EFFECT") && combined.contains("Ask.val"),
+        "expected UNDECLARED EFFECT for escaping closure perform, got:\n{combined}"
+    );
+}
+
+#[test]
+fn effects_algebraic_arity_and_clause_signature_validation() {
+    let tmp = TempDir::new("conf-effects-arity");
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "perform_too_few.lm",
+            r#"effect Math
+  cell add(a: Int, b: Int) -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Math.add(1)
+  with
+    Math.add(a, b) => resume(a + b)
+  end
+end
+"#,
+            "arguments",
+        ),
+        (
+            "perform_too_many.lm",
+            r#"effect Math
+  cell add(a: Int, b: Int) -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Math.add(1, 2, 3)
+  with
+    Math.add(a, b) => resume(a + b)
+  end
+end
+"#,
+            "arguments",
+        ),
+        (
+            "clause_too_few.lm",
+            r#"effect Math
+  cell add(a: Int, b: Int) -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Math.add(1, 2)
+  with
+    Math.add(a) => resume(a)
+  end
+end
+"#,
+            "arguments",
+        ),
+        (
+            "clause_too_many.lm",
+            r#"effect Math
+  cell add(a: Int, b: Int) -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Math.add(1, 2)
+  with
+    Math.add(a, b, c) => resume(a + b)
+  end
+end
+"#,
+            "arguments",
+        ),
+        (
+            "clause_wrong_param_type.lm",
+            r#"effect Math
+  cell add(a: Int, b: Int) -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Math.add(1, 2)
+  with
+    Math.add(a: String, b: Int) => resume(b)
+  end
+end
+"#,
+            "TYPE MISMATCH",
+        ),
+        (
+            "perform_unknown_op.lm",
+            r#"effect IO
+  cell read() -> String
+end
+
+cell main() -> String / {IO}
+  return perform IO.bogus()
+end
+"#,
+            "IO.bogus",
+        ),
+        (
+            "clause_unknown_op.lm",
+            r#"effect IO
+  cell read() -> String
+end
+
+cell main() -> String
+  return handle
+    perform IO.read()
+  with
+    IO.read() => resume("ok")
+    IO.bogus() => resume("bad")
+  end
+end
+"#,
+            "IO.bogus",
+        ),
+        (
+            "clause_wrong_effect_case.lm",
+            r#"effect IO
+  cell read() -> String
+end
+
+cell main() -> String / {IO}
+  return handle
+    perform IO.read()
+  with
+    io.read() => resume("ok")
+  end
+end
+"#,
+            "effect 'IO'",
+        ),
+    ];
+
+    for (filename, src, expected) in cases {
+        let file = write_fixture(tmp.path(), filename, src);
+        let (ok, stdout, stderr) = check_file(&file, tmp.path());
+        assert!(
+            !ok,
+            "case {filename} must fail compile check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains(expected),
+            "case {filename}: expected diagnostic containing {expected:?}, got:\n{combined}"
+        );
+    }
+
+    // Runtime VM arity guard on undeclared effect (JIT off and JIT on):
+    // must reject missing/extra arguments instead of falling back to Null or reading adjacent slots.
+    let runtime_arity_cases: &[(&str, &str, &str)] = &[
+        (
+            "vm_arity_missing.lm",
+            r#"cell main() -> Int
+  let sentinel = 999
+  return handle
+    perform Ghost.ping()
+  with
+    Ghost.ping(a) => resume(a + sentinel)
+  end
+end
+"#,
+            "handler expects 1 argument(s), perform supplied 0",
+        ),
+        (
+            "vm_arity_extra.lm",
+            r#"cell main() -> Int
+  return handle
+    perform Ghost.ping(1, 2)
+  with
+    Ghost.ping(a) => resume(a)
+  end
+end
+"#,
+            "handler expects 1 argument(s), perform supplied 2",
+        ),
+        (
+            "vm_arity_zero_clause_extra.lm",
+            r#"cell main() -> Int
+  return handle
+    perform Ghost.ping(1)
+  with
+    Ghost.ping() => resume(0)
+  end
+end
+"#,
+            "handler expects 0 argument(s), perform supplied 1",
+        ),
+    ];
+
+    for (filename, src, expected) in runtime_arity_cases {
+        let file = write_fixture(tmp.path(), filename, src);
+        for no_jit in [true, false] {
+            let (run_ok, stdout, stderr) = run_file(&file, tmp.path(), no_jit);
+            assert!(
+                !run_ok,
+                "{filename} (no_jit={no_jit}) must fail with runtime arity error"
+            );
+            let combined = format!("{stdout}\n{stderr}");
+            assert!(
+                combined.contains("effect arity mismatch") && combined.contains(expected),
+                "{filename} (no_jit={no_jit}): expected {expected:?}, got:\n{combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn effects_algebraic_abort_resume_types_scope_and_malformed_inputs() {
+    let tmp = TempDir::new("conf-effects-abort-resume");
+
+    // 1. Wrong-type abort rejected in check, run --no-jit, and run (JIT enabled).
+    let wrong_abort = write_fixture(
+        tmp.path(),
+        "wrong_abort.lm",
+        r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  let res = handle
+    perform Ask.get()
+  with
+    Ask.get() => 42
+  end
+  return res
+end
+"#,
+    );
+    for no_jit in [true, false] {
+        let (run_ok, stdout, stderr) = run_file(&wrong_abort, tmp.path(), no_jit);
+        assert!(
+            !run_ok,
+            "wrong-type abort must fail (no_jit={no_jit})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("expected String, got Int"),
+            "wrong-type abort (no_jit={no_jit}): expected 'expected String, got Int', got:\n{combined}"
+        );
+    }
+
+    // 2. Wrong-type resume rejected in check, run --no-jit, and run (JIT enabled).
+    let wrong_resume = write_fixture(
+        tmp.path(),
+        "wrong_resume.lm",
+        r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  let res = handle
+    perform Ask.get()
+  with
+    Ask.get() => resume(42)
+  end
+  return res
+end
+"#,
+    );
+    for no_jit in [true, false] {
+        let (run_ok, stdout, stderr) = run_file(&wrong_resume, tmp.path(), no_jit);
+        assert!(
+            !run_ok,
+            "wrong-type resume must fail (no_jit={no_jit})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("expected String, got Int"),
+            "wrong-type resume (no_jit={no_jit}): expected 'expected String, got Int', got:\n{combined}"
+        );
+    }
+
+    // 3. Additional abort/resume/scope compile-time rejections.
+    let bad_cases: &[(&str, &str, &str)] = &[
+        (
+            "cond_wrong_abort.lm",
+            r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() => if false then resume("ok") else 42
+  end
+end
+"#,
+            "expected String, got Int",
+        ),
+        (
+            "empty_clause_abort_null.lm",
+            r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() =>
+  end
+end
+"#,
+            "expected String, got Null",
+        ),
+        (
+            "empty_handle_body_null.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+  with
+    Ask.get() => resume(1)
+  end
+end
+"#,
+            "expected Int, got Null",
+        ),
+        (
+            "resume_in_handle_body.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+    resume(1)
+  with
+    Ask.get() => resume(2)
+  end
+end
+"#,
+            "resume(...) outside of effect handler",
+        ),
+        (
+            "resume_in_lambda_inside_handler.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() =>
+      let f = fn() => resume(1)
+      f()
+  end
+end
+"#,
+            "resume(...) outside of effect handler",
+        ),
+        (
+            "handler_param_does_not_leak.lm",
+            r#"effect Ask
+  cell echo(msg: String) -> String
+end
+
+cell main() -> String
+  let _ = handle
+    perform Ask.echo("hi")
+  with
+    Ask.echo(msg) => resume(msg)
+  end
+  return msg
+end
+"#,
+            "UNDEFINED VARIABLE",
+        ),
+        (
+            "wrong_return_inside_handler.lm",
+            r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() =>
+      return 123
+  end
+end
+"#,
+            "expected String, got Int",
+        ),
+    ];
+
+    for (filename, src, expected) in bad_cases {
+        let file = write_fixture(tmp.path(), filename, src);
+        let (ok, stdout, stderr) = check_file(&file, tmp.path());
+        assert!(
+            !ok,
+            "{filename} must fail check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains(expected),
+            "{filename}: expected {expected:?}, got:\n{combined}"
+        );
+    }
+
+    // 4. Exact lexical scope at runtime (JIT off and JIT on):
+    //    `let x = 99` inside handle body must NOT shadow outer `x = 10` inside handler clause;
+    //    method calls inside a handler clause (`buf.append(msg)`) must not confuse clause parsing.
+    let exact_scope_ok = write_fixture(
+        tmp.path(),
+        "exact_scope_runtime.lm",
+        r#"memory LogBuf
+end
+
+effect Ask
+  cell val() -> Int
+  cell note(msg: String) -> Null
+end
+
+cell main() -> String
+  let x = 10
+  let buf = LogBuf()
+  let num = handle
+    let x = 99
+    perform Ask.note("recorded")
+    perform Ask.val() + x
+  with
+    Ask.note(msg) =>
+      buf.append(msg)
+      resume(null)
+    Ask.val() =>
+      resume(x)
+  end
+  return "{num}:{length(buf.recent(10))}"
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&exact_scope_ok, tmp.path(), &["109:1"]);
+
+    // 4b. Conditional resume vs abort (`if ... then resume(...) else ...`) returns
+    //     both the resumed body value and the abort value cleanly (JIT off and JIT on).
+    let cond_resume_abort = write_fixture(
+        tmp.path(),
+        "cond_resume_abort.lm",
+        r#"effect Ask
+  cell get() -> String
+end
+
+cell run_with(allow: Bool) -> String
+  return handle
+    "got:" + perform Ask.get()
+  with
+    Ask.get() => if allow then resume("ok") else "aborted"
+  end
+end
+
+cell main() -> String
+  return run_with(true) + "|" + run_with(false)
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&cond_resume_abort, tmp.path(), &["got:ok|aborted"]);
+
+    // 5. Malformed effect inputs produce clean parse errors (no compiler panics).
+    let malformed: &[(&str, &str)] = &[
+        ("malformed_perform.lm", "cell main() -> Int\n  return perform E.\nend\n"),
+        ("malformed_resume.lm", "cell main() -> Int\n  resume()\n  return 0\nend\n"),
+        ("malformed_handle_no_with.lm", "cell main() -> Int\n  return handle\n    1\n  end\nend\n"),
+        (
+            "malformed_arrow_clause.lm",
+            "effect E\n  cell op() -> Int\nend\ncell main() -> Int\n  return handle\n    perform E.op()\n  with\n    E.op() -> resume(1)\n  end\nend\n",
+        ),
+    ];
+    for (filename, src) in malformed {
+        let file = write_fixture(tmp.path(), filename, src);
+        let (ok, stdout, stderr) = check_file(&file, tmp.path());
+        assert!(!ok, "malformed {filename} must fail check");
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("PARSE ERROR") && !combined.contains("Internal error"),
+            "malformed {filename} should report clean PARSE ERROR without panic, got:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn effects_algebraic_soundness_hardening_regressions() {
+    let tmp = TempDir::new("conf-effects-hardening");
+
+    // B1: Statement temp recycling inside handler clause must not clobber live body/outer temps.
+    let live_temps = write_fixture(
+        tmp.path(),
+        "b1_live_temps.lm",
+        r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  let inner = handle
+    100 + perform Ask.get()
+  with
+    Ask.get() =>
+      1 + 1
+      let a = 10
+      let b = 20
+      let c = 30
+      resume((a + b) + (c + 1))
+  end
+  let outer_add = 1000 + handle
+    2 + 3
+    perform Ask.get()
+  with
+    Ask.get() => resume(7)
+  end
+  return inner + outer_add
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&live_temps, tmp.path(), &["1168"]);
+
+    // B2: `return helper()` in tail position inside `handle` must not corrupt EffectScope frame.
+    let tail_call = write_fixture(
+        tmp.path(),
+        "b2_tail_call_in_handle.lm",
+        r#"effect E
+  cell ask() -> Int
+end
+
+cell helper() -> Int / {E}
+  return perform E.ask()
+end
+
+cell run_in_handle() -> Int
+  handle
+    return helper()
+  with
+    E.ask() => resume(99)
+  end
+end
+
+cell main() -> Int
+  return run_in_handle()
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&tail_call, tmp.path(), &["99"]);
+
+    // B3: `break` crossing a `handle` boundary must pop EffectScope (no leaked handler after loop).
+    let break_unhandled = write_fixture(
+        tmp.path(),
+        "b3_break_cleans_handle.lm",
+        r#"effect E
+  cell ask() -> Int
+end
+
+cell main() -> Int
+  for i in [1, 2, 3]
+    handle
+      if i == 1
+        break
+      end
+      perform E.ask()
+    with
+      E.ask() => resume(10)
+    end
+  end
+  return perform E.ask()
+end
+"#,
+    );
+    for no_jit in [true, false] {
+        let (ok, stdout, stderr) = run_file(&break_unhandled, tmp.path(), no_jit);
+        assert!(
+            !ok,
+            "leaked handler after break must not catch E.ask (no_jit={no_jit})"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("unhandled effect: E.ask"),
+            "expected unhandled effect: E.ask after break (no_jit={no_jit}), got:\n{combined}"
+        );
+    }
+
+    // B3 (with outer handler): `break` exits inner handle cleanly and outer handler remains active.
+    let break_outer_ok = write_fixture(
+        tmp.path(),
+        "b3_break_outer_ok.lm",
+        r#"effect E
+  cell ask() -> Int
+end
+
+cell main() -> Int
+  return handle
+    for i in [1, 2, 3]
+      handle
+        if i == 1
+          break
+        end
+        perform E.ask()
+      with
+        E.ask() => resume(10)
+      end
+    end
+    perform E.ask()
+  with
+    E.ask() => resume(77)
+  end
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&break_outer_ok, tmp.path(), &["77"]);
+
+    // B4: `handle` inside a closure capturing outer locals preserves handler metas and captures.
+    let closure_handle = write_fixture(
+        tmp.path(),
+        "b4_closure_handle.lm",
+        r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  let v = 42
+  let f = fn() =>
+    handle
+      perform Ask.get()
+    with
+      Ask.get() => resume(v)
+    end
+  return f()
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&closure_handle, tmp.path(), &["42"]);
+
+    // B5: Performing an effect across native higher-order builtin boundary (`map`) errors cleanly.
+    let hof_boundary = write_fixture(
+        tmp.path(),
+        "b5_hof_boundary.lm",
+        r#"effect Abort
+  cell fail(v: Int) -> Int
+end
+
+cell main() -> list[Int]
+  return handle
+    map([1, 2, 3], fn(x: Int) => if x == 2 then perform Abort.fail(99) else x * 2)
+  with
+    Abort.fail(v) => [v]
+  end
+end
+"#,
+    );
+    for no_jit in [true, false] {
+        let (ok, stdout, stderr) = run_file(&hof_boundary, tmp.path(), no_jit);
+        assert!(
+            !ok,
+            "HOF boundary perform must fail cleanly (no_jit={no_jit})"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains(
+                "cannot perform effect 'Abort.fail' across native higher-order builtin boundary"
+            ),
+            "expected clean HOF boundary error (no_jit={no_jit}), got:\n{combined}"
+        );
+    }
+
+    // M2 + M4 + M5 positive runtime regressions:
+    // - M4: contextual keyword `State.set(v) => ...`
+    // - M2: `match` arm ending in nested `if` inside handler clause
+    // - M5: outer abort in loop truncating inner continuations cleanly
+    let m2_m4_m5_ok = write_fixture(
+        tmp.path(),
+        "m2_m4_m5_ok.lm",
+        r#"effect State
+  cell get() -> Int
+  cell set(v: Int) -> Null
+end
+
+effect Choose
+  cell pick(n: Int) -> Int
+end
+
+effect A
+  cell op() -> Int
+end
+
+effect B
+  cell abort_it() -> Int
+end
+
+cell main() -> String
+  let mut s = 0
+  let state_val = handle
+    perform State.set(42)
+    perform State.get()
+  with
+    State.get() => resume(s)
+    State.set(v) =>
+      s = v
+      resume(null)
+  end
+
+  let match_if_val = handle
+    perform Choose.pick(1)
+  with
+    Choose.pick(n) =>
+      match n
+        1 ->
+          if true
+            42
+          else
+            99
+          end
+        _ -> 0
+      end
+  end
+
+  let mut sum = 0
+  for i in [1, 2, 3]
+    let r = handle
+      handle
+        perform A.op()
+      with
+        A.op() => perform B.abort_it()
+      end
+    with
+      B.abort_it() => i * 10
+    end
+    sum = sum + r
+  end
+
+  return "{state_val}:{match_if_val}:{sum}"
+end
+"#,
+    );
+    assert_check_and_run_both_modes_contains(&m2_m4_m5_ok, tmp.path(), &["42:42:60"]);
+
+    // Static rejection regressions: QA#1, M1, M2 (`when`), M3 (`defer` & `StringInterp`), M6, M7.
+    let static_rejections: &[(&str, &str, &str)] = &[
+        (
+            "qa1_annotated_lambda_resume.lm",
+            r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  let f = handle
+    let s = perform Ask.get()
+    fn() -> String => "done:" + s
+  with
+    Ask.get() =>
+      let g = fn() -> String => resume("x")
+      g
+  end
+  return f()
+end
+"#,
+            "resume(...) outside of effect handler",
+        ),
+        (
+            "m1_nontail_resume_expr.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+    10 + perform Ask.get()
+  with
+    Ask.get() => 1 + resume(5)
+  end
+end
+"#,
+            "non-tail resume(...)",
+        ),
+        (
+            "m1_nontail_resume_stmt.lm",
+            r#"effect Ask
+  cell get() -> String
+end
+
+cell main() -> String
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() =>
+      let _r = resume("ok")
+      "dead"
+  end
+end
+"#,
+            "non-tail resume(...)",
+        ),
+        (
+            "m2_when_wrong_abort.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() =>
+      when
+        true -> "WRONG"
+        _ -> resume(5)
+      end
+  end
+end
+"#,
+            "expected Int, got String",
+        ),
+        (
+            "m3_defer_escapes_handle.lm",
+            r#"@strict true
+
+effect Log
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "start"
+  return handle
+    defer
+      perform Log.write("escaped")
+    end
+    "ok"
+  with
+    Log.write(m) => resume(null)
+  end
+end
+"#,
+            "perform Log.write",
+        ),
+        (
+            "m3_string_interp_escapes.lm",
+            r#"@strict true
+
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "start"
+  return handle
+    let a = perform IO.read()
+    "{a}:{perform IO.write(a)}"
+  with
+    IO.read() => resume("hi")
+  end
+end
+"#,
+            "perform IO.write",
+        ),
+        (
+            "m6_duplicate_clause.lm",
+            r#"effect Ask
+  cell get() -> Int
+end
+
+cell main() -> Int
+  return handle
+    perform Ask.get()
+  with
+    Ask.get() => resume(1)
+    Ask.get() => resume(2)
+  end
+end
+"#,
+            "duplicate handler clause for 'Ask.get'",
+        ),
+        (
+            "m7_local_record_where_method.lm",
+            r#"cell main() -> String
+  record LocalUser
+    email: String where email.contains("@")
+  end
+  let u = LocalUser(email: "a@b.com")
+  return u.email
+end
+"#,
+            "unsupported call target in constraint",
+        ),
+        (
+            "m7_constraint_wrong_arity.lm",
+            r#"record Bad
+  name: String where contains(name)
+end
+
+cell main() -> Bad
+  return Bad(name: "hi")
+end
+"#,
+            "expects 2 argument(s), got 1",
+        ),
+        (
+            "m7_constraint_removed_is_valid_email.lm",
+            r#"record BadEmail
+  email: String where is_valid_email(email)
+end
+
+cell main() -> BadEmail
+  return BadEmail(email: "a@b.com")
+end
+"#,
+            "unknown constraint function 'is_valid_email'",
+        ),
+    ];
+
+    for (filename, src, expected) in static_rejections {
+        let file = write_fixture(tmp.path(), filename, src);
+        let (ok, stdout, stderr) = check_file(&file, tmp.path());
+        assert!(
+            !ok,
+            "{filename} must fail check\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains(expected),
+            "{filename}: expected {expected:?}, got:\n{combined}"
+        );
+    }
 }
 
 // ============================================================================
@@ -1430,39 +2697,6 @@ end
     assert!(
         stdout.contains("\nnull\n"),
         "expected known baseline drift returning null (if fixed, promote to section 1):\n{stdout}"
-    );
-}
-
-#[test]
-fn known_drift_where_method_call_crashes_at_runtime() {
-    // Documented in README.md:98 & docs/reference/source-model.md:202:
-    // `email: String where email.contains("@")` compiles then fails at runtime.
-    let tmp = TempDir::new("conf-drift-where-method");
-    let file = write_fixture(
-        tmp.path(),
-        "where_method.lm.md",
-        r#"```lumen
-record User
-  email: String where email.contains("@")
-end
-
-cell main() -> String
-  let u = User(email: "a@b.com")
-  return u.email
-end
-```
-"#,
-    );
-
-    let (check_ok, _, check_err) = check_file(&file, tmp.path());
-    assert!(
-        check_ok,
-        "baseline currently accepts method call in where clause: {check_err}"
-    );
-    let (run_ok, stdout, stderr) = run_file(&file, tmp.path(), true);
-    assert!(
-        !run_ok,
-        "expected known baseline runtime crash (if fixed, promote to section 1)\n{stdout}\n{stderr}"
     );
 }
 

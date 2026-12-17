@@ -1,0 +1,42 @@
+name: Claude Review (Report-Only Opt-In)
+
+# Standalone report-only opt-in caller staged for alliecatowo/lumen (base main c94bb35fd2).
+# - Strictly read-only (contents: read, pull-requests: read); zero secrets; never approves or merges.
+# - Triggers on pull_request only (never pull_request_target); cancels stale runs per PR.
+# - Distinct job/check context 'claude-review-advisory / report' never collides with CI or 'claude-review / gate'.
+# - Pinned to public candidate alliecatowo/claude-review-gate-action reusable workflow 5aadac657a127a41cc94c33ef5ff40f4465d9868
+#   (engine commit d280bad81a0fa60154e3cde9f8689a9b49fc830e, SHA-256 digest ea06fcd18f7c03c5aa184e9db01f767aaf185154c3175b0f0eeed97b5df2321c).
+# - Provider 'none' is fail-closed dry-run only and never provides live enforcement or GitHub approval.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - ready_for_review
+
+concurrency:
+  group: claude-review-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  claude-review:
+    name: claude-review-advisory
+    uses: alliecatowo/claude-review-gate-action/.github/workflows/claude-review-gate.yml@5aadac657a127a41cc94c33ef5ff40f4465d9868
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      mode: "report-only"
+      opt_in_mode: "label"
+      opt_in_label: "claude-review"
+      provider: "none"
+      model: ""
+      max_diff_bytes: 120000
+      max_files: 40
+      allowed_associations: "OWNER,MEMBER,COLLABORATOR"
+      allow_draft: false

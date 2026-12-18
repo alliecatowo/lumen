@@ -516,6 +516,10 @@ fn emit_wasm_load_constant(
             buf.push(0x42);
             encode_i64_leb128(buf, 0);
         }
+        Constant::Bytes(_) => {
+            buf.push(0x42);
+            encode_i64_leb128(buf, 0);
+        }
     }
 
     emit_local_set(buf, dest_reg as u32);

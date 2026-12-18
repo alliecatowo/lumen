@@ -40,7 +40,7 @@ Building AI systems today means juggling Python notebooks, API clients, prompt t
 | **Agents** | First-class language construct | Class hierarchies |
 | **Processes** | Pipelines, state machines, memory built-in | External libraries |
 | **Effects** | Algebraic effects with handlers, explicit in type signatures | Try/catch or monads, implicit |
-| **Source** | Markdown-native (`.lm.md`, `.lumen`) + raw (`.lm`) | Separate code and docs |
+| **Source** | Markdown-native (`.lm.md`, `.lumen.md`) + raw (`.lm`, `.lumen`) | Separate code and docs |
 
 ## Quick Start
 
@@ -76,7 +76,7 @@ Editor support: install the **Lumen** extension from [Open VSX](https://open-vsx
 ## Features
 
 - **Algebraic Effects**: First-class effect handling with `perform` and `handle` constructs
-- **Markdown-Native Source**: Write code and docs together in `.lm.md` or `.lumen` files
+- **Markdown-Native Source**: Write code and docs together in `.lm.md` or `.lumen.md` files (or raw `.lm` / `.lumen`)
 - **Static Typing**: Full type inference with compile-time error checking
 - **AI Tool Dispatch**: Typed tool interfaces with policy constraints
 - **Register-Based VM**: Efficient bytecode execution
@@ -84,7 +84,7 @@ Editor support: install the **Lumen** extension from [Open VSX](https://open-vsx
 
 ### 📝 Markdown-Native Source
 
-Write code and documentation together in `.lm.md` or `.lumen`, or use `.lm` for source-only modules:
+Write code and documentation together in `.lm.md` or `.lumen.md`, or use `.lm`/`.lumen` for source-only modules:
 
 ````markdown
 # User Authentication
@@ -95,7 +95,7 @@ This module handles user login and session management.
 record User
   id: String
   name: String
-  email: String where email.contains("@")
+  email: String where contains(email, "@")
 end
 
 cell authenticate(email: String, password: String) -> result[User, String]
@@ -123,16 +123,22 @@ First-class effect handling with one-shot delimited continuations:
 
 ```lumen
 effect Log
-  cell info(msg: String) -> Unit
+  cell info(msg: String) -> Null
 end
 
-cell main() -> String / {Log}
+cell work() -> String / {Log}
   perform Log.info("Starting")
   return "Done"
 end
 
-handle main() with Log.info(msg) -> resume(unit)
-  print("LOG: {msg}")
+cell main() -> String
+  return handle
+    work()
+  with
+    Log.info(msg) =>
+      print("LOG: {msg}")
+      resume(null)
+  end
 end
 ```
 
@@ -142,6 +148,7 @@ Tools, grants, and agents are built-in:
 
 ```lumen
 use tool llm.chat as Chat
+bind effect llm to Chat
 
 grant Chat
   model "gpt-4o"
@@ -253,20 +260,21 @@ end
 ```lumen
 pipeline DataProcessor
   stages:
-    -> extract
-    -> transform
-    -> load
-  
-  cell extract(source: String) -> list[Json]
-    # Extract data
+    -> DataProcessor.extract
+    -> DataProcessor.transform
+    -> DataProcessor.load
   end
-  
-  cell transform(data: list[Json]) -> list[Record]
-    # Transform data
+
+  cell extract(source: String) -> list[String]
+    return split(source, ",")
   end
-  
-  cell load(records: list[Record]) -> Int
-    # Load data
+
+  cell transform(data: list[String]) -> list[String]
+    return data
+  end
+
+  cell load(records: list[String]) -> Int
+    return length(records)
   end
 end
 ```
@@ -275,12 +283,12 @@ end
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│            .lm.md / .lm / .lumen Source Files                 │
+│         .lm.md / .lumen.md / .lm / .lumen Source Files      │
 └─────────────────────────┬───────────────────────────────────┘
                           │
                           ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Markdown Extraction (.lm.md/.lumen) / Direct Parse (.lm)    │
+│ Markdown Extraction (.lm.md/.lumen.md) / Direct (.lm/.lumen)│
 └─────────────────────────┬───────────────────────────────────┘
                           │
                           ▼

@@ -474,6 +474,8 @@ pub enum Constant {
     BigInt(BigInt),
     Float(f64),
     String(String),
+    /// Raw byte sequence literal (`b"..."`).
+    Bytes(Vec<u8>),
 }
 
 /// Type definition in LIR
@@ -592,6 +594,15 @@ pub struct LirEffectHandlerMeta {
     pub operation: String,
     pub param_count: u8,
     pub handler_ip: usize,
+    /// Base register index in the handler cell where `perform` arguments are
+    /// copied when this handler clause is entered (`param_base .. param_base + param_count`).
+    /// `None` for legacy/hand-assembled modules that do not bind handler parameters.
+    #[serde(default)]
+    pub param_base: Option<u8>,
+    /// 0-based index of this clause within its enclosing `handle ... with ... end`
+    /// expression so the VM can pop all sibling clauses as a group when entered.
+    #[serde(default)]
+    pub group_offset: u8,
 }
 
 /// Complete LIR module
@@ -632,10 +643,12 @@ impl LirModule {
     /// Merge another module's definitions into this module.
     ///
     /// This is used during import resolution to link imported modules into the main module.
-    /// String table entries are deduplicated. Other items (cells, types, etc.) are appended,
-    /// assuming no name conflicts (the resolver should have already checked this).
+    /// String table entries, tool indices, and cell indices are remapped in newly merged cell
+    /// bytecode instructions. Synthetic anonymous cells (`<lambda/...>`, `<compose/...>`) are
+    /// always appended with fresh unique names on collision, and module tables (including
+    /// addons) are deduplicated.
     pub fn merge(&mut self, other: &LirModule) {
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
 
         // Build a map from old string indices in `other` to new indices in `self`
         let mut string_remap: HashMap<usize, usize> = HashMap::new();
@@ -648,24 +661,119 @@ impl LirModule {
             }
         }
 
-        // Merge types (no string remapping needed for simple names)
+        // Merge types
         for ty in &other.types {
             if !self.types.iter().any(|t| t.name == ty.name) {
                 self.types.push(ty.clone());
             }
         }
 
-        // Merge cells (no string remapping needed for simple names)
-        for cell in &other.cells {
-            if !self.cells.iter().any(|c| c.name == cell.name) {
+        // Merge tools and build a map from old tool indices in `other` to new indices in `self`
+        let mut tool_remap: HashMap<usize, usize> = HashMap::new();
+        for (old_idx, tool) in other.tools.iter().enumerate() {
+            if let Some(existing_idx) = self.tools.iter().position(|t| t.alias == tool.alias) {
+                tool_remap.insert(old_idx, existing_idx);
+            } else {
+                tool_remap.insert(old_idx, self.tools.len());
+                self.tools.push(tool.clone());
+            }
+        }
+
+        // Merge cells and build a map from old cell indices in `other` to new indices in `self`.
+        // Synthetic anonymous cells (`<lambda/...>`, `<compose/...>`) are always appended with a
+        // fresh unique name on collision so closures from separate modules never collide.
+        let mut existing_cells: HashSet<String> =
+            self.cells.iter().map(|c| c.name.clone()).collect();
+        let mut cell_remap: HashMap<usize, usize> = HashMap::new();
+        let mut added_cell_indices: Vec<usize> = Vec::new();
+        for (old_idx, cell) in other.cells.iter().enumerate() {
+            let is_synthetic =
+                cell.name.starts_with("<lambda/") || cell.name.starts_with("<compose/");
+            if is_synthetic {
+                let mut cloned = cell.clone();
+                if existing_cells.contains(&cloned.name) {
+                    let prefix = if cloned.name.starts_with("<compose/") {
+                        "<compose/"
+                    } else {
+                        "<lambda/"
+                    };
+                    let mut suffix = self.cells.len();
+                    let mut candidate = format!("{}{}>", prefix, suffix);
+                    while existing_cells.contains(&candidate) {
+                        suffix += 1;
+                        candidate = format!("{}{}>", prefix, suffix);
+                    }
+                    cloned.name = candidate;
+                }
+                let new_idx = self.cells.len();
+                existing_cells.insert(cloned.name.clone());
+                cell_remap.insert(old_idx, new_idx);
+                added_cell_indices.push(new_idx);
+                self.cells.push(cloned);
+            } else if let Some(existing_idx) = self.cells.iter().position(|c| c.name == cell.name) {
+                cell_remap.insert(old_idx, existing_idx);
+            } else {
+                let new_idx = self.cells.len();
+                existing_cells.insert(cell.name.clone());
+                cell_remap.insert(old_idx, new_idx);
+                added_cell_indices.push(new_idx);
                 self.cells.push(cell.clone());
             }
         }
 
-        // Merge tools
-        for tool in &other.tools {
-            if !self.tools.iter().any(|t| t.alias == tool.alias) {
-                self.tools.push(tool.clone());
+        // Remap string, tool, and cell indices in instructions of newly merged cells
+        for cell_idx in added_cell_indices {
+            if let Some(cell) = self.cells.get_mut(cell_idx) {
+                for instr in &mut cell.instructions {
+                    match instr.op {
+                        OpCode::NewRecord | OpCode::IsVariant | OpCode::Schema => {
+                            let old_bx = usize::from(instr.bx());
+                            if let Some(new_bx) = string_remap
+                                .get(&old_bx)
+                                .and_then(|&idx| u16::try_from(idx).ok())
+                            {
+                                *instr = Instruction::abx(instr.op, instr.a, new_bx);
+                            }
+                        }
+                        OpCode::GetField => {
+                            let old_c = usize::from(instr.c);
+                            if let Some(new_c) = string_remap
+                                .get(&old_c)
+                                .and_then(|&idx| u8::try_from(idx).ok())
+                            {
+                                instr.c = new_c;
+                            }
+                        }
+                        OpCode::SetField => {
+                            let old_b = usize::from(instr.b);
+                            if let Some(new_b) = string_remap
+                                .get(&old_b)
+                                .and_then(|&idx| u8::try_from(idx).ok())
+                            {
+                                instr.b = new_b;
+                            }
+                        }
+                        OpCode::ToolCall => {
+                            let old_bx = usize::from(instr.bx());
+                            if let Some(new_bx) = tool_remap
+                                .get(&old_bx)
+                                .and_then(|&idx| u16::try_from(idx).ok())
+                            {
+                                *instr = Instruction::abx(instr.op, instr.a, new_bx);
+                            }
+                        }
+                        OpCode::Closure | OpCode::Spawn => {
+                            let old_bx = usize::from(instr.bx());
+                            if let Some(new_bx) = cell_remap
+                                .get(&old_bx)
+                                .and_then(|&idx| u16::try_from(idx).ok())
+                            {
+                                *instr = Instruction::abx(instr.op, instr.a, new_bx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -687,8 +795,16 @@ impl LirModule {
             }
         }
 
-        // Merge addons
-        self.addons.extend_from_slice(&other.addons);
+        // Merge addons (deduplicated by kind and name)
+        for addon in &other.addons {
+            if !self
+                .addons
+                .iter()
+                .any(|a| a.kind == addon.kind && a.name == addon.name)
+            {
+                self.addons.push(addon.clone());
+            }
+        }
 
         // Merge effects
         for effect in &other.effects {
@@ -714,5 +830,255 @@ impl LirModule {
                 self.handlers.push(handler.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_cell(name: &str, instructions: Vec<Instruction>) -> LirCell {
+        LirCell {
+            name: name.to_string(),
+            params: Vec::new(),
+            returns: None,
+            registers: 8,
+            constants: Vec::new(),
+            instructions,
+            effect_handler_metas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_merge_remaps_string_operands() {
+        let mut main_mod = LirModule::new("main".to_string());
+        main_mod.strings = vec![
+            "MainRec".to_string(),
+            "Shared".to_string(),
+            "other_field".to_string(),
+        ];
+        main_mod.cells.push(make_cell(
+            "main",
+            vec![
+                Instruction::abx(OpCode::NewRecord, 0, 0),
+                Instruction::abc(OpCode::SetField, 0, 2, 1),
+                Instruction::abc(OpCode::GetField, 2, 0, 2),
+            ],
+        ));
+
+        let mut other_mod = LirModule::new("other".to_string());
+        other_mod.strings = vec![
+            "Shared".to_string(),
+            "Point".to_string(),
+            "x".to_string(),
+            "Some".to_string(),
+            "SchemaRec".to_string(),
+        ];
+        other_mod.cells.push(make_cell(
+            "helper",
+            vec![
+                Instruction::abx(OpCode::NewRecord, 0, 1),
+                Instruction::abc(OpCode::SetField, 0, 2, 1),
+                Instruction::abc(OpCode::GetField, 2, 0, 2),
+                Instruction::abx(OpCode::IsVariant, 3, 3),
+                Instruction::abx(OpCode::Schema, 0, 4),
+                Instruction::abx(OpCode::NewRecord, 4, 0),
+            ],
+        ));
+
+        main_mod.merge(&other_mod);
+
+        assert_eq!(
+            main_mod.strings,
+            vec![
+                "MainRec",
+                "Shared",
+                "other_field",
+                "Point",
+                "x",
+                "Some",
+                "SchemaRec",
+            ]
+        );
+
+        // Pre-existing cell instructions remain untouched
+        let main_instrs = &main_mod.cells[0].instructions;
+        assert_eq!(main_instrs[0].bx(), 0);
+        assert_eq!(main_instrs[1].b, 2);
+        assert_eq!(main_instrs[2].c, 2);
+
+        // Merged cell instructions are remapped to the new string table indices
+        let helper_instrs = &main_mod.cells[1].instructions;
+        assert_eq!(helper_instrs[0].op, OpCode::NewRecord);
+        assert_eq!(helper_instrs[0].a, 0);
+        assert_eq!(helper_instrs[0].bx(), 3); // "Point"
+        assert_eq!(helper_instrs[1].op, OpCode::SetField);
+        assert_eq!(helper_instrs[1].a, 0);
+        assert_eq!(helper_instrs[1].b, 4); // "x"
+        assert_eq!(helper_instrs[1].c, 1);
+        assert_eq!(helper_instrs[2].op, OpCode::GetField);
+        assert_eq!(helper_instrs[2].a, 2);
+        assert_eq!(helper_instrs[2].b, 0);
+        assert_eq!(helper_instrs[2].c, 4); // "x"
+        assert_eq!(helper_instrs[3].op, OpCode::IsVariant);
+        assert_eq!(helper_instrs[3].a, 3);
+        assert_eq!(helper_instrs[3].bx(), 5); // "Some"
+        assert_eq!(helper_instrs[4].op, OpCode::Schema);
+        assert_eq!(helper_instrs[4].a, 0);
+        assert_eq!(helper_instrs[4].bx(), 6); // "SchemaRec"
+        assert_eq!(helper_instrs[5].op, OpCode::NewRecord);
+        assert_eq!(helper_instrs[5].a, 4);
+        assert_eq!(helper_instrs[5].bx(), 1); // deduplicated "Shared"
+    }
+
+    #[test]
+    fn test_merge_remaps_colliding_lambdas_and_cell_indices() {
+        let mut main_mod = LirModule::new("main".to_string());
+        main_mod.strings = vec!["LocalRec".to_string()];
+        main_mod.cells = vec![
+            make_cell("main", vec![Instruction::abx(OpCode::Closure, 0, 1)]),
+            make_cell(
+                "<lambda/0>",
+                vec![Instruction::abc(OpCode::Return, 0, 1, 0)],
+            ),
+            make_cell(
+                "<compose/0>",
+                vec![Instruction::abc(OpCode::Return, 0, 1, 0)],
+            ),
+        ];
+
+        let mut other_mod = LirModule::new("other".to_string());
+        other_mod.strings = vec!["ImportedRec".to_string()];
+        other_mod.cells = vec![
+            make_cell(
+                "helper",
+                vec![
+                    Instruction::abx(OpCode::Closure, 0, 1),
+                    Instruction::abx(OpCode::Closure, 1, 2),
+                    Instruction::abx(OpCode::Spawn, 2, 3),
+                ],
+            ),
+            make_cell(
+                "<lambda/0>",
+                vec![
+                    Instruction::abx(OpCode::NewRecord, 0, 0),
+                    Instruction::abx(OpCode::Closure, 1, 2),
+                ],
+            ),
+            make_cell(
+                "<compose/0>",
+                vec![Instruction::abc(OpCode::Return, 0, 1, 0)],
+            ),
+            make_cell("worker", vec![Instruction::abc(OpCode::Return, 0, 1, 0)]),
+        ];
+
+        main_mod.merge(&other_mod);
+
+        assert_eq!(main_mod.cells.len(), 7);
+        let unique_names: HashSet<&str> = main_mod.cells.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(unique_names.len(), main_mod.cells.len());
+
+        // Main module's own closure target is untouched
+        assert_eq!(main_mod.cells[0].instructions[0].bx(), 1);
+        assert_eq!(main_mod.cells[1].name, "<lambda/0>");
+        assert_eq!(main_mod.cells[2].name, "<compose/0>");
+
+        // Merged helper points to the newly appended synthetic cells and worker
+        assert_eq!(main_mod.cells[3].name, "helper");
+        let helper_instrs = &main_mod.cells[3].instructions;
+        assert_eq!(helper_instrs[0].bx(), 4);
+        assert_eq!(helper_instrs[1].bx(), 5);
+        assert_eq!(helper_instrs[2].bx(), 6);
+
+        // Colliding synthetic cells were renamed uniquely and their bodies remapped
+        assert!(main_mod.cells[4].name.starts_with("<lambda/"));
+        assert_ne!(main_mod.cells[4].name, "<lambda/0>");
+        assert_eq!(main_mod.cells[4].instructions[0].bx(), 1); // "ImportedRec"
+        assert_eq!(main_mod.cells[4].instructions[1].bx(), 5); // nested compose closure
+
+        assert!(main_mod.cells[5].name.starts_with("<compose/"));
+        assert_ne!(main_mod.cells[5].name, "<compose/0>");
+        assert_eq!(main_mod.cells[6].name, "worker");
+    }
+
+    #[test]
+    fn test_merge_remaps_tool_calls_and_deduplicates_addons() {
+        let mut main_mod = LirModule::new("main".to_string());
+        main_mod.tools = vec![
+            LirTool {
+                alias: "tool_a".to_string(),
+                tool_id: "a".to_string(),
+                version: "1.0".to_string(),
+                mcp_url: None,
+            },
+            LirTool {
+                alias: "tool_shared".to_string(),
+                tool_id: "shared".to_string(),
+                version: "1.0".to_string(),
+                mcp_url: None,
+            },
+        ];
+        main_mod.addons = vec![
+            LirAddon {
+                kind: "const".to_string(),
+                name: Some("PI".to_string()),
+            },
+            LirAddon {
+                kind: "attr".to_string(),
+                name: None,
+            },
+        ];
+
+        let mut other_mod = LirModule::new("other".to_string());
+        other_mod.tools = vec![
+            LirTool {
+                alias: "tool_shared".to_string(),
+                tool_id: "shared".to_string(),
+                version: "1.0".to_string(),
+                mcp_url: None,
+            },
+            LirTool {
+                alias: "tool_b".to_string(),
+                tool_id: "b".to_string(),
+                version: "1.0".to_string(),
+                mcp_url: None,
+            },
+        ];
+        other_mod.addons = vec![
+            LirAddon {
+                kind: "const".to_string(),
+                name: Some("PI".to_string()),
+            },
+            LirAddon {
+                kind: "attr".to_string(),
+                name: None,
+            },
+            LirAddon {
+                kind: "const".to_string(),
+                name: Some("E".to_string()),
+            },
+        ];
+        other_mod.cells.push(make_cell(
+            "use_tools",
+            vec![
+                Instruction::abx(OpCode::ToolCall, 0, 0),
+                Instruction::abx(OpCode::ToolCall, 1, 1),
+            ],
+        ));
+
+        main_mod.merge(&other_mod);
+
+        let tool_aliases: Vec<&str> = main_mod.tools.iter().map(|t| t.alias.as_str()).collect();
+        assert_eq!(tool_aliases, vec!["tool_a", "tool_shared", "tool_b"]);
+
+        let tool_instrs = &main_mod.cells[0].instructions;
+        assert_eq!(tool_instrs[0].bx(), 1); // deduplicated "tool_shared"
+        assert_eq!(tool_instrs[1].bx(), 2); // newly appended "tool_b"
+
+        assert_eq!(main_mod.addons.len(), 3);
+        assert_eq!(main_mod.addons[0].name.as_deref(), Some("PI"));
+        assert_eq!(main_mod.addons[1].name, None);
+        assert_eq!(main_mod.addons[2].name.as_deref(), Some("E"));
     }
 }

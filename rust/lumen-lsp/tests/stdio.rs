@@ -355,3 +355,429 @@ fn every_feature_survives_non_ascii_markdown_and_code_documents() {
         c.assert_alive();
     }
 }
+
+#[test]
+fn lsp_diagnostics_parity_for_algebraic_effects_and_where_constraints() {
+    let mut c = Client::start();
+
+    let open_and_wait_diags = |c: &mut Client, uri: &str, text: &str| -> Vec<Value> {
+        c.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri, "languageId": "lumen", "version": 1, "text": text } }),
+        );
+        loop {
+            let msg =
+                c.rx.recv_timeout(Duration::from_secs(20))
+                    .expect("publishDiagnostics");
+            if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri {
+                return msg["params"]["diagnostics"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+    };
+
+    // 1. Valid two-operation nested algebraic effects -> zero diagnostics.
+    let valid_two_op = r#"@strict true
+
+effect IO
+  cell read() -> String
+  cell write(msg: String) -> Null
+end
+
+cell main() -> String / {emit}
+  emit "go"
+  let mut log = ""
+  let v = handle
+    handle
+      let s = perform IO.read()
+      perform IO.write(s)
+      s
+    with
+      IO.read() => resume("hello")
+    end
+  with
+    IO.write(msg) =>
+      log = msg
+      resume(null)
+  end
+  return v + ":" + log
+end
+"#;
+    let diags = open_and_wait_diags(&mut c, "file:///effects_valid_two_op.lm", valid_two_op);
+    assert!(
+        diags.is_empty(),
+        "valid two-op nested handler should produce 0 diagnostics, got: {diags:?}"
+    );
+
+    // 2. Failing effect & constraint cases must produce non-empty diagnostics matching CLI/WASM.
+    let error_cases: &[(&str, &str, &str)] = &[
+        (
+            "file:///effects_partial.lm",
+            "@strict true\neffect IO\n  cell read() -> String\n  cell write(msg: String) -> Null\nend\ncell main() -> String / {emit}\n  emit \"go\"\n  return handle\n    let s = perform IO.read()\n    perform IO.write(s)\n    s\n  with\n    IO.read() => resume(\"hello\")\n  end\nend\n",
+            "io",
+        ),
+        (
+            "file:///effects_wrong_abort.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 42\n  end\nend\n",
+            "expected String, got Int",
+        ),
+        (
+            "file:///effects_wrong_resume.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(42)\n  end\nend\n",
+            "expected String, got Int",
+        ),
+        (
+            "file:///effects_arity.lm",
+            "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1)\n  with\n    Math.add(a, b) => resume(a + b)\n  end\nend\n",
+            "arguments",
+        ),
+        (
+            "file:///effects_clause_sig.lm",
+            "effect Math\n  cell add(a: Int, b: Int) -> Int\nend\ncell main() -> Int\n  return handle\n    perform Math.add(1, 2)\n  with\n    Math.add(a: String, b: Int) => resume(b)\n  end\nend\n",
+            "expected Int, got String",
+        ),
+        (
+            "file:///effects_stray_resume.lm",
+            "cell main() -> Int\n  resume(99)\n  return 0\nend\n",
+            "outside of effect handler",
+        ),
+        (
+            "file:///where_method_err.lm",
+            "record User\n  email: String where email.contains(\"@\")\nend\ncell main() -> String\n  return User(email: \"a@b.com\").email\nend\n",
+            "unsupported call target in constraint",
+        ),
+        (
+            "file:///effects_annotated_lambda_resume.lm",
+            "effect Ask\n  cell get() -> String\nend\ncell main() -> String\n  let f = handle\n    let s = perform Ask.get()\n    fn() -> String => s\n  with\n    Ask.get() =>\n      let g = fn() -> String => resume(\"x\")\n      g\n  end\n  return f()\nend\n",
+            "outside of effect handler",
+        ),
+        (
+            "file:///effects_nontail_resume.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => 1 + resume(5)\n  end\nend\n",
+            "non-tail resume(...)",
+        ),
+        (
+            "file:///effects_duplicate_clause.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() => resume(1)\n    Ask.get() => resume(2)\n  end\nend\n",
+            "duplicate handler clause",
+        ),
+        (
+            "file:///effects_when_wrong_abort.lm",
+            "effect Ask\n  cell get() -> Int\nend\ncell main() -> Int\n  return handle\n    perform Ask.get()\n  with\n    Ask.get() =>\n      when\n        true -> \"WRONG\"\n        _ -> resume(5)\n      end\n  end\nend\n",
+            "expected Int, got String",
+        ),
+        (
+            "file:///effects_defer_escape.lm",
+            "@strict true\neffect Log\n  cell write(msg: String) -> Null\nend\ncell main() -> String / {emit}\n  emit \"go\"\n  return handle\n    defer\n      perform Log.write(\"escaped\")\n    end\n    \"ok\"\n  with\n    Log.write(m) => resume(null)\n  end\nend\n",
+            "perform Log.write",
+        ),
+        (
+            "file:///where_local_record_arity.lm",
+            "cell main() -> String\n  record Bad\n    name: String where contains(name)\n  end\n  return Bad(name: \"hi\").name\nend\n",
+            "expects 2 argument(s), got 1",
+        ),
+    ];
+
+    for (uri, src, expected_substr) in error_cases {
+        let diags = open_and_wait_diags(&mut c, uri, src);
+        let joined: String = diags
+            .iter()
+            .filter_map(|d| d["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !diags.is_empty() && joined.contains(expected_substr),
+            "LSP diagnostics for {uri} should contain {expected_substr:?}, got: {diags:?}"
+        );
+    }
+
+    // 3. Markdown non-lumen fence isolation parity (L7): directives & nested lumen fences
+    //    inside ```python / ````markdown / ~~~yaml must produce 0 diagnostics.
+    let md_isolated = r#"# Doc
+
+```python
+@deterministic true
+def f():
+    pass
+```
+
+````markdown
+```lumen
+cell broken() -> Int
+  return "ignored"
+end
+```
+````
+
+~~~yaml
+@strict true
+~~~
+
+```lumen
+cell main() -> String
+  return uuid()
+end
+```
+"#;
+    let md_diags = open_and_wait_diags(&mut c, "file:///md_fence_isolation.lm.md", md_isolated);
+    assert!(
+        md_diags.is_empty(),
+        "non-lumen fences must not leak directives or nested blocks into LSP, got: {md_diags:?}"
+    );
+
+    // 4. `pub const`, `pub effect`, and `pub trait` visibility syntax parity in LSP.
+    let pub_decls = r#"pub const ANSWER: Int = 42
+
+pub effect Logger
+  cell log(msg: String) -> String
+end
+
+pub trait Showable
+  cell show(self) -> String
+end
+
+cell main() -> String
+  let logged = handle
+    perform Logger.log("ok")
+  with
+    Logger.log(m) => resume(m)
+  end
+  return "{ANSWER}:{logged}"
+end
+"#;
+    let pub_diags = open_and_wait_diags(&mut c, "file:///pub_const_effect_trait.lm", pub_decls);
+    assert!(
+        pub_diags.is_empty(),
+        "pub const / pub effect / pub trait should produce 0 LSP diagnostics, got: {pub_diags:?}"
+    );
+
+    // 5. Union typed match (L1) & Bytes literals (L4) parity in LSP.
+    let union_bytes_ok = r#"enum Color
+  Red
+  Blue
+end
+
+cell describe(v: Int | String | Color | Bytes | Null) -> String
+  match v
+    n: Null -> return "null"
+    n: Int -> return "i:{n}"
+    s: String -> return "s:{s}"
+    c: Color -> return "c:{c is Color}"
+    b: Bytes -> return "b:{b[0]}"
+  end
+end
+
+cell main() -> String
+  let raw: Bytes = b"4869"
+  return describe(raw)
+end
+"#;
+    let ub_diags = open_and_wait_diags(&mut c, "file:///union_bytes_ok.lm", union_bytes_ok);
+    assert!(
+        ub_diags.is_empty(),
+        "valid union typed match + bytes literal should produce 0 LSP diagnostics, got: {ub_diags:?}"
+    );
+
+    let disjoint_arm = "cell f(v: Int | String) -> Int\n  match v\n    b: Bool -> return 1\n    _ -> return 0\n  end\nend\n";
+    let disjoint_diags = open_and_wait_diags(&mut c, "file:///union_disjoint_err.lm", disjoint_arm);
+    let disjoint_joined: String = disjoint_diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !disjoint_diags.is_empty() && disjoint_joined.contains("Bool"),
+        "impossible union typed match arm must produce LSP diagnostic, got: {disjoint_diags:?}"
+    );
+
+    // 6. Named-field enum variant payloads (L2) parity in LSP.
+    let named_enum_ok = r#"enum Node
+  Cons(value: Int, next: Node)
+  Nil
+end
+
+cell sum(list: Node) -> Int
+  match list
+    Node.Cons(value: v, next: rest) -> return v + sum(rest)
+    Node.Nil -> return 0
+  end
+end
+
+cell main() -> Int
+  let xs = Cons(value: 10, next: Cons(next: Nil, value: 32))
+  return sum(xs)
+end
+"#;
+    let ne_diags = open_and_wait_diags(&mut c, "file:///named_enum_ok.lm", named_enum_ok);
+    assert!(
+        ne_diags.is_empty(),
+        "valid named-field enum should produce 0 LSP diagnostics, got: {ne_diags:?}"
+    );
+
+    let named_enum_bad = "enum MyRes\n  MyOk(value: Int)\nend\ncell main() -> MyRes\n  return MyOk(value: \"bad\")\nend\n";
+    let ne_bad_diags = open_and_wait_diags(&mut c, "file:///named_enum_bad.lm", named_enum_bad);
+    let ne_bad_joined: String = ne_bad_diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !ne_bad_diags.is_empty() && ne_bad_joined.contains("expected Int, got String"),
+        "named-field enum type mismatch must produce LSP diagnostic, got: {ne_bad_diags:?}"
+    );
+
+    c.assert_alive();
+}
+
+#[test]
+fn lsp_diagnostics_parity_for_lexical_block_scoping() {
+    let mut c = Client::start();
+
+    let open_and_wait_diags = |c: &mut Client, uri: &str, text: &str| -> Vec<Value> {
+        c.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri, "languageId": "lumen", "version": 1, "text": text } }),
+        );
+        loop {
+            let msg =
+                c.rx.recv_timeout(Duration::from_secs(20))
+                    .expect("publishDiagnostics");
+            if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri {
+                return msg["params"]["diagnostics"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+    };
+
+    // 1. Valid shadowed program across if/else/while/for/loop/comprehension/outer let mut -> 0 diagnostics.
+    let valid_block_scoping = r#"cell main() -> String
+  let x = 10
+  if false
+    let x = "untaken"
+    print(x)
+  else if true
+    let x = "taken"
+    print(x)
+  else
+    let x = 3
+    print(x)
+  end
+
+  let mut wsum = 0
+  let mut i = 0
+  while i < 3
+    wsum = wsum + x
+    let x = 99
+    i = i + 1
+  end
+
+  let xs = [1, 2, 3]
+  let mut fsum = 0
+  for xs in xs
+    fsum = fsum + xs
+  end
+
+  let mut lsum = 0
+  let mut k = 0
+  loop
+    if k >= 3
+      break
+    end
+    k = k + 1
+    if k == 2
+      let x = 77
+      continue
+    end
+    lsum = lsum + x
+    let x = 99
+  end
+
+  let mut m = 10
+  if true
+    m = 25
+  end
+  if true
+    let mut m = 99
+    m = 100
+  end
+
+  let mut cx = 100
+  let doubled = [cx * 2 for cx in [1, 2, 3]]
+  cx = cx + 5
+
+  return "{x}|{wsum}|{len(xs)}:{fsum}|{lsum}|{m}|{len(doubled)}:{cx}"
+end
+"#;
+    let valid_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_valid.lm", valid_block_scoping);
+    assert!(
+        valid_diags.is_empty(),
+        "valid lexical block-scoping program should produce 0 LSP diagnostics, got: {valid_diags:?}"
+    );
+
+    // 2. Inner-variable escape after `if` -> diagnostic with E041 and `undefined variable`.
+    let if_escape = r"cell main() -> Int
+  if true
+    let only_inner = 1
+  end
+  return only_inner
+end
+";
+    let escape_diags = open_and_wait_diags(&mut c, "file:///block_scope_if_escape.lm", if_escape);
+    assert!(
+        escape_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E041")
+                && d["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("undefined variable")
+                && d["message"].as_str().unwrap_or("").contains("only_inner")
+        }),
+        "inner-variable escape after if must emit E041 undefined variable diagnostic, got: {escape_diags:?}"
+    );
+
+    // 3. Immutable outer assignment inside `if` -> diagnostic with E049 and `immutable`.
+    let immut_outer = r"cell main() -> Int
+  let x = 10
+  if true
+    x = 20
+  end
+  return x
+end
+";
+    let immut_outer_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_immut_outer.lm", immut_outer);
+    assert!(
+        immut_outer_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E049")
+                && d["message"].as_str().unwrap_or("").contains("immutable")
+        }),
+        "immutable outer assignment inside if must emit E049 immutable diagnostic, got: {immut_outer_diags:?}"
+    );
+
+    // 4. Immutable inner shadow of outer `let mut` -> diagnostic with E049 and `immutable`.
+    let immut_inner = r"cell main() -> Int
+  let mut x = 10
+  if true
+    let x = 99
+    x = 100
+  end
+  return x
+end
+";
+    let immut_inner_diags =
+        open_and_wait_diags(&mut c, "file:///block_scope_immut_inner.lm", immut_inner);
+    assert!(
+        immut_inner_diags.iter().any(|d| {
+            d["code"].as_str() == Some("E049")
+                && d["message"].as_str().unwrap_or("").contains("immutable")
+        }),
+        "immutable inner shadow assignment must emit E049 immutable diagnostic, got: {immut_inner_diags:?}"
+    );
+
+    c.assert_alive();
+}

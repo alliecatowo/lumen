@@ -120,8 +120,8 @@ cell is_sorted(items: list[Int]) -> Bool
 
   let mut i = 0
   while i < n - 1
-    let a = get(items, i)
-    let b = get(items, i + 1)
+    let a = items[i]
+    let b = items[i + 1]
     if a > b
       return false
     end

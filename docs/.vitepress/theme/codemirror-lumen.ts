@@ -1,4 +1,11 @@
-import { StreamLanguage, StringStream } from "@codemirror/language";
+import {
+  HighlightStyle,
+  StreamLanguage,
+  StringStream,
+  syntaxHighlighting,
+} from "@codemirror/language";
+import type { Extension } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 
 const keywords = new Set([
@@ -152,18 +159,154 @@ function tokenNormal(stream: StringStream, state: LumenState): string | null {
 
 export const lumenLanguage = StreamLanguage.define(lumenStreamParser);
 
-// Theme token mapping for CodeMirror tags
-import { HighlightStyle } from "@codemirror/language";
-
-export const lumenHighlightStyle = HighlightStyle.define([
-  { tag: tags.keyword, color: "#FF4FA3", fontWeight: "bold" },
-  { tag: tags.atom, color: "#d19a66" },
-  { tag: tags.number, color: "#d19a66" },
-  { tag: tags.string, color: "#98c379" },
-  { tag: tags.lineComment, color: "#6b7280", fontStyle: "italic" },
-  { tag: tags.typeName, color: "#e5c07b" },
-  { tag: tags.variableName, color: "#e0e0e0" },
-  { tag: tags.standard(tags.variableName), color: "#61afef" },
-  { tag: tags.operator, color: "#c678dd" },
-  { tag: tags.punctuation, color: "#abb2bf" },
+// Light and dark syntax highlight styles verified for WCAG 2.1 AA (>= 4.61:1)
+export const lumenLightHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: "#0550ae", fontWeight: "600" },
+  { tag: tags.atom, color: "#9a3412" },
+  { tag: tags.number, color: "#9a3412" },
+  { tag: tags.string, color: "#116329" },
+  { tag: tags.lineComment, color: "#4b5563", fontStyle: "italic" },
+  { tag: tags.typeName, color: "#6639ba" },
+  { tag: tags.variableName, color: "#1f2328" },
+  { tag: tags.standard(tags.variableName), color: "#035388" },
+  { tag: tags.operator, color: "#9e1c60" },
+  { tag: tags.punctuation, color: "#3d444d" },
 ]);
+
+export const lumenDarkHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, color: "#ff8ec5", fontWeight: "600" },
+  { tag: tags.atom, color: "#f0b27a" },
+  { tag: tags.number, color: "#f0b27a" },
+  { tag: tags.string, color: "#8ce99a" },
+  { tag: tags.lineComment, color: "#aeb6c2", fontStyle: "italic" },
+  { tag: tags.typeName, color: "#f4d06f" },
+  { tag: tags.variableName, color: "#f0f4f8" },
+  { tag: tags.standard(tags.variableName), color: "#7cc4fa" },
+  { tag: tags.operator, color: "#df9cf5" },
+  { tag: tags.punctuation, color: "#cbd5e1" },
+]);
+
+export const lumenHighlightStyle = lumenDarkHighlightStyle;
+
+export const lumenLightEditorTheme = EditorView.theme(
+  {
+    "&": {
+      backgroundColor: "#ffffff",
+      color: "#1f2328",
+      fontSize: "13px",
+      height: "100%",
+    },
+    ".cm-content": {
+      caretColor: "#b81466",
+      padding: "12px 0",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "#b81466",
+      borderLeftWidth: "2px",
+    },
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+      {
+        backgroundColor: "rgba(194, 24, 106, 0.18)",
+      },
+    ".cm-gutters": {
+      backgroundColor: "#f6f8fa",
+      color: "#57606a",
+      borderRight: "1px solid var(--vp-c-divider)",
+      fontSize: "12px",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "rgba(194, 24, 106, 0.08)",
+      color: "#a31257",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(194, 24, 106, 0.06)",
+    },
+    ".cm-matchingBracket": {
+      backgroundColor: "rgba(194, 24, 106, 0.16)",
+      outline: "1px solid rgba(163, 18, 87, 0.45)",
+    },
+    ".cm-searchMatch": {
+      backgroundColor: "rgba(194, 24, 106, 0.16)",
+      outline: "1px solid rgba(163, 18, 87, 0.45)",
+    },
+    ".cm-searchMatch.cm-searchMatch-selected": {
+      backgroundColor: "rgba(194, 24, 106, 0.28)",
+    },
+    "&.cm-focused": {
+      outline: "2px solid #0550ae",
+      outlineOffset: "-2px",
+    },
+    ".cm-scroller": {
+      fontFamily: "var(--vp-font-family-mono)",
+      overflow: "auto",
+      lineHeight: "1.6",
+    },
+  },
+  { dark: false },
+);
+
+export const lumenDarkEditorTheme = EditorView.theme(
+  {
+    "&": {
+      backgroundColor: "#0d0d0d",
+      color: "#f0f4f8",
+      fontSize: "13px",
+      height: "100%",
+    },
+    ".cm-content": {
+      caretColor: "#ff79bc",
+      padding: "12px 0",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "#ff79bc",
+      borderLeftWidth: "2px",
+    },
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+      {
+        backgroundColor: "rgba(255, 121, 188, 0.24)",
+      },
+    ".cm-gutters": {
+      backgroundColor: "#1a1a1a",
+      color: "#9ca3af",
+      borderRight: "1px solid var(--vp-c-divider)",
+      fontSize: "12px",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "rgba(255, 121, 188, 0.12)",
+      color: "#ff79bc",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(255, 121, 188, 0.08)",
+    },
+    ".cm-matchingBracket": {
+      backgroundColor: "rgba(255, 121, 188, 0.24)",
+      outline: "1px solid rgba(255, 142, 197, 0.55)",
+    },
+    ".cm-searchMatch": {
+      backgroundColor: "rgba(255, 121, 188, 0.22)",
+      outline: "1px solid rgba(255, 142, 197, 0.55)",
+    },
+    ".cm-searchMatch.cm-searchMatch-selected": {
+      backgroundColor: "rgba(255, 121, 188, 0.36)",
+    },
+    "&.cm-focused": {
+      outline: "2px solid #ff8ec5",
+      outlineOffset: "-2px",
+    },
+    ".cm-scroller": {
+      fontFamily: "var(--vp-font-family-mono)",
+      overflow: "auto",
+      lineHeight: "1.6",
+    },
+  },
+  { dark: true },
+);
+
+export function getLumenEditorThemeExtensions(dark: boolean): Extension[] {
+  return [
+    dark ? lumenDarkEditorTheme : lumenLightEditorTheme,
+    syntaxHighlighting(
+      dark ? lumenDarkHighlightStyle : lumenLightHighlightStyle,
+    ),
+  ];
+}

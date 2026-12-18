@@ -161,7 +161,7 @@ end
 ```lumen
 record User
   username: String where length(username) >= 3
-  email: String where email.contains("@")
+  email: String where contains(email, "@")
   age: Int where age >= 13
 end
 
@@ -179,7 +179,7 @@ cell validate_username(username: String) -> result[String, ValidationError]
 end
 
 cell validate_email(email: String) -> result[String, ValidationError]
-  if not email.contains("@")
+  if not contains(email, "@")
     return err(InvalidEmail)
   end
   return ok(email)

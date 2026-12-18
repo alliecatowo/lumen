@@ -100,11 +100,7 @@ impl VM {
                 let config = self.process_configs.get(owner);
                 if let Some(source) = config.and_then(|c| c.get("source")).map(|v| v.as_string()) {
                     // Source-based eval: compile and execute
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
-                    let cell_name = format!("__eval_{}", now);
+                    let cell_name = format!("__eval_{}", uuid::Uuid::new_v4().simple());
                     let wrapped_src =
                         format!("cell {}(input) -> Any\n  {}\nend", cell_name, source);
 
@@ -207,9 +203,10 @@ impl VM {
         // Save current execution state
         let saved_frames = std::mem::take(&mut self.frames);
         let saved_registers = std::mem::take(&mut self.registers);
+        let saved_top = std::mem::take(&mut self.register_top);
 
         // Set up a fresh execution context for the target cell
-        self.registers.resize(num_regs.max(16), Value::Null);
+        self.grow_registers(num_regs.max(16));
         for (i, arg) in args.into_iter().enumerate() {
             if i < params.len() {
                 let dst = params[i].register as usize;
@@ -231,6 +228,7 @@ impl VM {
         // Restore execution state
         self.frames = saved_frames;
         self.registers = saved_registers;
+        self.register_top = saved_top;
 
         result
     }

@@ -96,24 +96,24 @@ cell status_equals(s1: Status, s2: Status) -> bool
 end
 
 cell count_by_status(tasks: list[Task], target: Status) -> int
-    let count = 0
-    let i = 0
+    let mut count = 0
+    let mut i = 0
     while i < len(tasks)
         let task = tasks[i]
         if status_equals(task.status, target)
-            let count = count + 1
+            count = count + 1
         end
-        let i = i + 1
+        i = i + 1
     end
     count
 end
 
 cell display_all_tasks(tasks: list[Task])
-    let i = 0
+    let mut i = 0
     while i < len(tasks)
         let task = tasks[i]
         display_task(task)
-        let i = i + 1
+        i = i + 1
     end
 end
 

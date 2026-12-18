@@ -477,16 +477,19 @@ mod tests {
                         EnumVariant {
                             name: "Red".into(),
                             payload: None,
+                            fields: vec![],
                             span: dummy_span(),
                         },
                         EnumVariant {
                             name: "Green".into(),
                             payload: None,
+                            fields: vec![],
                             span: dummy_span(),
                         },
                         EnumVariant {
                             name: "Blue".into(),
                             payload: None,
+                            fields: vec![],
                             span: dummy_span(),
                         },
                     ],
@@ -575,11 +578,13 @@ mod tests {
                         EnumVariant {
                             name: "Circle".into(),
                             payload: Some(TypeExpr::Named("CirclePayload".into(), dummy_span())),
+                            fields: vec![],
                             span: dummy_span(),
                         },
                         EnumVariant {
                             name: "Rect".into(),
                             payload: Some(TypeExpr::Named("RectPayload".into(), dummy_span())),
+                            fields: vec![],
                             span: dummy_span(),
                         },
                     ],

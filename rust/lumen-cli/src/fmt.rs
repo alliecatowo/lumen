@@ -466,7 +466,18 @@ impl Formatter {
         self.push_indent();
         for variant in &enm.variants {
             let mut line = variant.name.clone();
-            if let Some(payload) = &variant.payload {
+            if !variant.fields.is_empty() {
+                line.push('(');
+                for (i, (field_name, field_ty)) in variant.fields.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    line.push_str(field_name);
+                    line.push_str(": ");
+                    line.push_str(&self.fmt_type(field_ty));
+                }
+                line.push(')');
+            } else if let Some(payload) = &variant.payload {
                 line.push('(');
                 line.push_str(&self.fmt_type(payload));
                 line.push(')');
@@ -508,7 +519,13 @@ impl Formatter {
     }
 
     fn fmt_effect(&mut self, effect: &EffectDecl) {
-        self.writeln(&format!("effect {}", effect.name));
+        let mut header = String::new();
+        if effect.is_pub {
+            header.push_str("pub ");
+        }
+        header.push_str("effect ");
+        header.push_str(&effect.name);
+        self.writeln(&header);
         self.push_indent();
         for op in &effect.operations {
             self.fmt_cell(op);
@@ -733,7 +750,12 @@ impl Formatter {
     }
 
     fn fmt_const_decl(&mut self, const_decl: &ConstDeclDef) {
-        let mut line = format!("const {}", const_decl.name);
+        let mut line = String::new();
+        if const_decl.is_pub {
+            line.push_str("pub ");
+        }
+        line.push_str("const ");
+        line.push_str(&const_decl.name);
         if let Some(ty) = &const_decl.type_ann {
             line.push_str(": ");
             line.push_str(&self.fmt_type(ty));
@@ -2075,5 +2097,50 @@ end
         let once = format_lumen_code(input);
         assert_eq!(format_lumen_code(&once), once);
         assert!(once.contains("cell main()"));
+    }
+
+    #[test]
+    fn pub_const_and_pub_effect_formatting() {
+        let pub_const = "pub const ANSWER: Int = 42";
+        assert_eq!(format_lumen_code(pub_const), "pub const ANSWER: Int = 42\n");
+
+        let priv_const = "const LOCAL: Int = 7";
+        assert_eq!(format_lumen_code(priv_const), "const LOCAL: Int = 7\n");
+
+        let pub_effect = "pub effect Ask\n  cell ask() -> Int\nend";
+        let (printed_pub, _) = pretty_print(pub_effect).expect("pub effect should parse");
+        assert!(
+            printed_pub.starts_with("pub effect Ask\n"),
+            "expected `pub effect Ask`, got:\n{printed_pub}"
+        );
+
+        let priv_effect = "effect Secret\n  cell ping() -> Int\nend";
+        let (printed_priv, _) = pretty_print(priv_effect).expect("private effect should parse");
+        assert!(
+            printed_priv.starts_with("effect Secret\n"),
+            "expected `effect Secret`, got:\n{printed_priv}"
+        );
+    }
+
+    #[test]
+    fn test_enum_named_field_variant_formatting() {
+        let input = "enum Node\n    Cons(value: Int, next: Node)\n    Nil\nend";
+        let expected = "enum Node\n  Cons(value: Int, next: Node)\n  Nil\nend\n";
+
+        let (printed, items) = pretty_print(input).expect("enum Node should parse");
+        assert_eq!(items, 1);
+        assert_eq!(printed, expected);
+
+        let output = format_lumen_code(input);
+        assert_eq!(output, expected);
+        assert_eq!(format_lumen_code(&output), expected);
+
+        // Verify unit, positional, and named-field variants all round-trip cleanly together.
+        let mixed =
+            "enum Entry\n    Empty\n    Wrapped(String)\n    Pair(key: String, count: Int)\nend";
+        let mixed_expected =
+            "enum Entry\n  Empty\n  Wrapped(String)\n  Pair(key: String, count: Int)\nend\n";
+        assert_eq!(format_lumen_code(mixed), mixed_expected);
+        assert_eq!(format_lumen_code(mixed_expected), mixed_expected);
     }
 }

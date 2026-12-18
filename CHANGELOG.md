@@ -2,12 +2,36 @@
 
 ## [Unreleased]
 
-### Fixed
+## [0.7.0] - 2026-12-18
+
+### Changed (breaking)
 
 - Local cells (cells declared inside a cell body) are now typechecked, and only code inside the declaring cell can name them.
 - `type T = U where ...` is a parse error instead of silently dropping the constraint.
-- `RegistryClient::with_config` applies the configured timeout and extra CA certificate.
-- Dependency updates: keyring 4, toml 1, lsp-server 0.10.
+- Stricter module semantics: `pub` visibility applies to `const`, `effect` and `trait` items; import cycles are reported deterministically.
+
+### Added
+
+- Named-field enum variant payloads, aliased record constructors, and `impl` methods callable across modules.
+- Playground: fenced examples run in the browser, incomplete fragments are explained, and contrast, keyboard access and
+  inline retry recovery meet WCAG guidance.
+- A deterministic VM/JIT execution suite over the offline examples; `run-ok` examples are executed before they count as passing.
+
+### Fixed
+
+- Diagnostics from a failing imported file point at that file (text, JSON and JUnit output), not the entry file.
+- Compiler: recovered tokens are underlined using character columns; union `match` narrowing; hex `bytes` literals;
+  enum bare-identifier shorthand calls; `when` jump offsets; transitive module imports; LIR merge remapping;
+  lexical block bindings in lowering, register allocation and typechecking.
+- Effects: inline effect arguments resolve and nested handler continuations resume correctly; arity, scope and
+  `where`-constraint checks are sound.
+- VM: reused tail-call frames are resized and preserve aliased arguments; the caller register watermark survives synchronous eval.
+- LSP: formatting ranges are measured in UTF-16 code units.
+- `lumen-wasm`: named-field enum variants are no longer double-wrapped when displayed.
+- `RegistryClient::with_config` applies the configured timeout and extra CA certificate; the registry OIDC callback is safe to
+  load more than once; `wares` tells you to re-run login when the session has expired.
+- Docs and spec syntax match the compiler; the formal grammar is served at the reference route.
+- Dependency updates: keyring 4, toml 1, lsp-server 0.10, rustyline 19, and patched Vite lockfiles.
 
 ## [0.6.3] - 2026-10-04
 

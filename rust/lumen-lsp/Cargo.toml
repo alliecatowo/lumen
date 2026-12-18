@@ -17,8 +17,8 @@ name = "lumen-lsp"
 path = "src/main.rs"
 
 [dependencies]
-lumen-compiler = { path = "../lumen-compiler", version = "0.6.3" }
-lumen-cli = { path = "../lumen-cli", version = "0.6.3" }
+lumen-compiler = { path = "../lumen-compiler", version = "0.7.0" }
+lumen-cli = { path = "../lumen-cli", version = "0.7.0" }
 lsp-server = "0.10"
 lsp-types = "0.97"
 serde = { workspace = true }

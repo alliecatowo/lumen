@@ -928,6 +928,19 @@ fn format_resolve_error(error: &ResolveError, source: &str, filename: &str) -> D
                 suggestions,
             }
         }
+        ResolveError::ModuleNotFound { line, .. }
+        | ResolveError::PrivateImport { line, .. }
+        | ResolveError::ImportedSymbolNotFound { line, .. } => Diagnostic {
+            severity: Severity::Error,
+            code: Some(code),
+            message: error.to_string(),
+            file: Some(filename.to_string()),
+            line: Some(*line),
+            col: None,
+            source_line: get_source_line(source, *line),
+            underline: None,
+            suggestions: vec![],
+        },
         _ => {
             // Fallback for other resolve errors
             Diagnostic {

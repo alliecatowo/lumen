@@ -9,6 +9,29 @@ pub fn compile_source_file(
     path: &Path,
     source: &str,
 ) -> Result<lumen_compiler::compiler::lir::LirModule, lumen_compiler::CompileError> {
+    compile_source_file_located(path, source, false).map_err(|failure| failure.error)
+}
+
+/// A compile error paired with the exact input that produced it.
+#[derive(Debug)]
+pub struct SourceFailure {
+    pub error: lumen_compiler::CompileError,
+    pub source: String,
+    pub filename: String,
+}
+
+impl SourceFailure {
+    pub fn render(&self) -> String {
+        lumen_compiler::format_error(&self.error, &self.source, &self.filename)
+    }
+}
+
+/// Compile while preserving the source of errors in transitive imports.
+pub fn compile_source_file_located(
+    path: &Path,
+    source: &str,
+    allow_unstable: bool,
+) -> Result<lumen_compiler::compiler::lir::LirModule, Box<SourceFailure>> {
     let source_dir = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -30,10 +53,23 @@ pub fn compile_source_file(
     let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
 
     let opts = lumen_compiler::CompileOptions {
+        allow_unstable,
         entry_module,
         ..Default::default()
     };
-    lumen_compiler::compile_with_imports_and_options(source, &resolve_import, &opts)
+    lumen_compiler::compile_with_imports_and_origin(source, &resolve_import, &opts).map_err(
+        |pair| {
+            let (error, origin) = *pair;
+            let (path, source) = origin
+                .and_then(|key| resolver.borrow_mut().cache.remove(&key))
+                .unwrap_or_else(|| (path.to_path_buf(), source.to_owned()));
+            Box::new(SourceFailure {
+                error,
+                filename: path.display().to_string(),
+                source,
+            })
+        },
+    )
 }
 
 /// Find project root by looking for lumen.toml.
@@ -61,7 +97,7 @@ pub struct ModuleResolver {
     /// Search roots for resolving relative imports.
     search_roots: Vec<PathBuf>,
     /// Cache of resolved module paths to source content
-    cache: HashMap<String, String>,
+    cache: HashMap<String, (PathBuf, String)>,
 }
 
 impl ModuleResolver {
@@ -147,7 +183,7 @@ impl ModuleResolver {
     /// Module path format: "utils.math" resolves to a supported Lumen source path.
     pub fn resolve(&mut self, module_path: &str) -> Option<String> {
         // Check cache first
-        if let Some(cached) = self.cache.get(module_path) {
+        if let Some((_, cached)) = self.cache.get(module_path) {
             return Some(cached.clone());
         }
 
@@ -173,7 +209,8 @@ impl ModuleResolver {
             for path in &candidates {
                 if path.exists() {
                     if let Ok(source) = std::fs::read_to_string(path) {
-                        self.cache.insert(module_path.to_string(), source.clone());
+                        self.cache
+                            .insert(module_path.to_string(), (path.clone(), source.clone()));
                         return Some(source);
                     }
                 }

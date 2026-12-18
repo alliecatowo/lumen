@@ -7,7 +7,7 @@ use lumen_cli::{
 
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
 use colors::{bold, cyan, gray, green, red, status_label, yellow};
-use std::cell::RefCell;
+use module_resolver::compile_source_file_located as compile_source_file;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -737,9 +737,8 @@ fn gate_check_sources(files: &[PathBuf]) -> bool {
             }
         };
 
-        let filename = file.display().to_string();
         if let Err(e) = compile_source_file(file, &source, false) {
-            let formatted = lumen_compiler::format_error(&e, &source, &filename);
+            let formatted = e.render();
             eprint!("{}", formatted);
             failures += 1;
         }
@@ -899,51 +898,6 @@ fn is_markdown_source(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = start.to_path_buf();
-    loop {
-        if dir.join("lumen.toml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-}
-
-fn compile_source_file(
-    path: &Path,
-    source: &str,
-    allow_unstable: bool,
-) -> Result<lumen_compiler::compiler::lir::LirModule, lumen_compiler::CompileError> {
-    let source_dir = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let mut resolver = module_resolver::ModuleResolver::new(source_dir.clone());
-
-    if let Some(project_root) = find_project_root(&source_dir) {
-        let src_dir = project_root.join("src");
-        if src_dir.is_dir() && src_dir != source_dir {
-            resolver.add_root(src_dir);
-        }
-        if project_root != source_dir {
-            resolver.add_root(project_root);
-        }
-    }
-
-    let entry_module = resolver.entry_module_name(path);
-    let resolver = RefCell::new(resolver);
-    let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
-
-    let opts = lumen_compiler::CompileOptions {
-        allow_unstable,
-        entry_module,
-        ..Default::default()
-    };
-    lumen_compiler::compile_with_imports_and_options(source, &resolve_import, &opts)
-}
-
 fn cmd_check(file: &PathBuf, output_format: &str, allow_unstable: bool) {
     let format = ci_output::OutputFormat::from_str_name(output_format).unwrap_or_else(|| {
         eprintln!(
@@ -974,7 +928,7 @@ fn cmd_check(file: &PathBuf, output_format: &str, allow_unstable: bool) {
                     );
                 }
                 Err(e) => {
-                    let formatted = lumen_compiler::format_error(&e, &source, &filename);
+                    let formatted = e.render();
                     eprint!("{}", formatted);
                     std::process::exit(EXIT_ERROR);
                 }
@@ -992,7 +946,8 @@ fn cmd_check(file: &PathBuf, output_format: &str, allow_unstable: bool) {
                     diagnostics: vec![],
                 },
                 Err(e) => {
-                    let diag = ci_output::diagnostic_from_compile_error(&e, &source, &filename);
+                    let diag =
+                        ci_output::diagnostic_from_compile_error(&e.error, &e.source, &e.filename);
                     ci_output::FileCheckResult {
                         file: filename.clone(),
                         passed: false,
@@ -1153,9 +1108,8 @@ fn run_watch_check(files: &[PathBuf]) {
             }
         };
 
-        let filename = file.display().to_string();
         if let Err(e) = compile_source_file(file, &source, false) {
-            let formatted = lumen_compiler::format_error(&e, &source, &filename);
+            let formatted = e.render();
             eprint!("{}", formatted);
             errors += 1;
         }
@@ -1218,9 +1172,9 @@ fn cmd_run(
         Ok(m) => m,
         Err(e) => {
             let chain = error_chain::ErrorChain::new("compilation failed")
-                .caused_by(format!("in file '{}'", filename));
+                .caused_by(format!("in file '{}'", e.filename));
             eprintln!("{}", chain.format_with_prefix(&red("✗")));
-            let formatted = lumen_compiler::format_error(&e, &source, &filename);
+            let formatted = e.render();
             eprint!("{}", formatted);
             std::process::exit(EXIT_ERROR);
         }
@@ -1366,9 +1320,9 @@ fn cmd_emit(file: &PathBuf, output: Option<PathBuf>, allow_unstable: bool) {
         Ok(m) => m,
         Err(e) => {
             let chain = error_chain::ErrorChain::new("compilation failed")
-                .caused_by(format!("in file '{}'", filename));
+                .caused_by(format!("in file '{}'", e.filename));
             eprintln!("{}", chain.format_with_prefix(&red("✗")));
-            let formatted = lumen_compiler::format_error(&e, &source, &filename);
+            let formatted = e.render();
             eprint!("{}", formatted);
             std::process::exit(EXIT_ERROR);
         }

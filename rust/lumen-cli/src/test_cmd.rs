@@ -85,24 +85,25 @@ pub fn run_tests(
         };
 
         let filename = file_path.display().to_string();
-        let module = match crate::module_resolver::compile_source_file(file_path, &source) {
-            Ok(m) => m,
-            Err(e) => {
-                let mut error_message = "compilation failed".to_string();
-                if verbose {
-                    let formatted = lumen_compiler::format_error(&e, &source, &filename);
-                    error_message = format!("compilation failed\n{}", formatted);
+        let module =
+            match crate::module_resolver::compile_source_file_located(file_path, &source, false) {
+                Ok(m) => m,
+                Err(e) => {
+                    let mut error_message = "compilation failed".to_string();
+                    if verbose {
+                        let formatted = e.render();
+                        error_message = format!("compilation failed\n{}", formatted);
+                    }
+                    results.push(TestResult {
+                        file: filename,
+                        test_name: "<compile>".to_string(),
+                        passed: false,
+                        error_message: Some(error_message),
+                    });
+                    total_tests += 1;
+                    continue;
                 }
-                results.push(TestResult {
-                    file: filename,
-                    test_name: "<compile>".to_string(),
-                    passed: false,
-                    error_message: Some(error_message),
-                });
-                total_tests += 1;
-                continue;
-            }
-        };
+            };
 
         // Find all test_* cells
         let test_cells: Vec<_> = module

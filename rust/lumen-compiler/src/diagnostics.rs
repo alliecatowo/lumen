@@ -618,16 +618,14 @@ fn format_parse_error(error: &ParseError, source: &str, filename: &str) -> Diagn
         } => {
             let source_line = get_source_line(source, *line);
             let underline = source_line.as_ref().map(|s| {
-                // Try to underline the whole token
-                let col_idx = col.saturating_sub(1);
-                if let Some(token_end) = s[col_idx..]
-                    .chars()
-                    .position(|c| c.is_whitespace() || c == '(' || c == ')' || c == '{' || c == '}')
-                {
-                    make_underline(*col, token_end.max(1))
-                } else {
-                    make_underline(*col, s[col_idx..].len().max(1))
-                }
+                // Lexer columns count characters. Recovery can also point past
+                // the displayed line, so stop the caret at its end.
+                let mut chars = s.chars();
+                let offset = chars.by_ref().take(col.saturating_sub(1)).count();
+                let width = chars
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, '(' | ')' | '{' | '}'))
+                    .count();
+                make_underline(offset + 1, width)
             });
 
             let mut suggestions = vec![];
@@ -1594,6 +1592,28 @@ mod tests {
         assert_eq!(diag.code, Some("E0010".to_string()));
         assert!(diag.message.contains("expecting") || diag.message.contains("found"));
         assert_eq!(diag.line, Some(5));
+    }
+
+    #[test]
+    fn unexpected_token_underline_uses_character_columns() {
+        for (source, col, underline) in [
+            ("éabc next", 2, " ^^^"),
+            ("λ 😀é", 3, "  ^^"),
+            ("hello(", 1, "^^^^^"),
+            ("x", 2, " ^"),
+            ("short", 67, "     ^"),
+            ("", 1, "^"),
+        ] {
+            let error = ParseError::Unexpected {
+                found: "token".to_string(),
+                expected: "identifier".to_string(),
+                line: 1,
+                col,
+            };
+            let diag = format_parse_error(&error, &format!("{source}\n"), "input.lm.md");
+            assert_eq!(diag.col, Some(col));
+            assert_eq!(diag.underline.as_deref(), Some(underline), "{source:?}");
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@
   <img src="https://img.shields.io/github/actions/workflow/status/alliecatowo/lumen/pages.yml?branch=main&label=Docs&style=flat-square" alt="Docs Status" />
   <a href="https://open-vsx.org/extension/alliecatowo/lumen"><img src="https://img.shields.io/open-vsx/v/alliecatowo/lumen?style=flat-square&label=Open%20VSX" alt="Open VSX" /></a>
   <a href="https://crates.io/crates/lumen-cli"><img src="https://img.shields.io/crates/v/lumen-cli?style=flat-square" alt="Crates.io" /></a>
+  <a href="https://www.npmjs.com/package/lumen-wasm"><img src="https://img.shields.io/npm/v/lumen-wasm?style=flat-square&label=npm" alt="npm" /></a>
   <img src="https://img.shields.io/github/license/alliecatowo/lumen?style=flat-square" alt="License" />
   <img src="https://img.shields.io/github/stars/alliecatowo/lumen?style=flat-square" alt="Stars" />
 </p>
@@ -368,6 +369,7 @@ We welcome contributions! Please see:
 
 - [Contributing Guide](https://github.com/alliecatowo/lumen/blob/main/CONTRIBUTING.md)
 - [Code of Conduct](https://github.com/alliecatowo/lumen/blob/main/CODE_OF_CONDUCT.md)
+- [Security Policy](https://github.com/alliecatowo/lumen/blob/main/SECURITY.md): report vulnerabilities privately
 - [Good First Issues](https://github.com/alliecatowo/lumen/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
 ## License

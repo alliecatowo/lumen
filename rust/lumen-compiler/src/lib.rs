@@ -310,11 +310,21 @@ pub fn compile_with_imports_and_options(
     resolve_import: &dyn Fn(&str) -> Option<String>,
     options: &CompileOptions,
 ) -> Result<LirModule, CompileError> {
+    compile_with_imports_and_origin(source, resolve_import, options).map_err(|pair| (*pair).0)
+}
+
+/// On failure, return the logical import name, or None for an entry-file error.
+pub fn compile_with_imports_and_origin(
+    source: &str,
+    resolve_import: &dyn Fn(&str) -> Option<String>,
+    options: &CompileOptions,
+) -> Result<LirModule, Box<(CompileError, Option<String>)>> {
     with_compiler_stack(|| {
         let mut compilation_stack = Vec::new();
         if let Some(root) = options.entry_module.as_deref().filter(|s| !s.is_empty()) {
             compilation_stack.push(root.to_string());
         }
+        let root_depth = compilation_stack.len();
         compile_with_imports_internal(
             source,
             resolve_import,
@@ -323,6 +333,14 @@ pub fn compile_with_imports_and_options(
             true,
         )
         .map(|compiled| compiled.module)
+        .map_err(|error| {
+            let origin = if compilation_stack.len() > root_depth {
+                compilation_stack.pop()
+            } else {
+                None
+            };
+            Box::new((error, origin))
+        })
     })
 }
 
@@ -464,7 +482,7 @@ fn compile_with_imports_internal(
             }
         };
 
-        // Track this module in the compilation stack (always pop, even on Err)
+        // Keep the failing import chain for diagnostics. Pop successes before visiting siblings.
         compilation_stack.push(module_path.clone());
         let compiled_result = compile_with_imports_internal(
             &imported_source,
@@ -473,8 +491,8 @@ fn compile_with_imports_internal(
             options,
             true,
         );
-        compilation_stack.pop();
         let compiled = compiled_result?;
+        compilation_stack.pop();
 
         // Keep the compiled module for later merging
         imported_modules.push(compiled.module);

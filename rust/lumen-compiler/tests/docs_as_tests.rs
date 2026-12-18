@@ -433,6 +433,31 @@ fn docs_run_block_compile_ok_does_not_execute() {
 // ════════════════════════════════════════════════════════════════════
 
 #[test]
+fn docs_run_all_run_ok_without_executor_fails_closed() {
+    let blocks = vec![run_ok_block("cell main() -> Int\n  return 42\nend")];
+    let summary = DocTestRunner::run_all(&blocks);
+    assert_eq!(summary.passed, 0);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.skipped, 0);
+    assert_eq!(summary.results.len(), 1);
+    let res = &summary.results[0];
+    assert!(!res.passed);
+    assert!(res.message.contains("no executor"), "{}", res.message);
+}
+
+#[test]
+fn docs_run_all_with_run_ok_success() {
+    let blocks = vec![run_ok_block("cell main() -> Int\n  return 42\nend")];
+    let summary = DocTestRunner::run_all_with(&blocks, Some(&vm_executor));
+    assert_eq!(summary.passed, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.skipped, 0);
+    assert_eq!(summary.results.len(), 1);
+    let res = &summary.results[0];
+    assert!(res.passed, "{}", res.message);
+}
+
+#[test]
 fn docs_run_all_mixed_results() {
     let blocks = vec![
         DocCodeBlock {

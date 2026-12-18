@@ -268,7 +268,10 @@ def clean_verdict(result):
 
 
 def ours(item):
-    return (item.get("user") or {}).get("login") == "github-actions[bot]"
+    user = item.get("user") or {}
+    return user.get("login") == "github-actions[bot]" or (
+        user.get("login") == "approvabot[bot]" and user.get("id") == 370484930
+    )
 
 
 def review(e, stage=lambda label: None):

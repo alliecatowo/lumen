@@ -84,12 +84,22 @@ jobs:
       needs.report.outputs.head == github.event.workflow_run.head_sha
     runs-on: ubuntu-24.04
     timeout-minutes: 2
+    environment: approvabot-publish
     permissions:
-      pull-requests: write
+      pull-requests: read
       actions: read
       contents: read
     steps:
-      - name: Publish a verified GitHub Actions review
+      - name: Mint a repository-scoped ApprovaBot installation token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.APPROVABOT_CLIENT_ID }}
+          private-key: ${{ secrets.APPROVABOT_PRIVATE_KEY }}
+          owner: alliecatowo
+          repositories: lumen
+          permission-pull-requests: write
+      - name: Publish a verified ApprovaBot review
         id: publish
         shell: python3 -I -B -S {0}
         env:
@@ -99,7 +109,8 @@ jobs:
           BASE_SHA: ${{ needs.report.outputs.base }}
           CLEAN: ${{ needs.report.outputs.clean }}
           REPORT: ${{ needs.report.outputs.report }}
-          PUBLISH_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           import base64
           import hashlib
@@ -149,10 +160,15 @@ jobs:
               return review
 
 
+          def app_author(item):
+              user = item.get("user") or {}
+              return user.get("login") == "approvabot[bot]" and user.get("id") == 370484930
+
+
           def api(path, data=None):
               conn = http.client.HTTPSConnection("api.github.com", timeout=15)
               try:
-                  headers = {"Authorization": "Bearer " + os.environ["PUBLISH_TOKEN"],
+                  headers = {"Authorization": "Bearer " + os.environ["READ_TOKEN" if data is None else "PUBLISH_TOKEN"],
                              "User-Agent": "ApprovaBot", "Accept": "application/vnd.github+json",
                              "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"}
                   conn.request("GET" if data is None else "POST", "/repos/alliecatowo/lumen" + path,
@@ -214,7 +230,7 @@ jobs:
               path = f"/pulls/{pr}"
               reviews = api(path + "/reviews?per_page=100")
               require(isinstance(reviews, list))
-              if any((r["user"] or {}).get("login") == "github-actions[bot]" and r["commit_id"] == head
+              if any((app_author(r) or (r["user"] or {}).get("login") == "github-actions[bot]") and r["commit_id"] == head
                      and (r["body"] or "").startswith(marker) for r in reviews):
                   return None
               approve = (e["CLEAN"] == "true"
@@ -245,7 +261,7 @@ jobs:
                   report.update(body=report["fallback"], comments=[])
                   encoded = base64.b64encode(json.dumps(report).encode()).decode()
                   return publish(dict(e, REPORT=encoded, CLEAN="false"))
-              require(posted["commit_id"] == head and posted["user"]["login"] == "github-actions[bot]")
+              require(posted["commit_id"] == head and app_author(posted))
               require(posted["state"] == ("APPROVED" if approve else "COMMENTED"))
               if approve:
                   require(type(posted["id"]) is int and posted["id"] > 0)
@@ -265,7 +281,7 @@ jobs:
   merge:
     needs: [report, publish]
     if: >-
-      needs.publish.result == 'success' && needs.publish.outputs.approval != '' &&
+      false && needs.publish.result == 'success' && needs.publish.outputs.approval != '' &&
       needs.report.outputs.clean == 'true' && github.ref_protected &&
       github.repository == 'alliecatowo/lumen' && github.repository_id == vars.WIF_REPOSITORY_ID &&
       github.ref == 'refs/heads/main' && github.workflow_sha == github.sha &&

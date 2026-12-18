@@ -60,7 +60,7 @@ class TestPublisher(unittest.TestCase):
             self.assertEqual(path, "/pulls/9/reviews")
             self.assertEqual(data["commit_id"], HEAD)
             self.assertNotIn(HEAD, data["body"])
-            review = dict(data, id=87, user={"login": "github-actions[bot]"}, state=data["event"] + "D")
+            review = dict(data, id=87, user={"login": "approvabot[bot]", "id": 370484930}, state=data["event"] + "D")
             if data["event"] == "COMMENT":
                 review["state"] = "COMMENTED"
             self.reviews.append(review)
@@ -73,6 +73,26 @@ class TestPublisher(unittest.TestCase):
             "/actions/runs/10": RUN,
             "/actions/runs/10/jobs?per_page=100": {"jobs": self.jobs},
         }[path]
+
+    def test_identity_and_token_boundaries(self):
+        author = self.script["app_author"]
+        self.assertTrue(author({"user": {"login": "approvabot[bot]", "id": 370484930}}))
+        for login, uid in (("github-actions[bot]", 370484930), ("approvabot[bot]", 1)):
+            self.assertFalse(author({"user": {"login": login, "id": uid}}))
+        with patch.dict("os.environ", READ_TOKEN="read", PUBLISH_TOKEN="write"), patch("http.client.HTTPSConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.read.return_value = b'{}'
+            for data, token in ((None, "read"), ({"event": "COMMENT"}, "write")):
+                self.transport("/pulls/9/reviews", data)
+                self.assertEqual(conn.return_value.request.call_args.kwargs["headers"]["Authorization"], "Bearer " + token)
+
+    def test_legacy_actions_review_deduplicates(self):
+        self.script["publish"](self.env)
+        self.reviews[0]["user"] = {"login": "github-actions[bot]"}
+        self.script["publish"](self.env)
+        self.assertEqual(len(self.reviews), 1)
 
     def test_create_review_http_200(self):
         with patch.dict("os.environ", PUBLISH_TOKEN="offline"), patch("http.client.HTTPSConnection") as conn:

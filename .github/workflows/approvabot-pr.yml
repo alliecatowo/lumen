@@ -279,6 +279,9 @@ jobs:
                   sys.exit("Publication unconfirmed. Inspect review history before any further action.")
 
   merge:
+    # PR #255 isolates the App publisher pilot from automatic merging.
+    # Keep the literal false guard until an independently reviewed policy
+    # explicitly authorizes merging after App-authored reviews.
     needs: [report, publish]
     if: >-
       false && needs.publish.result == 'success' && needs.publish.outputs.approval != '' &&

@@ -131,11 +131,11 @@ A single file is a module:
 # Math Utilities
 
 ```lumen
-export cell add(a: Int, b: Int) -> Int
+pub cell add(a: Int, b: Int) -> Int
   return a + b
 end
 
-export cell multiply(a: Int, b: Int) -> Int
+pub cell multiply(a: Int, b: Int) -> Int
   return a * b
 end
 ```
@@ -167,7 +167,7 @@ import math: add as plus
 
 ## File Resolution
 
-When importing `import foo: bar`, resolution checks:
+When importing `import foo: bar`, resolution searches the source file's directory, the project `src/` directory, and the project root (when `lumen.toml` is present). In each search root, candidates are checked in order:
 
 1. `foo.lm`
 2. `foo.lumen`
@@ -199,7 +199,7 @@ Handles user authentication and profile management.
 record User
   id: String
   name: String
-  email: String where email.contains("@")
+  email: String where contains(email, "@")
 end
 ```
 

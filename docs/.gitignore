@@ -1,3 +1,5 @@
 node_modules/
 .vitepress/dist/
 public/wasm/
+test-results/
+playwright-report/

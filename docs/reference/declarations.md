@@ -138,6 +138,10 @@ end
 Declare side effects:
 
 ```lumen
+use tool http.get as HttpGet
+bind effect http to HttpGet
+grant HttpGet domain "*.example.com"
+
 cell fetch(url: String) -> String / {http}
   return HttpGet(url: url)
 end
@@ -146,8 +150,12 @@ end
 Multiple effects:
 
 ```lumen
-cell process(url: String) -> String / {http, trace}
-  let data = fetch(url)
+use tool http.get as HttpGet
+bind effect http to HttpGet
+grant HttpGet domain "*.example.com"
+
+cell process(url: String) -> String / {http, emit}
+  let data = HttpGet(url: url)
   emit("processed")
   return data
 end
@@ -211,10 +219,11 @@ extern cell fetch_url(url: String) -> String / {http}
 Encapsulate AI behavior:
 
 ```lumen
+use tool llm.chat as Chat
+bind effect llm to Chat
+grant Chat model "gpt-4o"
+
 agent Assistant
-  use tool llm.chat as Chat
-  grant Chat model "gpt-4o"
-  
   cell respond(message: String) -> String / {llm}
     role system: You are a helpful assistant.
     role user: {message}
@@ -297,7 +306,7 @@ Create type shortcuts:
 ```lumen
 type UserId = String
 type Point = tuple[Float, Float]
-type Handler = fn(Request) -> Response
+type Handler = fn(String) -> Int
 ```
 
 Generic aliases:
@@ -329,13 +338,19 @@ import helpers: format as fmt
 
 ### Module Resolution
 
-For `import foo: bar`:
-1. `foo.lm.md`
-2. `foo.lm`
-3. `foo/mod.lm.md`
-4. `foo/mod.lm`
-5. `foo/main.lm.md`
-6. `foo/main.lm`
+For `import foo: bar`, each search root (the source file's directory, project `src/`, and project root) is checked in order:
+1. `foo.lm`
+2. `foo.lumen`
+3. `foo.lm.md`
+4. `foo.lumen.md`
+5. `foo/mod.lm`
+6. `foo/mod.lumen`
+7. `foo/mod.lm.md`
+8. `foo/mod.lumen.md`
+9. `foo/main.lm`
+10. `foo/main.lumen`
+11. `foo/main.lm.md`
+12. `foo/main.lumen.md`
 
 ## Use Tool
 
@@ -347,10 +362,13 @@ use tool http.get as HttpGet
 use tool postgres.query as DbQuery
 ```
 
-### With Source
+### With Version or MCP Endpoint
+
+Tool paths may include a version suffix (`@version`), or point directly at an MCP endpoint. Provider backends are configured in `lumen.toml`:
 
 ```lumen
-use tool llm.chat as Chat from "openai"
+use tool llm.chat@1.0 as Chat
+use tool mcp "https://mcp.example.com" as RemoteTools
 ```
 
 ## Grants
@@ -376,20 +394,21 @@ grant HttpGet
 ```lumen
 pipeline DataProcessor
   stages:
-    -> extract
-    -> transform
-    -> load
-  
-  cell extract(source: String) -> list[Json]
-    # ...
+    -> DataProcessor.extract
+    -> DataProcessor.transform
+    -> DataProcessor.load
   end
-  
-  cell transform(data: list[Json]) -> list[Record]
-    # ...
+
+  cell extract(source: String) -> list[String]
+    return split(source, ",")
   end
-  
-  cell load(records: list[Record]) -> Int
-    # ...
+
+  cell transform(data: list[String]) -> list[String]
+    return data
+  end
+
+  cell load(records: list[String]) -> Int
+    return length(records)
   end
 end
 ```

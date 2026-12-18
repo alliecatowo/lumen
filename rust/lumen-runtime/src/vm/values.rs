@@ -154,6 +154,7 @@ impl Value {
             Value::Float(f) => *f != 0.0,
             Value::String(StringRef::Owned(s)) => !s.is_empty(),
             Value::String(StringRef::Interned(_)) => true,
+            Value::Bytes(b) => !b.is_empty(),
             Value::List(l) => !l.is_empty(),
             Value::Tuple(t) => !t.is_empty(),
             Value::Set(s) => !s.is_empty(),
@@ -227,19 +228,60 @@ impl Value {
         }
     }
 
-    /// Convert to string, resolving interned strings using the provided table.
-    /// For non-string values, returns the same as `as_string()`.
+    /// Convert to string, resolving interned strings and union tags using the
+    /// provided table. For other values, returns the same as `as_string()`,
+    /// recursively resolving nested strings and union tags inside containers.
     pub fn as_string_resolved(&self, strings: &crate::vm::strings::StringTable) -> String {
         match self {
             Value::String(StringRef::Interned(id)) => {
                 strings.resolve(*id).unwrap_or("").to_string()
             }
+            Value::List(l) => format!(
+                "[{}]",
+                l.iter()
+                    .map(|v| v.as_string_resolved(strings))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Tuple(t) => format!(
+                "({})",
+                t.iter()
+                    .map(|v| v.as_string_resolved(strings))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Set(s) => format!(
+                "set[{}]",
+                s.iter()
+                    .map(|v| v.as_string_resolved(strings))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Map(m) => format!(
+                "{{{}}}",
+                m.iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.as_string_resolved(strings)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Record(r) => {
+                let fields = r
+                    .fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.as_string_resolved(strings)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({})", r.type_name, fields)
+            }
             Value::Union(u) => {
-                let tag_str = strings.resolve(u.tag).unwrap_or("<unknown>");
-                if matches!(*u.payload, Value::Null) {
-                    tag_str.to_string()
-                } else {
-                    format!("{}({})", tag_str, u.payload.as_string_resolved(strings))
+                let resolved_tag = strings.resolve(u.tag);
+                let tag_str = resolved_tag.unwrap_or("<unknown>");
+                match u.payload.as_ref() {
+                    Value::Null => tag_str.to_string(),
+                    Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                        u.payload.as_string_resolved(strings)
+                    }
+                    payload => format!("{}({})", tag_str, payload.as_string_resolved(strings)),
                 }
             }
             _ => self.as_string(),
@@ -493,6 +535,7 @@ impl PartialEq for Value {
             // Cross representation string equality requires StringTable resolution (handled in VM).
             (Value::String(StringRef::Owned(_)), Value::String(StringRef::Interned(_))) => false,
             (Value::String(StringRef::Interned(_)), Value::String(StringRef::Owned(_))) => false,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::List(a), Value::List(b)) => **a == **b,
@@ -546,6 +589,7 @@ pub fn values_equal(a: &Value, b: &Value, strings: &StringTable) -> bool {
             };
             left == right
         }
+        (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::Int(x), Value::Float(y)) => (*x as f64) == *y,
         (Value::Float(x), Value::Int(y)) => *x == (*y as f64),
         (Value::List(x), Value::List(y)) => {
@@ -838,6 +882,10 @@ mod tests {
         // String
         assert!(!Value::String(StringRef::Owned("".into())).is_truthy());
         assert!(Value::String(StringRef::Owned("hello".into())).is_truthy());
+        // Bytes
+        assert!(!Value::Bytes(vec![]).is_truthy());
+        assert!(Value::Bytes(vec![0]).is_truthy());
+        assert!(Value::Bytes(b"hi".to_vec()).is_truthy());
         // List
         assert!(!Value::new_list(vec![]).is_truthy());
         assert!(Value::new_list(vec![Value::Null]).is_truthy());
@@ -1002,5 +1050,155 @@ mod tests {
             (Value::Int(a), Value::Int(b)) => assert_eq!(a, b),
             _ => panic!("clone changed variant"),
         }
+    }
+
+    #[test]
+    fn test_bytes_equality_and_values_equal() {
+        let table = StringTable::new();
+        let empty_a = Value::Bytes(vec![]);
+        let empty_b = Value::Bytes(vec![]);
+        let b1 = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let b2 = Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let b3 = Value::Bytes(vec![0xDE, 0xAD, 0x00, 0x00]);
+        let s = Value::String(StringRef::Owned("hi".into()));
+        let b_hi = Value::Bytes(b"hi".to_vec());
+
+        // PartialEq
+        assert_eq!(empty_a, empty_b);
+        assert_eq!(b1, b2);
+        assert_ne!(b1, b3);
+        assert_ne!(empty_a, b1);
+        assert_ne!(b_hi, s);
+
+        // values_equal direct
+        assert!(values_equal(&empty_a, &empty_b, &table));
+        assert!(values_equal(&b1, &b2, &table));
+        assert!(!values_equal(&b1, &b3, &table));
+        assert!(!values_equal(&b_hi, &s, &table));
+
+        // values_equal nested in List
+        let list_a = Value::new_list(vec![b1]);
+        let list_b = Value::new_list(vec![b2]);
+        let list_c = Value::new_list(vec![b3]);
+        assert!(values_equal(&list_a, &list_b, &table));
+        assert!(!values_equal(&list_a, &list_c, &table));
+    }
+
+    #[test]
+    fn test_union_named_record_payload_formatting_and_equality() {
+        let mut table = StringTable::new();
+        let cons_tag = table.intern("Cons");
+        let nil_tag = table.intern("Nil");
+        let at_tag = table.intern("At");
+        let msg_tag = table.intern("Msg");
+        let hi_id = table.intern("hi");
+
+        let nil = Value::Union(UnionValue {
+            tag: nil_tag,
+            payload: Arc::new(Value::Null),
+        });
+
+        // Build identical Cons variants with fields inserted in opposite orders.
+        let mut fields_a = BTreeMap::new();
+        fields_a.insert("value".to_string(), Value::Int(1));
+        fields_a.insert("next".to_string(), nil.clone());
+        let cons_a = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: fields_a,
+            })),
+        });
+
+        let mut fields_b = BTreeMap::new();
+        fields_b.insert("next".to_string(), nil.clone());
+        fields_b.insert("value".to_string(), Value::Int(1));
+        let cons_b = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: fields_b,
+            })),
+        });
+
+        // Clean formatting: no double-wrapping `Cons(Cons(...))`.
+        assert_eq!(nil.as_string_resolved(&table), "Nil");
+        assert_eq!(
+            cons_a.as_string_resolved(&table),
+            "Cons(next: Nil, value: 1)"
+        );
+        assert_eq!(
+            cons_b.as_string_resolved(&table),
+            "Cons(next: Nil, value: 1)"
+        );
+
+        // Recursive nesting formats cleanly at every level.
+        let mut outer_fields = BTreeMap::new();
+        outer_fields.insert("value".to_string(), Value::Int(2));
+        outer_fields.insert("next".to_string(), cons_a.clone());
+        let cons_outer = Value::Union(UnionValue {
+            tag: cons_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: outer_fields,
+            })),
+        });
+        assert_eq!(
+            cons_outer.as_string_resolved(&table),
+            "Cons(next: Cons(next: Nil, value: 1), value: 2)"
+        );
+
+        // Union wrapping a record with a distinct type_name keeps its outer tag.
+        let mut point_fields = BTreeMap::new();
+        point_fields.insert("x".to_string(), Value::Int(3));
+        point_fields.insert("y".to_string(), Value::Int(4));
+        let at_point = Value::Union(UnionValue {
+            tag: at_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Point".into(),
+                fields: point_fields,
+            })),
+        });
+        assert_eq!(at_point.as_string_resolved(&table), "At(Point(x: 3, y: 4))");
+
+        // Order-independent equality and ordering.
+        assert_eq!(cons_a, cons_b);
+        assert!(values_equal(&cons_a, &cons_b, &table));
+        assert_eq!(cons_a.cmp(&cons_b), Ordering::Equal);
+        assert_ne!(cons_a, cons_outer);
+        assert!(!values_equal(&cons_a, &cons_outer, &table));
+
+        // Cross-representation string equality inside named-field record payloads.
+        let mut msg_a_fields = BTreeMap::new();
+        msg_a_fields.insert("code".to_string(), Value::Int(200));
+        msg_a_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Interned(hi_id)),
+        );
+        let msg_a = Value::Union(UnionValue {
+            tag: msg_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_a_fields,
+            })),
+        });
+
+        let mut msg_b_fields = BTreeMap::new();
+        msg_b_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
+        msg_b_fields.insert("code".to_string(), Value::Int(200));
+        let msg_b = Value::Union(UnionValue {
+            tag: msg_tag,
+            payload: Arc::new(Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_b_fields,
+            })),
+        });
+
+        assert!(values_equal(&msg_a, &msg_b, &table));
+        assert_eq!(msg_a.as_string_resolved(&table), "Msg(code: 200, text: hi)");
+        assert_eq!(msg_b.as_string_resolved(&table), "Msg(code: 200, text: hi)");
     }
 }

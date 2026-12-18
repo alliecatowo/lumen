@@ -16,7 +16,7 @@ wasm-bindgen = "0.2"
 lumen-compiler = { path = "../lumen-compiler" }
 lumen-runtime = { path = "../lumen-runtime", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 # CSPRNG for WASI random_get; the `js` feature uses crypto.getRandomValues in browsers.
 getrandom = { version = "0.2", features = ["js"] }
 

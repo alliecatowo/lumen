@@ -698,6 +698,7 @@ fn lower_constant(
         Constant::Null => builder.ins().iconst(types::I64, 0),
         Constant::String(_) => builder.ins().iconst(types::I64, 0),
         Constant::BigInt(_) => builder.ins().iconst(types::I64, 0),
+        Constant::Bytes(_) => builder.ins().iconst(types::I64, 0),
     };
 
     Ok(val)

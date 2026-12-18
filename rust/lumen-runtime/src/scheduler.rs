@@ -650,18 +650,42 @@ mod tests {
 
     #[test]
     fn spawn_process_status_transitions_to_completed() {
+        use std::sync::mpsc;
+
+        // A single worker lets us gate execution deterministically: occupy it
+        // with a blocker task so the process under test stays queued (Ready),
+        // then step it through Running and Completed with explicit handshakes.
         let mut sched = Scheduler::new(1);
 
-        let pid = sched.spawn_process(0, None, || {
-            // simulate a tiny bit of work
-            std::thread::yield_now();
+        let (blocker_started_tx, blocker_started_rx) = mpsc::channel::<()>();
+        let (release_blocker_tx, release_blocker_rx) = mpsc::channel::<()>();
+        sched.spawn_fn(move || {
+            blocker_started_tx.send(()).unwrap();
+            release_blocker_rx.recv().unwrap();
+        });
+        blocker_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker task should start");
+
+        let (work_started_tx, work_started_rx) = mpsc::channel::<()>();
+        let (release_work_tx, release_work_rx) = mpsc::channel::<()>();
+        let pid = sched.spawn_process(0, None, move || {
+            work_started_tx.send(()).unwrap();
+            release_work_rx.recv().unwrap();
         });
 
         let pcb = sched.get_process(pid).unwrap();
-        // Status should be Ready before execution.
+        // The only worker is busy, so the process cannot have started yet.
         assert_eq!(pcb.status().unwrap(), ProcessStatus::Ready);
 
-        let _ = sched.wait_for_completion(1, Duration::from_secs(5));
+        release_blocker_tx.send(()).unwrap();
+        work_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("process should start once the worker is free");
+        assert_eq!(pcb.status().unwrap(), ProcessStatus::Running);
+
+        release_work_tx.send(()).unwrap();
+        assert_eq!(sched.wait_for_completion(2, Duration::from_secs(5)), 2);
         sched.shutdown();
 
         assert_eq!(pcb.status().unwrap(), ProcessStatus::Completed);

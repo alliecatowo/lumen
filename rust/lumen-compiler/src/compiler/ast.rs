@@ -154,10 +154,19 @@ pub struct EnumDef {
     pub deprecated: Option<String>,
 }
 
+/// A single variant within an `enum` definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumVariant {
+    /// Variant name (e.g. `Cons`, `Nil`, `Ok`).
     pub name: String,
+    /// Positional or tuple-packed payload type, if any.
     pub payload: Option<TypeExpr>,
+    /// Named fields `(field_name, type_expr)` in declaration order for
+    /// named-field variants (e.g. `Cons(value: Int, next: Node)`).
+    /// Empty for unit and positional variants.
+    #[serde(default)]
+    pub fields: Vec<(String, TypeExpr)>,
+    /// Source span of the variant declaration.
     pub span: Span,
 }
 
@@ -217,6 +226,9 @@ pub struct MachineStateDecl {
 pub struct EffectDecl {
     pub name: String,
     pub operations: Vec<CellDef>,
+    /// Whether this effect declaration is marked `pub`.
+    #[serde(default)]
+    pub is_pub: bool,
     pub span: Span,
 }
 
@@ -317,6 +329,9 @@ pub struct ConstDeclDef {
     pub name: String,
     pub type_ann: Option<TypeExpr>,
     pub value: Expr,
+    /// Whether this constant declaration is marked `pub`.
+    #[serde(default)]
+    pub is_pub: bool,
     pub span: Span,
 }
 

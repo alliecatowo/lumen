@@ -741,7 +741,7 @@ impl Parser {
             TokenKind::Trait => Ok(Item::Trait(self.parse_trait_def(is_pub)?)),
             TokenKind::Impl => Ok(Item::Impl(self.parse_impl_def()?)),
             TokenKind::Import => Ok(Item::Import(self.parse_import(is_pub)?)),
-            TokenKind::Const => Ok(Item::ConstDecl(self.parse_const_decl()?)),
+            TokenKind::Const => Ok(Item::ConstDecl(self.parse_const_decl(is_pub)?)),
             TokenKind::Macro => Ok(Item::MacroDecl(self.parse_macro_decl()?)),
             TokenKind::Schema => {
                 let start = self.current().span;
@@ -785,7 +785,7 @@ impl Parser {
             }
             TokenKind::Ident(name) => match name.as_str() {
                 "agent" => Ok(Item::Agent(self.parse_agent_decl()?)),
-                "effect" => Ok(Item::Effect(self.parse_effect_decl()?)),
+                "effect" => Ok(Item::Effect(self.parse_effect_decl(is_pub)?)),
                 "handler" => Ok(Item::Handler(self.parse_handler_decl()?)),
                 "bind" => {
                     if matches!(self.peek_n_kind(1), Some(TokenKind::Ident(s)) if s == "effect") {
@@ -973,6 +973,7 @@ impl Parser {
             }
             let vs = self.current().span;
             let vname = self.expect_ident()?;
+            let mut named_fields: Vec<(String, TypeExpr)> = Vec::new();
             let payload = if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::RParen) {
@@ -992,11 +993,17 @@ impl Parser {
                             .is_some_and(|tok| matches!(tok.kind, TokenKind::Colon));
 
                         if is_named_field {
-                            // Named param: skip name and colon, parse type
-                            self.advance();
-                            self.advance();
+                            // Named param: capture field name, skip colon, parse type
+                            let field_name = match self.expect_ident() {
+                                Ok(n) => n,
+                                Err(_) => format!("{}", self.advance().kind),
+                            };
+                            self.advance(); // consume `:`
                             match self.parse_type() {
-                                Ok(ty) => types.push(ty),
+                                Ok(ty) => {
+                                    named_fields.push((field_name, ty.clone()));
+                                    types.push(ty);
+                                }
                                 Err(_) => {
                                     self.consume_variant_arg_tokens();
                                 }
@@ -1012,6 +1019,9 @@ impl Parser {
 
                         if matches!(self.peek_kind(), TokenKind::Comma) {
                             self.advance();
+                            if matches!(self.peek_kind(), TokenKind::RParen) {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -1035,6 +1045,7 @@ impl Parser {
             variants.push(EnumVariant {
                 name: vname,
                 payload,
+                fields: named_fields,
                 span: vs,
             });
             self.skip_newlines();
@@ -2712,7 +2723,7 @@ impl Parser {
         })
     }
 
-    fn parse_const_decl(&mut self) -> Result<ConstDeclDef, ParseError> {
+    fn parse_const_decl(&mut self, is_pub: bool) -> Result<ConstDeclDef, ParseError> {
         let start = self.expect(&TokenKind::Const)?.span;
         let name = self.expect_ident()?;
         let type_ann = if matches!(self.peek_kind(), TokenKind::Colon) {
@@ -2728,6 +2739,7 @@ impl Parser {
             name,
             type_ann,
             value,
+            is_pub,
             span,
         })
     }
@@ -3044,7 +3056,7 @@ impl Parser {
         })
     }
 
-    fn parse_effect_decl(&mut self) -> Result<EffectDecl, ParseError> {
+    fn parse_effect_decl(&mut self, is_pub: bool) -> Result<EffectDecl, ParseError> {
         let start = self.current().span;
         let kw = self.expect_ident()?;
         if kw != "effect" {
@@ -3101,6 +3113,7 @@ impl Parser {
         Ok(EffectDecl {
             name,
             operations,
+            is_pub,
             span: start.merge(end_span),
         })
     }
@@ -3817,12 +3830,12 @@ impl Parser {
     }
 
     /// Check if the current position looks like the start of an effect handler arm:
-    /// Ident . Ident (
+    /// `<ident> . <ident> ( ... ) =>`
     fn is_effect_handler_start(&self) -> bool {
-        if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+        if !Self::can_be_ident(self.peek_kind()) {
             return false;
         }
-        // Lookahead: Ident . Ident (
+        // Lookahead: <ident> . <ident> ( ... ) =>
         let mut look = self.pos + 1;
         // Skip any newlines
         while matches!(
@@ -3842,10 +3855,11 @@ impl Parser {
         ) {
             look += 1;
         }
-        if !matches!(
-            self.tokens.get(look).map(|t| &t.kind),
-            Some(TokenKind::Ident(_))
-        ) {
+        if !self
+            .tokens
+            .get(look)
+            .is_some_and(|t| Self::can_be_ident(&t.kind))
+        {
             return false;
         }
         look += 1;
@@ -3856,9 +3870,46 @@ impl Parser {
         ) {
             look += 1;
         }
-        matches!(
+        if !matches!(
             self.tokens.get(look).map(|t| &t.kind),
             Some(TokenKind::LParen)
+        ) {
+            return false;
+        }
+        // Require a matching `)` followed by `=>` so method calls like `buf.append(x)`
+        // inside a handler clause body are not misread as the start of another clause.
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(look) {
+            match tok.kind {
+                TokenKind::LParen => {
+                    depth += 1;
+                    look += 1;
+                }
+                TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    look += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {
+                    look += 1;
+                }
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+        while matches!(
+            self.tokens.get(look).map(|t| &t.kind),
+            Some(TokenKind::Newline)
+        ) {
+            look += 1;
+        }
+        matches!(
+            self.tokens.get(look).map(|t| &t.kind),
+            Some(TokenKind::FatArrow)
         )
     }
 
@@ -6004,7 +6055,7 @@ impl Parser {
                     self.advance();
                     self.skip_whitespace_tokens();
                     let val = self.parse_expr(0)?;
-                    let span = val.span();
+                    let span = self.tokens[save].span.merge(val.span());
                     args.push(CallArg::Named(name_clone, val, span));
                 } else {
                     // Property shorthand: Point(x, y) => Point(x: x, y: y)
@@ -6469,6 +6520,53 @@ impl Parser {
     }
 
     // ── Helpers ──
+
+    /// Returns `true` for identifiers and every contextual keyword accepted by
+    /// [`Self::expect_ident`].
+    fn can_be_ident(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Ident(_)
+                | TokenKind::Result
+                | TokenKind::Ok_
+                | TokenKind::Err_
+                | TokenKind::List
+                | TokenKind::Map
+                | TokenKind::Json
+                | TokenKind::Bytes
+                | TokenKind::Bool
+                | TokenKind::Int_
+                | TokenKind::Float_
+                | TokenKind::Set
+                | TokenKind::Tuple
+                | TokenKind::Type
+                | TokenKind::String_
+                | TokenKind::Cell
+                | TokenKind::Record
+                | TokenKind::SelfKw
+                | TokenKind::Schema
+                | TokenKind::Try
+                | TokenKind::When
+                | TokenKind::Step
+                | TokenKind::Comptime
+                | TokenKind::Macro
+                | TokenKind::Extern
+                | TokenKind::Union
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::Loop
+                | TokenKind::Async
+                | TokenKind::With
+                | TokenKind::Perform
+                | TokenKind::Handle
+                | TokenKind::Resume
+                | TokenKind::Tool
+                | TokenKind::Role
+                | TokenKind::Parallel
+                | TokenKind::From
+                | TokenKind::Where
+        )
+    }
 
     fn expect_ident(&mut self) -> Result<String, ParseError> {
         let tok = self.current().clone();

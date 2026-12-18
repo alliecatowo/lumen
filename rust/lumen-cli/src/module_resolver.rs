@@ -25,10 +25,15 @@ pub fn compile_source_file(
         }
     }
 
+    let entry_module = resolver.entry_module_name(path);
     let resolver = RefCell::new(resolver);
     let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
 
-    lumen_compiler::compile_with_imports(source, &resolve_import)
+    let opts = lumen_compiler::CompileOptions {
+        entry_module,
+        ..Default::default()
+    };
+    lumen_compiler::compile_with_imports_and_options(source, &resolve_import, &opts)
 }
 
 /// Find project root by looking for lumen.toml.
@@ -60,6 +65,7 @@ pub struct ModuleResolver {
 }
 
 impl ModuleResolver {
+    /// Create a new module resolver rooted at `base_dir`.
     pub fn new(base_dir: PathBuf) -> Self {
         Self {
             search_roots: vec![base_dir],
@@ -67,9 +73,72 @@ impl ModuleResolver {
         }
     }
 
+    /// Add an additional search root if not already present.
     pub fn add_root(&mut self, root: PathBuf) {
         if !self.search_roots.contains(&root) {
             self.search_roots.push(root);
+        }
+    }
+
+    /// Derive the logical dotted module name for an entry source file relative to
+    /// the best matching search root.
+    ///
+    /// Strips `.lm.md`, `.lumen.md`, `.lm`, and `.lumen` extensions, collapses
+    /// trailing `/mod` or `/main` segments to the parent directory name, and falls
+    /// back to the stripped filename stem when no search root matches `path`.
+    pub fn entry_module_name(&self, path: &Path) -> Option<String> {
+        let mut candidates: Vec<(usize, String, bool)> = Vec::new();
+        let norm_path = normalize_cur_dir(path);
+
+        for root in &self.search_roots {
+            let norm_root = normalize_cur_dir(root);
+            if norm_path.is_absolute() != norm_root.is_absolute() {
+                continue;
+            }
+            let Ok(rel) = norm_path.strip_prefix(&norm_root) else {
+                continue;
+            };
+            if let Some((name, is_bare_mod)) = module_name_from_rel_path(rel) {
+                let rel_len = rel.components().count();
+                candidates.push((rel_len, name, is_bare_mod));
+            }
+        }
+
+        if candidates.is_empty() {
+            if let Ok(canon_path) = std::fs::canonicalize(path) {
+                for root in &self.search_roots {
+                    let Ok(canon_root) = std::fs::canonicalize(root) else {
+                        continue;
+                    };
+                    let Ok(rel) = canon_path.strip_prefix(&canon_root) else {
+                        continue;
+                    };
+                    if let Some((name, is_bare_mod)) = module_name_from_rel_path(rel) {
+                        let rel_len = rel.components().count();
+                        candidates.push((rel_len, name, is_bare_mod));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, name, _)) = candidates
+            .iter()
+            .filter(|(_, _, is_bare_mod)| !*is_bare_mod)
+            .min_by_key(|(rel_len, _, _)| *rel_len)
+        {
+            return Some(name.clone());
+        }
+
+        if let Some((_, name, _)) = candidates.iter().min_by_key(|(rel_len, _, _)| *rel_len) {
+            return Some(name.clone());
+        }
+
+        let file_name = path.file_name()?.to_str()?;
+        let stem = strip_lumen_extension(file_name);
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem.to_string())
         }
     }
 
@@ -112,5 +181,136 @@ impl ModuleResolver {
         }
 
         None
+    }
+}
+
+/// Remove `.` (`CurDir`) components so relative paths like `pkg/sub.lm` and
+/// `./pkg/sub.lm` match uniformly against `.`.
+fn normalize_cur_dir(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+/// Strip Lumen source extensions (`.lm.md`, `.lumen.md`, `.lm`, `.lumen`), falling
+/// back to the standard file stem for unrecognized extensions.
+fn strip_lumen_extension(file_name: &str) -> &str {
+    for ext in [".lm.md", ".lumen.md", ".lm", ".lumen"] {
+        if let Some(stem) = file_name.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+}
+
+/// Convert a root-relative path to `(dotted_module_name, is_bare_mod)`.
+///
+/// Collapses trailing `/mod` or `/main` segments to the parent directory name when
+/// at least one parent segment is present.
+fn module_name_from_rel_path(rel: &Path) -> Option<(String, bool)> {
+    let mut segments: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => {
+                segments.push(s.to_str()?.to_string());
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let last = segments.last_mut()?;
+    let stem = strip_lumen_extension(last).to_string();
+    if stem.is_empty() {
+        return None;
+    }
+    *last = stem;
+
+    let is_bare_mod = segments.len() == 1 && segments[0] == "mod";
+    if segments.len() > 1 && matches!(segments.last().map(String::as_str), Some("mod" | "main")) {
+        segments.pop();
+    }
+
+    if segments.is_empty() {
+        None
+    } else {
+        Some((segments.join("."), is_bare_mod))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_module_name_strips_all_lumen_extensions() {
+        let resolver = ModuleResolver::new(PathBuf::from("/workspace"));
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/workspace/alpha.lm.md")),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/workspace/beta.lumen.md")),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/workspace/gamma.lm")),
+            Some("gamma".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/workspace/delta.lumen")),
+            Some("delta".to_string())
+        );
+    }
+
+    #[test]
+    fn entry_module_name_uses_best_root_and_collapses_mod_and_main() {
+        let mut resolver = ModuleResolver::new(PathBuf::from("/proj"));
+        resolver.add_root(PathBuf::from("/proj/src"));
+
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/proj/src/pkg/sub.lm.md")),
+            Some("pkg.sub".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/proj/src/dirmod/mod.lumen.md")),
+            Some("dirmod".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/proj/src/dirmain/main.lumen")),
+            Some("dirmain".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/proj/src/main.lm")),
+            Some("main".to_string())
+        );
+
+        // When source_dir itself is dirmod, prefer parent root so `dirmod/mod.lm` resolves to `dirmod`
+        let mut dirmod_resolver = ModuleResolver::new(PathBuf::from("/proj/src/dirmod"));
+        dirmod_resolver.add_root(PathBuf::from("/proj/src"));
+        dirmod_resolver.add_root(PathBuf::from("/proj"));
+        assert_eq!(
+            dirmod_resolver.entry_module_name(Path::new("/proj/src/dirmod/mod.lm")),
+            Some("dirmod".to_string())
+        );
+    }
+
+    #[test]
+    fn entry_module_name_falls_back_to_stripped_stem() {
+        let resolver = ModuleResolver::new(PathBuf::from("/proj/src"));
+        assert_eq!(
+            resolver.entry_module_name(Path::new("/other/place/cycle_a.lm.md")),
+            Some("cycle_a".to_string())
+        );
+        assert_eq!(
+            resolver.entry_module_name(Path::new("standalone.lumen")),
+            Some("standalone".to_string())
+        );
     }
 }

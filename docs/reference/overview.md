@@ -12,6 +12,7 @@ This section provides complete documentation for Lumen's syntax, semantics, and 
 | [Statements](./statements) | Control flow, assignments |
 | [Pattern Matching](./patterns) | Match expressions and patterns |
 | [Declarations](./declarations) | Records, enums, cells, etc. |
+| [Grammar (EBNF)](./grammar) | Formal syntax and production rules |
 
 ## Quick Reference
 

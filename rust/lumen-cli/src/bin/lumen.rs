@@ -932,11 +932,13 @@ fn compile_source_file(
         }
     }
 
+    let entry_module = resolver.entry_module_name(path);
     let resolver = RefCell::new(resolver);
     let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
 
     let opts = lumen_compiler::CompileOptions {
         allow_unstable,
+        entry_module,
         ..Default::default()
     };
     lumen_compiler::compile_with_imports_and_options(source, &resolve_import, &opts)

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/alliecatowo/lumen/security/policy
+    about: Please report security issues privately. See SECURITY.md.
+  - name: Documentation
+    url: https://alliecatowo.github.io/lumen/
+    about: Language guide, reference and installation instructions.
+  - name: Try it in the playground
+    url: https://alliecatowo.github.io/lumen/playground
+    about: Reproduce a problem in the browser before filing a bug.

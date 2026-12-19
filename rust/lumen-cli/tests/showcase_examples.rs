@@ -71,12 +71,10 @@ fn run_lumen(args: &[&str], cwd: &Path) -> CliOutput {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let stdout =
-                        String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default())
-                            .into_owned();
-                    let stderr =
-                        String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default())
-                            .into_owned();
+                    let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default())
+                        .into_owned();
+                    let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default())
+                        .into_owned();
                     panic!(
                         "lumen CLI timed out after {}s for args {args:?} in {}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
                         CLI_TIMEOUT.as_secs(),

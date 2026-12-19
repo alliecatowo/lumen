@@ -2,7 +2,8 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      # Digit required so extension tags (vscode-v*) do not match.
+      - 'v[0-9]*'
   # Tags pushed by auto-release.yml with GITHUB_TOKEN do not trigger tag
   # workflows, so auto-release dispatches this workflow on the new tag instead.
   workflow_dispatch:

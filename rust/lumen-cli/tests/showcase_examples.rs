@@ -127,12 +127,10 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 fn normalize_run_stdout(raw_stdout: &str) -> String {
-    let stripped = strip_ansi_csi(raw_stdout);
-    let kept: Vec<&str> = stripped
+    strip_ansi_csi(raw_stdout)
         .lines()
-        .filter(|line| !line.trim_start().starts_with("✓ Finished in "))
-        .collect();
-    kept.join("\n")
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn assert_check_and_run_vm_jit_parity(file: &Path, cwd: &Path, expected_fragments: &[&str]) {

@@ -84,20 +84,10 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Extract deterministic program output (printed lines + return value) from
-/// `lumen run` stdout, stripping ANSI escapes, CRLF, and CLI timing/JIT status lines.
+/// Normalize `lumen run` stdout (ANSI escapes, CRLF). Stdout carries only
+/// program output; CLI status lines go to stderr.
 fn program_output(stdout: &str) -> String {
-    let clean = strip_ansi(stdout).replace("\r\n", "\n");
-    let lines: Vec<&str> = clean
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with("Compiling ")
-                && !trimmed.starts_with("Running ")
-                && !trimmed.contains("Finished in ")
-        })
-        .collect();
-    lines.join("\n").trim().to_string()
+    strip_ansi(stdout).replace("\r\n", "\n").trim().to_string()
 }
 
 fn check_file(file: &Path, cwd: &Path) -> (bool, String, String) {
@@ -305,7 +295,7 @@ end
     assert_check_and_run_parity(
         &file,
         tmp.path(),
-        "s\n15\n\n10|10|9910|7710|9910|1010|110|1510|310|10|10|10|2|10",
+        "s\n15\n10|10|9910|7710|9910|1010|110|1510|310|10|10|10|2|10",
     );
 }
 
@@ -629,7 +619,7 @@ end
     assert_check_and_run_parity(
         &file,
         tmp.path(),
-        "inner_defer:106:555\nouter_defer:10\n\n1010|9910|12:0:100|105|10|101:405:6:10|15:17:10:10|303:606:10:10|62:80:43:10|104:42:10",
+        "inner_defer:106:555\nouter_defer:10\n1010|9910|12:0:100|105|10|101:405:6:10|15:17:10:10|303:606:10:10|62:80:43:10|104:42:10",
     );
 }
 
@@ -840,6 +830,6 @@ end
     assert_check_and_run_parity(
         &file,
         tmp.path(),
-        "step1\n123456\ncalc_step1\n123456\nafter_handle:123456\nnoise:210\ndeferred:42\n\n42|42|143",
+        "step1\n123456\ncalc_step1\n123456\nafter_handle:123456\nnoise:210\ndeferred:42\n42|42|143",
     );
 }

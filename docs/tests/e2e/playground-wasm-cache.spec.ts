@@ -560,5 +560,4 @@ test.describe("Playground WASM versioned caching and reload resilience", () => {
     expect(diagnostics.deprecationWarnings).toEqual([]);
     expect(diagnostics.pageErrors).toEqual([]);
   });
-
 });

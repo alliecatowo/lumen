@@ -38,9 +38,13 @@ const wasmAssetVersion = computeWasmAssetVersion(
   resolve(configDir, "../public/wasm"),
 );
 if (!wasmAssetVersion) {
-  console.warn(
-    "[lumen] docs/public/wasm is missing: WASM asset URLs will be unversioned. Run `npm run build:wasm` first.",
-  );
+  const message =
+    "[lumen] docs/public/wasm is missing: WASM asset URLs would be unversioned. Run `npm run build:wasm` first.";
+  // A deployed site must never ship unversioned assets; local work may.
+  if (process.env.CI && process.argv.includes("build")) {
+    throw new Error(message);
+  }
+  console.warn(message);
 }
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";

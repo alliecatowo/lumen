@@ -88,7 +88,9 @@ jobs:
       - name: Check the VSIX bundles the language server
         shell: bash
         run: |
-          unzip -l lumen-${{ matrix.target }}.vsix | tee vsix-listing.txt
+          # Git Bash on current Windows runners has no unzip; Python is on all of them.
+          py="$(command -v python3 || command -v python)"
+          "$py" -m zipfile -l lumen-${{ matrix.target }}.vsix | tee vsix-listing.txt
           grep -q "extension/server/${{ matrix.binary_name }}" vsix-listing.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

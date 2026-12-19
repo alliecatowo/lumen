@@ -74,6 +74,7 @@ env = { DOCS_BASE = "/" }
 run = [
   "wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm",
   "npm --prefix docs ci",
+  "./scripts/gen-api-docs.sh",
   "cd docs && npx vitepress build .",
 ]
 

@@ -36,6 +36,9 @@ jobs:
       - name: Build lumen-wasm assets for docs
         run: wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm
 
+      - name: Generate the API reference from stdlib/ and packages/
+        run: ./scripts/gen-api-docs.sh
+
       - name: Install dependencies
         run: npm ci
         working-directory: docs

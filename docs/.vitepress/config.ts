@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
@@ -76,6 +76,19 @@ export function guardOutlineAfterUnmount(code: string): string {
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const wasmDir = resolve(configDir, "../public/wasm");
+
+// Sidebar entries for pages written by scripts/gen-api-docs.sh.
+function generatedApiItems(section: "stdlib" | "packages", prefix: string) {
+  const dir = resolve(configDir, "../api", section);
+  if (!existsSync(dir)) {
+    return [];
+  }
+  return readdirSync(dir)
+    .filter((file) => file.endsWith(".md"))
+    .sort()
+    .map((file) => file.slice(0, -3))
+    .map((name) => ({ text: `${prefix}${name}`, link: `/api/${section}/${name}` }));
+}
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.
@@ -163,6 +176,7 @@ export default defineConfig({
       { text: "Tour", link: "/learn/tour" },
       { text: "Language", link: "/reference/overview" },
       { text: "API", link: "/api/builtins" },
+      { text: "Stdlib", link: "/api/stdlib/math" },
       { text: "Examples", link: "/examples/hello-world" },
       { text: "Playground", link: "/playground" },
       { text: "GitHub", link: "https://github.com/alliecatowo/lumen" },
@@ -254,7 +268,12 @@ export default defineConfig({
           text: "Standard Library",
           items: [
             { text: "Builtins", link: "/api/builtins" },
+            ...generatedApiItems("stdlib", "std."),
           ],
+        },
+        {
+          text: "Packages",
+          items: generatedApiItems("packages", "@alliecatowo/"),
         },
       ],
       "/examples/": [

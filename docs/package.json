@@ -21,6 +21,8 @@
     "@codemirror/search": "^6.7.3",
     "@codemirror/state": "^6.5.4",
     "@codemirror/view": "^6.44.3",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@fontsource/space-grotesk": "^5.3.1",
     "@lezer/highlight": "^1.2.5",
     "@vue/server-renderer": "3.5.47",
     "codemirror": "^6.0.2",

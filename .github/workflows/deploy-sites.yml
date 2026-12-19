@@ -23,6 +23,9 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/unpack-site.py'
+      - 'stdlib/**'
+      - 'packages/**'
+      - 'scripts/gen-api-docs.sh'
       - '.github/workflows/deploy-sites.yml'
   workflow_dispatch:
 
@@ -93,6 +96,8 @@ jobs:
             exit 1
           fi
           wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm
+      - name: Generate the API reference from stdlib/ and packages/
+        run: ./scripts/gen-api-docs.sh
       - name: Build docs
         run: npm ci && npm run docs:build
         working-directory: docs

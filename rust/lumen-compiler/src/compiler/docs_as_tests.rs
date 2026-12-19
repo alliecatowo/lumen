@@ -25,6 +25,8 @@ pub enum DocDirective {
     Skip,
     /// This block is not a test (e.g., pseudo-code).
     NoTest,
+    /// The block cannot be tested as written (missing closing fence). Always fails, with the contained diagnostic.
+    Invalid(String),
 }
 
 /// A code block extracted from a documentation file.
@@ -34,7 +36,8 @@ pub struct DocCodeBlock {
     pub source: String,
     /// Language tag (e.g., "lumen", "lm").
     pub language: String,
-    /// Line number in the original document where the code starts.
+    /// Line number in the original document where the code starts. For
+    /// [`DocDirective::Invalid`] blocks, the line of the opening fence.
     pub line_number: usize,
     /// Source file path.
     pub file: String,
@@ -77,50 +80,75 @@ impl DocExtractor {
     /// Extract code blocks from Markdown content.
     ///
     /// Finds fenced code blocks with `lumen` or `lm` language tags and
-    /// parses directives from the info string.
+    /// parses directives from the info string. Every fence, whatever its
+    /// language, is consumed up to its matching closing fence, so fence
+    /// syntax shown inside a longer outer fence is not extracted.
+    ///
+    /// A fence that is never closed, or a `lumen` block that runs into a new
+    /// opening fence, yields a [`DocDirective::Invalid`] block.
     pub fn extract_from_markdown(content: &str, file: &str) -> Vec<DocCodeBlock> {
         let mut blocks = Vec::new();
         let lines: Vec<&str> = content.lines().collect();
         let mut i = 0;
 
         while i < lines.len() {
-            let trimmed = lines[i].trim();
-            if let Some(backtick_count) = count_leading_backticks(trimmed) {
-                if backtick_count >= 3 {
-                    let info_string = trimmed[backtick_count..].trim();
-                    let (lang, directive) = Self::parse_info_string(info_string);
+            let Some(open) = parse_fence(lines[i]) else {
+                i += 1;
+                continue;
+            };
+            let (language, mut directive) = Self::parse_info_string(open.info);
+            let is_lumen = language == "lumen" || language == "lm";
 
-                    if lang == "lumen" || lang == "lm" {
-                        // Collect block body
-                        let code_start_line = i + 2; // 1-based, next line
-                        let mut code_lines = Vec::new();
-                        i += 1;
+            // The first line that either closes this fence or, inside a Lumen
+            // block, opens another one (which Lumen source never contains).
+            let end = (i + 1..lines.len()).find_map(|j| {
+                let fence = parse_fence(lines[j])?;
+                let ends = fence.marker == open.marker
+                    && fence.len >= open.len
+                    && fence.indent <= open.indent + 3
+                    // A fence indented this far is only paired with a similarly
+                    // indented one; on its own it is an indented code block.
+                    && (open.indent < 4 || fence.indent + 3 >= open.indent)
+                    && (fence.info.is_empty() || is_lumen);
+                ends.then_some((j, fence.info.is_empty()))
+            });
 
-                        while i < lines.len() {
-                            let inner_trimmed = lines[i].trim();
-                            if let Some(close_count) = count_leading_backticks(inner_trimmed) {
-                                if close_count >= backtick_count
-                                    && inner_trimmed[close_count..].trim().is_empty()
-                                {
-                                    break;
-                                }
-                            }
-                            code_lines.push(lines[i]);
-                            i += 1;
-                        }
-
-                        let source = code_lines.join("\n");
-                        blocks.push(DocCodeBlock {
-                            source,
-                            language: lang,
-                            line_number: code_start_line,
-                            file: file.to_string(),
-                            directive,
-                        });
-                    }
+            let (source, line_number, next) = match end {
+                Some((close, true)) => (lines[i + 1..close].join("\n"), i + 2, close + 1),
+                Some((reopen, false)) => {
+                    directive = DocDirective::Invalid(format!(
+                        "missing closing fence: another fence opens at line {}",
+                        reopen + 1
+                    ));
+                    (String::new(), i + 1, reopen)
                 }
+                // Probably an indented code block that shows fence syntax.
+                None if !is_lumen && open.indent >= 4 => {
+                    i += 1;
+                    continue;
+                }
+                None => {
+                    directive = DocDirective::Invalid(
+                        "missing closing fence: reached the end of the document".to_string(),
+                    );
+                    (String::new(), i + 1, lines.len())
+                }
+            };
+
+            let invalid = matches!(directive, DocDirective::Invalid(_));
+            // Diagnostics point at the opening fence itself.
+            let line_number = if invalid { i + 1 } else { line_number };
+
+            if is_lumen || invalid {
+                blocks.push(DocCodeBlock {
+                    source,
+                    language,
+                    line_number,
+                    file: file.to_string(),
+                    directive,
+                });
             }
-            i += 1;
+            i = next;
         }
 
         blocks
@@ -179,14 +207,31 @@ impl DocExtractor {
     }
 }
 
-/// Count leading backticks in a string, returning None if no backticks.
-fn count_leading_backticks(s: &str) -> Option<usize> {
-    let count = s.chars().take_while(|&c| c == '`').count();
-    if count > 0 {
-        Some(count)
-    } else {
-        None
+/// A line that can open or close a fenced code block.
+struct Fence<'a> {
+    indent: usize,
+    marker: char,
+    len: usize,
+    info: &'a str,
+}
+
+/// Parse a line as a code fence: three or more backticks or tildes.
+fn parse_fence(line: &str) -> Option<Fence<'_>> {
+    let rest = line.trim_start();
+    let indent = line.len() - rest.len();
+    let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = rest.trim_start_matches(marker);
+    let len = rest.len() - info.len();
+    // A backtick info string cannot contain backticks (that is inline code).
+    if len < 3 || (marker == '`' && info.contains('`')) {
+        return None;
     }
+    Some(Fence {
+        indent,
+        marker,
+        len,
+        info: info.trim(),
+    })
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -213,6 +258,12 @@ impl DocTestRunner {
         let start = Instant::now();
 
         match &block.directive {
+            DocDirective::Invalid(message) => DocTestResult {
+                block: block.clone(),
+                passed: false,
+                message: message.clone(),
+                duration_ms: 0,
+            },
             DocDirective::Skip | DocDirective::NoTest => DocTestResult {
                 block: block.clone(),
                 passed: true,

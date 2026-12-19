@@ -240,5 +240,4 @@ end
 ## Next Steps
 
 - [Processes](./processes) — Process definition
-- [Pipelines](./pipelines) — Pipeline compositionnt documentation
-```
+- [Pipelines](./pipelines) — Pipeline composition

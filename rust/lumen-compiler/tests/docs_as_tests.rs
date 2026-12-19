@@ -235,6 +235,64 @@ fn docs_extract_quad_backtick_fence() {
     assert!(blocks[0].source.contains("cell test"));
 }
 
+#[test]
+fn docs_extract_respects_outer_fences() {
+    for (outer, close) in [("````markdown", "````"), ("~~~", "~~~")] {
+        let md = format!(
+            "{outer}\n```lumen\nnot extracted\n```\n```lumen\n{close}\n\n```lumen\nreal\n```\n"
+        );
+        let blocks = DocExtractor::extract_blocks(&md, "test.md");
+        assert_eq!(blocks.len(), 1, "{outer}: {blocks:?}");
+        assert_eq!(blocks[0].source, "real");
+        assert_eq!(blocks[0].line_number, 9);
+    }
+}
+
+#[test]
+fn docs_extract_keeps_shorter_and_other_marker_fences_as_content() {
+    let md = "````lumen\n```\n~~~\n````\n";
+    let blocks = DocExtractor::extract_blocks(md, "test.md");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].source, "```\n~~~");
+}
+
+#[test]
+fn docs_extract_reports_unterminated_fence_after_real_example() {
+    for unfinished in ["```lumen", "```lumen skip", "````markdown"] {
+        let md = format!("```lumen\nreal\n```\n\n{unfinished}\ncell oops()\n");
+        let blocks = DocExtractor::extract_blocks(&md, "test.md");
+        assert_eq!(blocks.len(), 2, "{unfinished}: {blocks:?}");
+        assert_eq!(blocks[0].source, "real");
+        assert_eq!(blocks[1].line_number, 5);
+        assert!(
+            matches!(&blocks[1].directive, DocDirective::Invalid(m) if m.contains("end of the document"))
+        );
+    }
+}
+
+#[test]
+fn docs_extract_unterminated_block_does_not_swallow_the_next_one() {
+    let md = "```lumen\ncell oops()\n\n```lumen\nreal\n```\n";
+    let blocks = DocExtractor::extract_blocks(md, "test.md");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0].line_number, 1);
+    assert!(
+        matches!(&blocks[0].directive, DocDirective::Invalid(m) if m.contains("line 4")),
+        "{:?}",
+        blocks[0].directive
+    );
+    assert_eq!(blocks[1].source, "real");
+    assert_eq!(blocks[1].directive, DocDirective::CompileOk);
+}
+
+#[test]
+fn docs_extract_ignores_inline_backticks_and_indented_fence_samples() {
+    let md = "```lumen``` blocks are tested.\n\n    ```\n\n```lumen\nreal\n```\n";
+    let blocks = DocExtractor::extract_blocks(md, "test.md");
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].source, "real");
+}
+
 // ════════════════════════════════════════════════════════════════════
 // §3  DocTestRunner — run_block
 // ════════════════════════════════════════════════════════════════════

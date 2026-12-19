@@ -741,7 +741,7 @@ fn extract_word_at_position(text: &str, position: Position) -> Option<String> {
     crate::position::word_at(text, position)
 }
 
-fn is_keyword(word: &str) -> bool {
+pub(crate) fn is_keyword(word: &str) -> bool {
     matches!(
         word,
         "cell"

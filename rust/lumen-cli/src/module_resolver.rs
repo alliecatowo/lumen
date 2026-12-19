@@ -32,6 +32,47 @@ pub fn compile_source_file_located(
     source: &str,
     allow_unstable: bool,
 ) -> Result<lumen_compiler::compiler::lir::LirModule, Box<SourceFailure>> {
+    let (resolver, opts) = import_context(path, allow_unstable);
+    let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
+    lumen_compiler::compile_with_imports_and_origin(source, &resolve_import, &opts)
+        .map_err(|failure| locate(*failure, path, source, &resolver))
+}
+
+/// A debug build of a source file and the files its cells came from.
+pub struct DebugBuild {
+    pub module: lumen_compiler::compiler::lir::LirModule,
+    pub debug: lumen_compiler::compiler::debug_info::DebugInfo,
+    /// Source file of each imported module, by logical import path.
+    pub import_paths: HashMap<String, PathBuf>,
+}
+
+/// Compile a source file for the debugger.
+pub fn compile_source_file_debug(
+    path: &Path,
+    source: &str,
+    allow_unstable: bool,
+) -> Result<DebugBuild, Box<SourceFailure>> {
+    let (resolver, opts) = import_context(path, allow_unstable);
+    let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
+    let (module, debug) = lumen_compiler::compile_with_debug_info(source, &resolve_import, &opts)
+        .map_err(|failure| locate(*failure, path, source, &resolver))?;
+    let import_paths = resolver
+        .into_inner()
+        .cache
+        .into_iter()
+        .map(|(name, (path, _))| (name, path))
+        .collect();
+    Ok(DebugBuild {
+        module,
+        debug,
+        import_paths,
+    })
+}
+
+fn import_context(
+    path: &Path,
+    allow_unstable: bool,
+) -> (RefCell<ModuleResolver>, lumen_compiler::CompileOptions) {
     let source_dir = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -49,27 +90,28 @@ pub fn compile_source_file_located(
     }
 
     let entry_module = resolver.entry_module_name(path);
-    let resolver = RefCell::new(resolver);
-    let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
-
     let opts = lumen_compiler::CompileOptions {
         allow_unstable,
         entry_module,
         ..Default::default()
     };
-    lumen_compiler::compile_with_imports_and_origin(source, &resolve_import, &opts).map_err(
-        |pair| {
-            let (error, origin) = *pair;
-            let (path, source) = origin
-                .and_then(|key| resolver.borrow_mut().cache.remove(&key))
-                .unwrap_or_else(|| (path.to_path_buf(), source.to_owned()));
-            Box::new(SourceFailure {
-                error,
-                filename: path.display().to_string(),
-                source,
-            })
-        },
-    )
+    (RefCell::new(resolver), opts)
+}
+
+fn locate(
+    (error, origin): (lumen_compiler::CompileError, Option<String>),
+    path: &Path,
+    source: &str,
+    resolver: &RefCell<ModuleResolver>,
+) -> Box<SourceFailure> {
+    let (path, source) = origin
+        .and_then(|key| resolver.borrow_mut().cache.remove(&key))
+        .unwrap_or_else(|| (path.to_path_buf(), source.to_owned()));
+    Box::new(SourceFailure {
+        error,
+        filename: path.display().to_string(),
+        source,
+    })
 }
 
 /// Find project root by looking for lumen.toml.

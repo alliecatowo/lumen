@@ -21,6 +21,18 @@ The extension provides the following commands (accessible via Command Palette):
 - **Lumen: Lint File** — Lint the current file for errors
 - **Lumen: Open REPL** — Open an interactive Lumen REPL in the terminal
 
+### Debugging
+Open a `.lm`, `.lumen` or `.lm.md` file, set breakpoints and press **F5**. The extension runs `lumen dap` (the `lumen` CLI must be installed; see `lumen.executablePath`).
+
+- Line breakpoints, pause, continue, step over / into / out, stop on entry
+- Call stack, local variables with expandable records, lists, maps and unions
+- Hover and watch resolve variables, fields and indexes (`order.items[0]`); other expressions are not evaluated
+- Runtime errors stop at the failing statement with its variables
+
+A `launch.json` entry takes `program`, `cell` (default `main`), `stopOnEntry` and `cwd`.
+
+Limits: the program is interpreted (no JIT) and cannot read stdin; a `return f(x)` tail call reuses its caller's frame, so the caller is not on the stack and stepping over it stops inside `f`; `break`/`continue` and `end` lines are stops only where a statement starts.
+
 ### Code Snippets
 The extension includes comprehensive snippets for common Lumen constructs:
 

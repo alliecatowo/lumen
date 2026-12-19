@@ -10,6 +10,7 @@ pub mod lang_ref;
 pub mod markdown;
 
 use compiler::ast::{Directive, ImportDecl, ImportList, Item};
+use compiler::debug_info::DebugInfo;
 use compiler::lir::LirModule;
 use compiler::resolve::SymbolTable;
 use std::collections::{HashMap, HashSet};
@@ -53,6 +54,9 @@ pub struct CompileOptions {
         std::collections::HashMap<String, Vec<(compiler::session::Action, compiler::tokens::Span)>>,
     /// Allow unstable features without errors. Default: `false`.
     pub allow_unstable: bool,
+    /// Record source debug information and skip peephole passes. Only
+    /// [`compile_with_debug_info`] returns the information. Default: `false`.
+    pub debug_info: bool,
     /// Language edition for forward-compatibility. Default: `"2026"`.
     pub edition: String,
     /// Optional logical module name of the entry source (e.g., `"cycle_a"` or `"pkg.main"`).
@@ -70,6 +74,7 @@ impl Default for CompileOptions {
             session_protocols: std::collections::HashMap::new(),
             session_actions: std::collections::HashMap::new(),
             allow_unstable: false,
+            debug_info: false,
             edition: "2026".to_string(),
             entry_module: None,
         }
@@ -251,9 +256,10 @@ fn lower_safe(
     program: &compiler::ast::Program,
     symbols: &SymbolTable,
     source: &str,
-) -> Result<LirModule, CompileError> {
+    debug: bool,
+) -> Result<(LirModule, DebugInfo), CompileError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compiler::lower::lower(program, symbols, source)
+        compiler::lower::lower_with_debug(program, symbols, source, debug)
     }))
     .map_err(|panic_val| {
         let msg = if let Some(s) = panic_val.downcast_ref::<String>() {
@@ -290,6 +296,7 @@ struct ModuleExports {
 /// Output of compiling a single module through the unified import-aware pipeline.
 struct CompiledModule {
     module: LirModule,
+    debug: DebugInfo,
     exports: ModuleExports,
 }
 
@@ -319,6 +326,30 @@ pub fn compile_with_imports_and_origin(
     resolve_import: &dyn Fn(&str) -> Option<String>,
     options: &CompileOptions,
 ) -> Result<LirModule, Box<(CompileError, Option<String>)>> {
+    compile_imports_with_origin(source, resolve_import, options).map(|compiled| compiled.module)
+}
+
+/// A compile error and the logical name of the import it came from.
+pub type OriginError = Box<(CompileError, Option<String>)>;
+
+/// Like [`compile_with_imports_and_origin`], but produces a debug build: the
+/// module plus the source information a debugger needs.
+pub fn compile_with_debug_info(
+    source: &str,
+    resolve_import: &dyn Fn(&str) -> Option<String>,
+    options: &CompileOptions,
+) -> Result<(LirModule, DebugInfo), OriginError> {
+    let mut options = options.clone();
+    options.debug_info = true;
+    compile_imports_with_origin(source, resolve_import, &options)
+        .map(|compiled| (compiled.module, compiled.debug))
+}
+
+fn compile_imports_with_origin(
+    source: &str,
+    resolve_import: &dyn Fn(&str) -> Option<String>,
+    options: &CompileOptions,
+) -> Result<CompiledModule, Box<(CompileError, Option<String>)>> {
     with_compiler_stack(|| {
         let mut compilation_stack = Vec::new();
         if let Some(root) = options.entry_module.as_deref().filter(|s| !s.is_empty()) {
@@ -332,7 +363,6 @@ pub fn compile_with_imports_and_origin(
             options,
             true,
         )
-        .map(|compiled| compiled.module)
         .map_err(|error| {
             let origin = if compilation_stack.len() > root_depth {
                 compilation_stack.pop()
@@ -415,6 +445,7 @@ fn compile_with_imports_internal(
     if full_code.trim().is_empty() {
         return Ok(CompiledModule {
             module: LirModule::new("sha256:empty".to_string()),
+            debug: DebugInfo::default(),
             exports: ModuleExports::default(),
         });
     }
@@ -433,7 +464,7 @@ fn compile_with_imports_internal(
     // 6. Process imports before resolution
     let mut base_symbols = SymbolTable::new();
     let mut import_errors = Vec::new();
-    let mut imported_modules: Vec<LirModule> = Vec::new();
+    let mut imported_modules: Vec<(String, LirModule, DebugInfo)> = Vec::new();
     let mut reexports = ModuleExports::default();
     // (original cell name, local alias) for `import m: name as alias`
     let mut cell_aliases: Vec<(String, String)> = Vec::new();
@@ -495,7 +526,7 @@ fn compile_with_imports_internal(
         compilation_stack.pop();
 
         // Keep the compiled module for later merging
-        imported_modules.push(compiled.module);
+        imported_modules.push((module_path.clone(), compiled.module, compiled.debug));
 
         // Import the requested symbols directly from compiled.exports
         match &import.names {
@@ -795,15 +826,23 @@ fn compile_with_imports_internal(
     let exports = build_module_exports(&program, &symbols, reexports);
 
     // 12. Lower to LIR
-    let mut module = lower_safe(&program, &symbols, source)?;
+    let (mut module, mut debug) = lower_safe(&program, &symbols, source, options.debug_info)?;
 
     // 13. Merge imported modules
-    for imported_module in imported_modules {
-        module.merge(&imported_module);
+    for (path, imported_module, imported_debug) in imported_modules {
+        let renames = module.merge(&imported_module);
+        debug.merge(&imported_debug, &path, &renames);
     }
     add_cell_aliases(&mut module, &cell_aliases);
+    for (original, alias) in &cell_aliases {
+        debug.alias(original, alias);
+    }
 
-    Ok(CompiledModule { module, exports })
+    Ok(CompiledModule {
+        module,
+        debug,
+        exports,
+    })
 }
 
 /// Build `ModuleExports` strictly from a module's own top-level declarations plus
@@ -1949,7 +1988,7 @@ fn compile_raw_with_options_inner(
     }
 
     // 7. Lower to LIR
-    let module = lower_safe(&program, &symbols, source)?;
+    let (module, _) = lower_safe(&program, &symbols, source, false)?;
 
     Ok(module)
 }
@@ -2048,7 +2087,7 @@ fn compile_with_options_inner(
     }
 
     // 10. Lower to LIR
-    let module = lower_safe(&program, &symbols, source)?;
+    let (module, _) = lower_safe(&program, &symbols, source, false)?;
 
     Ok(module)
 }

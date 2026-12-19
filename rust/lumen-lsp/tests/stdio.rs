@@ -19,6 +19,10 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::start_in(Value::Null)
+    }
+
+    fn start_in(root_uri: Value) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_lumen-lsp"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -62,7 +66,7 @@ impl Client {
         };
         let init = c.request(
             "initialize",
-            json!({ "processId": null, "rootUri": null, "capabilities": {} }),
+            json!({ "processId": null, "rootUri": root_uri, "capabilities": {} }),
         );
         assert!(init["result"]["capabilities"].is_object(), "{init}");
         c.notify("initialized", json!({}));
@@ -780,4 +784,71 @@ end
     );
 
     c.assert_alive();
+}
+
+#[test]
+fn references_and_workspace_symbols_span_the_workspace() {
+    let root = std::env::temp_dir().join(format!("lumen-lsp-refs-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let math = "cell double(n: Int) -> Int\n  return n * 2\nend\n";
+    let user = "import math: double\n\ncell main() -> Int\n  return double(2)\nend\n";
+    let unrelated = "cell double() -> Int\n  return 2\nend\n";
+    for (name, text) in [
+        ("math.lm", math),
+        ("user.lm", user),
+        ("other.lm", unrelated),
+    ] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let root_uri = format!("file://{}", root.to_str().unwrap());
+    let uri = |name: &str| format!("{root_uri}/{name}");
+
+    let mut c = Client::start_in(json!(root_uri));
+    // Only the importing file is open; the definition is read from disk.
+    c.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": { "uri": uri("user.lm"), "languageId": "lumen", "version": 1, "text": user } }),
+    );
+    let reply = c.request(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": uri("user.lm") },
+            "position": { "line": 3, "character": 10 },
+            "context": { "includeDeclaration": true },
+        }),
+    );
+    let mut found: Vec<(String, u64, u64)> = reply["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|l| {
+            (
+                l["uri"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .into(),
+                l["range"]["start"]["line"].as_u64().unwrap(),
+                l["range"]["start"]["character"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    let expected: Vec<(String, u64, u64)> = vec![
+        ("math.lm".into(), 0, 5),
+        ("user.lm".into(), 0, 13),
+        ("user.lm".into(), 3, 9),
+    ];
+    assert_eq!(found, expected);
+
+    let reply = c.request("workspace/symbol", json!({ "query": "dbl" }));
+    let symbols = reply["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(symbols.len(), 2, "{reply}");
+    assert!(symbols.iter().all(|s| s["name"] == "double"), "{reply}");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -14,7 +14,7 @@ This roadmap reflects implementation status as of February 2026. **Current statu
 - **Types:** Int, Float, String, Bool, Bytes, Json, Null; List, Map, Set, Tuple (Rc copy-on-write); records with where-clause constraints; enums with payloads; pattern matching with exhaustiveness; union types, `T?`, `result[T, E]`.
 - **Control flow:** if/else, for, while, loop, match; break/continue with labels; try expressions.
 - **Features:** String interpolation; ranges `1..5`, `1..=5`; pipe `|>`; compose `~>`; closures; import system.
-- **Testing:** 30 examples; 2,900+ tests across compiler, VM, runtime, CLI.
+- **Testing:** tests across compiler, VM, runtime and CLI, plus type-checked examples.
 
 ### Phase 2: Advanced Features [Complete]
 

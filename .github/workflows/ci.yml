@@ -15,10 +15,16 @@
 #   6. lang-ref    — Verifies `lumen lang-ref` generates without errors.
 #   7. diag-latency-gate — LSP diagnostic latency benchmark must stay under
 #                    the p95 threshold (currently 8ms, 120 iterations).
-#   8. playground-e2e — Builds the lumen-wasm docs assets and the VitePress site,
+#   8. libraries   — Type-checks and tests stdlib/std and packages/* with the
+#                    release build (scripts/check-libraries.sh).
+#   9. playground-e2e — Builds the lumen-wasm docs assets and the VitePress site,
 #                    then runs the Playwright tests in docs/tests/e2e against it
 #                    in Chromium and WebKit (desktop and phone projects).
 #                    Uploads traces and the HTML report on failure.
+#
+#  10. semver      — Versions are valid SemVer, agree across manifests and never
+#                    go backwards; a version bump must also be large enough for
+#                    the library API changes since the last release tag.
 #
 # Cost control: every job sets timeout-minutes. Pull requests that only touch
 # docs/** or top-level *.md files (SPEC.md excepted: the compiler tests read it)
@@ -161,6 +167,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: mise run examples
 
+  libraries:
+    name: Libraries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: mise run libraries
+
   lang-ref:
     name: Language Reference
     needs: changes
@@ -299,3 +316,20 @@ jobs:
             docs/playwright-report/
           if-no-files-found: ignore
           retention-days: 14
+
+  semver:
+    name: Semantic Versioning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # release tags are the baseline
+          persist-credentials: false
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          install_args: rust python
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-semver-checks
+      - run: mise run semver

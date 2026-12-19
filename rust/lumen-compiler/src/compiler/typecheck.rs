@@ -179,7 +179,8 @@ fn builtin_return_type(name: &str, arg_types: &[Type]) -> Option<Type> {
         "type_of" | "type_name" => Some(Type::String),
         "assert" | "assert_eq" | "assert_ne" | "assert_contains" => Some(Type::Null),
         "error" => Some(Type::Null),
-        "hash" => Some(Type::Int),
+        // The VM returns a "sha256:<hex>" string.
+        "hash" | "sha256" => Some(Type::String),
         "not" => Some(Type::Bool),
         "parse_json" => Some(Type::Json),
         "to_json" => Some(Type::String),

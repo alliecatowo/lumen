@@ -1,6 +1,7 @@
 //! AST → LIR lowering. Converts typed AST to LIR instructions.
 
 use crate::compiler::ast::*;
+use crate::compiler::debug_info::{CellDebug, DebugInfo, StmtMark};
 use crate::compiler::lir::*;
 use crate::compiler::regalloc::RegAlloc;
 use crate::compiler::resolve::SymbolTable;
@@ -1170,6 +1171,17 @@ fn lift_local_defs(body: &[Stmt], module: &mut LirModule, lowerer: &mut Lowerer)
 
 /// Lower an entire program to a LIR module.
 pub fn lower(program: &Program, symbols: &SymbolTable, source: &str) -> LirModule {
+    lower_with_debug(program, symbols, source, false).0
+}
+
+/// Lower a program, optionally recording source debug information. A debug
+/// build skips the peephole passes.
+pub fn lower_with_debug(
+    program: &Program,
+    symbols: &SymbolTable,
+    source: &str,
+    debug: bool,
+) -> (LirModule, DebugInfo) {
     let doc_hash = format!(
         "sha256:{}",
         Sha256::digest(source.as_bytes())
@@ -1183,6 +1195,7 @@ pub fn lower(program: &Program, symbols: &SymbolTable, source: &str) -> LirModul
         collect_effect_tool_bindings(program),
         collect_effect_handler_cells(program),
     );
+    lowerer.debug = debug;
     for item in &program.items {
         if let Item::Cell(c) = item {
             lowerer.cell_params.insert(
@@ -1515,7 +1528,7 @@ pub fn lower(program: &Program, symbols: &SymbolTable, source: &str) -> LirModul
 
     // Collect string table
     module.strings = lowerer.strings;
-    module
+    (module, lowerer.debug_info)
 }
 
 /// Result of compile-time constant evaluation for `comptime` expressions.
@@ -1772,6 +1785,13 @@ struct Lowerer<'a> {
     strings: Vec<String>,
     loop_stack: Vec<LoopContext>,
     lambda_cells: Vec<LirCell>,
+    /// Numbers `<lambda/N>` and `<compose/N>` cells uniquely.
+    lambda_counter: usize,
+    /// Whether to record source debug information.
+    debug: bool,
+    debug_info: DebugInfo,
+    /// Statement marks of the cell currently being lowered.
+    marks: Vec<StmtMark>,
     /// Defer blocks registered so far in the current function scope, each with the
     /// register of its "has been registered at runtime" flag and the lexical
     /// variable-to-register bindings captured at the `defer` site. Blocks are emitted
@@ -1817,6 +1837,10 @@ impl<'a> Lowerer<'a> {
             strings: Vec::new(),
             loop_stack: Vec::new(),
             lambda_cells: Vec::new(),
+            lambda_counter: 0,
+            debug: false,
+            debug_info: DebugInfo::default(),
+            marks: Vec::new(),
             defer_stack: Vec::new(),
             defer_flags: Vec::new(),
             pending_loop_result: None,
@@ -2305,6 +2329,45 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn next_lambda_number(&mut self) -> usize {
+        self.lambda_counter += 1;
+        self.lambda_counter - 1
+    }
+
+    /// Record that a statement on `line` starts at instruction `pc`.
+    fn mark(&mut self, pc: usize, line: usize, ra: &RegAlloc) {
+        if self.debug {
+            self.marks.push(StmtMark {
+                pc,
+                line,
+                vars: ra.named_bindings(),
+            });
+        }
+    }
+
+    /// Store the current cell's marks under `name`. `prologue` is the number of
+    /// instructions inserted before the body after the marks were taken.
+    fn finish_marks(&mut self, name: &str, prologue: usize) {
+        if !self.debug {
+            return;
+        }
+        let mut marks = std::mem::take(&mut self.marks);
+        for mark in &mut marks {
+            mark.pc += prologue;
+        }
+        // Stable sort: where statements share a start, the innermost (pushed
+        // last) wins.
+        marks.sort_by_key(|m| m.pc);
+        marks.reverse();
+        marks.dedup_by_key(|m| m.pc);
+        marks.reverse();
+        self.debug_info.cells.push(CellDebug {
+            name: name.to_string(),
+            module: None,
+            stmts: marks,
+        });
+    }
+
     fn lower_cell(&mut self, cell: &CellDef) -> LirCell {
         self.intern_string(&cell.name);
         let mut ra = RegAlloc::new(&cell.name);
@@ -2318,6 +2381,7 @@ impl<'a> Lowerer<'a> {
         let saved_metas = std::mem::take(&mut self.effect_handler_metas);
         let saved_handle_depth = std::mem::take(&mut self.handle_depth);
         let saved_active_handle_scopes = std::mem::take(&mut self.active_handle_scopes);
+        let saved_marks = std::mem::take(&mut self.marks);
 
         // Allocate param registers
         let params: Vec<LirParam> = cell
@@ -2339,6 +2403,7 @@ impl<'a> Lowerer<'a> {
         let body_len = cell.body.len();
         for (idx, stmt) in cell.body.iter().enumerate() {
             let is_last = idx == body_len - 1;
+            self.mark(instructions.len(), stmt.span().line, &ra);
             // Implicit return: if last statement is an expression and cell has a return type
             if is_last && has_return_type {
                 if let Stmt::Expr(es) = stmt {
@@ -2411,7 +2476,10 @@ impl<'a> Lowerer<'a> {
 
         // Zero the defer flags on entry so returns on paths that never reached a
         // `defer` statement skip it.
+        let body_start = instructions.len();
         Self::prepend_defer_flag_init(&self.defer_flags, &mut instructions);
+        self.finish_marks(&cell.name, instructions.len() - body_start);
+        self.marks = saved_marks;
         // Restore defer stack and collect effect handler metas
         self.defer_stack = saved_defers;
         self.defer_flags = saved_defer_flags;
@@ -2419,12 +2487,15 @@ impl<'a> Lowerer<'a> {
         self.handle_depth = saved_handle_depth;
         self.active_handle_scopes = saved_active_handle_scopes;
 
-        // Peephole optimizations
-        hoist_loop_invariants(&mut instructions);
-        eliminate_redundant_moves(&mut instructions);
-        optimize_move_own(&mut instructions);
-        eliminate_redundant_bool_eq(&mut instructions);
-        strip_nops(&mut instructions);
+        // Peephole optimizations (they reorder and drop instructions and move
+        // values out of variables, so debug builds skip them).
+        if !self.debug {
+            hoist_loop_invariants(&mut instructions);
+            eliminate_redundant_moves(&mut instructions);
+            optimize_move_own(&mut instructions);
+            eliminate_redundant_bool_eq(&mut instructions);
+            strip_nops(&mut instructions);
+        }
 
         LirCell {
             name: cell.name.clone(),
@@ -2444,6 +2515,7 @@ impl<'a> Lowerer<'a> {
         consts: &mut Vec<Constant>,
         instrs: &mut Vec<Instruction>,
     ) {
+        self.mark(instrs.len(), stmt.span().line, ra);
         match stmt {
             Stmt::Let(ls) => {
                 let val_reg = self.lower_expr(&ls.value, ra, consts, instrs);
@@ -3056,6 +3128,7 @@ impl<'a> Lowerer<'a> {
         }
         let last_idx = body.len() - 1;
         for (i, stmt) in body.iter().enumerate() {
+            self.mark(instrs.len(), stmt.span().line, ra);
             if i == last_idx {
                 // Last statement: try to capture its value
                 match stmt {
@@ -3167,6 +3240,7 @@ impl<'a> Lowerer<'a> {
         // the last statement's expression value is appended to result.
         let body_len = fs.body.len();
         for (bidx, s) in fs.body.iter().enumerate() {
+            self.mark(instrs.len(), s.span().line, ra);
             if bidx == body_len - 1 {
                 if let Stmt::Expr(es) = s {
                     let val = self.lower_expr(&es.expr, ra, consts, instrs);
@@ -4423,7 +4497,10 @@ impl<'a> Lowerer<'a> {
                         instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                         dest
                     }
-                } else if let Some(constant) = builtin_math_constant_value(name) {
+                } else if let Some(constant) = builtin_math_constant_value(name)
+                    // A user cell called `E` or `PI` shadows the builtin constant.
+                    .filter(|_| !self.symbols.cells.contains_key(name))
+                {
                     let dest = ra.alloc_temp();
                     let kidx = consts.len() as u16;
                     consts.push(constant);
@@ -4713,7 +4790,7 @@ impl<'a> Lowerer<'a> {
 
                     // Build a synthetic lambda cell: fn(x) => g(f(x))
                     // Register layout: r0 = capture f, r1 = capture g, r2 = param x
-                    let lambda_name = format!("<compose/{}>", self.lambda_cells.len());
+                    let lambda_name = format!("<compose/{}>", self.next_lambda_number());
                     let lparams = vec![
                         LirParam {
                             name: "__capture_f".into(),
@@ -5351,7 +5428,7 @@ impl<'a> Lowerer<'a> {
                 }
 
                 // Lower lambda body as a separate LirCell
-                let lambda_name = format!("<lambda/{}>", self.lambda_cells.len());
+                let lambda_name = format!("<lambda/{}>", self.next_lambda_number());
                 let mut lra = RegAlloc::new(&lambda_name);
                 let mut lconsts: Vec<Constant> = Vec::new();
                 let mut linstrs: Vec<Instruction> = Vec::new();
@@ -5395,8 +5472,14 @@ impl<'a> Lowerer<'a> {
                 let saved_handle_depth = std::mem::take(&mut self.handle_depth);
                 let saved_active_handle_scopes = std::mem::take(&mut self.active_handle_scopes);
 
+                let saved_marks = std::mem::take(&mut self.marks);
                 match body {
                     LambdaBody::Expr(e) => {
+                        // A one-line lambda on its own source line is a stop.
+                        let line = e.span().line;
+                        if saved_marks.last().is_none_or(|m| m.line != line) {
+                            self.mark(linstrs.len(), line, &lra);
+                        }
                         let val = self.lower_expr(e, &mut lra, &mut lconsts, &mut linstrs);
                         linstrs.push(Instruction::abc(OpCode::Return, val, 1, 0));
                     }
@@ -5420,7 +5503,10 @@ impl<'a> Lowerer<'a> {
                 }
 
                 // Zero this lambda's defer flags on entry, then restore the outer scope
+                let body_start = linstrs.len();
                 Self::prepend_defer_flag_init(&self.defer_flags, &mut linstrs);
+                self.finish_marks(&lambda_name, linstrs.len() - body_start);
+                self.marks = saved_marks;
                 self.defer_stack = saved_defers;
                 self.defer_flags = saved_defer_flags;
                 let lambda_effect_handler_metas =
@@ -6142,6 +6228,7 @@ impl<'a> Lowerer<'a> {
                 let saved = ra.snapshot_bindings();
                 let dest = ra.alloc_temp();
                 for (idx, s) in stmts.iter().enumerate() {
+                    self.mark(instrs.len(), s.span().line, ra);
                     if idx == stmts.len() - 1 {
                         if let Stmt::Expr(es) = s {
                             let val = self.lower_expr(&es.expr, ra, consts, instrs);

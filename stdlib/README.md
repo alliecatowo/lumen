@@ -2,46 +2,41 @@
 
 This directory contains Lumen's standard library packages.
 
-## Structure
+## Modules
 
-- **std/math.lm.md** — Mathematical constants and functions (floor, ceil, round, sqrt, log, pow, etc.)
-- **std/text.lm.md** — String manipulation utilities (pad, truncate, repeat, contains, starts_with, ends_with, etc.)
-- **std/collections.lm.md** — List/collection utilities (chunk, zip, flatten, unique, take, drop, etc.)
-- **std/json.lm.md** — JSON parsing and manipulation (requires json tool provider at runtime)
-- **std/crypto.lm.md** — Cryptographic functions (requires crypto tool provider at runtime)
-- **std/http.lm.md** — HTTP client (requires http tool provider at runtime)
-- **std/testing.lm.md** — Simple testing framework
+| Module | Docs |
+|---|---|
+| `std.math` | [docs/math.md](docs/math.md) |
+| `std.text` | [docs/text.md](docs/text.md) |
+| `std.collections` | [docs/collections.md](docs/collections.md) |
+| `std.testing` | [docs/testing.md](docs/testing.md) |
+| `std.json` | [docs/json.md](docs/json.md) |
+| `std.crypto` | [docs/crypto.md](docs/crypto.md) |
+| `std.http` | [docs/http.md](docs/http.md) |
+| `std.compiler` | [docs/compiler.md](docs/compiler.md) |
+
+All modules type-check and use only runtime builtins; no tool providers or
+`lumen.toml` configuration are needed.
 
 ## Usage
 
-The standard library is designed to be imported into Lumen programs. Once module/import support is fully implemented, you'll be able to use:
+`stdlib/lumen.toml` makes `stdlib/` the module root, so files under it import
+modules by name:
 
 ```lumen
-import std.math
-import std.text  
-import std.collections
+import std.math: clamp_int
+import std.text: pad_left
 
-cell main()
-  let pi = math.PI()
-  let rounded = math.round(3.7)
-  let padded = text.pad_left("hello", 10, " ")
-  let chunks = collections.chunk([1, 2, 3, 4, 5], 2)
-  print(string(rounded))
+cell main() -> String
+  return pad_left(string(clamp_int(12, 0, 10)), 4, "0")
 end
 ```
 
-## Implementation Status
+Using them from another project goes through packages: see
+[`../packages`](../packages/README.md).
 
-- ✅ **math** — Fully implemented, compiles successfully
-- ✅ **text** — Fully implemented, compiles successfully  
-- ⚠️  **collections** — Implemented but requires type annotations for polymorphic functions
-- ⚠️  **json** — Implemented but requires json tool provider and proper grant scoping
-- ⚠️  **crypto** — Implemented but requires crypto tool provider
-- ⚠️  **http** — Implemented but requires http tool provider and proper grant scoping
-- ⚠️  **testing** — Implemented but requires type annotations for polymorphic assertions
+## Checking
 
-## Notes
-
-Some stdlib modules depend on runtime tool providers that must be configured in `lumen.toml`. The effect system and grant mechanisms ensure safe, policy-constrained access to these capabilities.
-
-Functions expecting polymorphic types (currently using untyped parameters) may need explicit type parameters once Lumen adds support for generic functions.
+`mise run libraries` type-checks every module and package, runs the behaviour
+tests in `tests/` (`lumen test stdlib`), and verifies that each package still
+matches its stdlib module. CI runs the same task.

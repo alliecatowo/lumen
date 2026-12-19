@@ -1,0 +1,82 @@
+# The release binary matrix, shared by release.yml and nightly.yml. Uploads one
+# workflow artifact per platform.
+name: Build Binaries
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: lumen-linux-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            name: lumen-linux-x64-musl
+            cross: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            name: lumen-linux-arm64
+            cross: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: lumen-macos-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: lumen-macos-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: lumen-windows-x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install musl tools (Linux musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross (for cross-compilation)
+        if: matrix.cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: Build
+        env:
+          OPENSSL_STATIC: 1
+          PKG_CONFIG_ALLOW_CROSS: 1
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --locked --release --target ${{ matrix.target }} --bin lumen --bin lumen-lsp
+          else
+            cargo build --locked --release --target ${{ matrix.target }} --bin lumen --bin lumen-lsp
+          fi
+        shell: bash
+
+      - name: Package (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf ../../../${{ matrix.name }}.tar.gz lumen lumen-lsp
+
+      - name: Package (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cd target/${{ matrix.target }}/release
+          Compress-Archive -Path lumen.exe,lumen-lsp.exe -DestinationPath ../../../${{ matrix.name }}.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.*

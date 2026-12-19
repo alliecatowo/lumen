@@ -1,6 +1,7 @@
 pub mod active_patterns;
 pub mod ast;
 pub mod constraints;
+pub mod debug_info;
 pub mod docs_as_tests;
 pub mod emit;
 pub mod error_codes;

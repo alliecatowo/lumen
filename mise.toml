@@ -32,6 +32,10 @@ run = "cargo clippy --workspace -- -D warnings"
 description = "Type-check every example program"
 run = "cargo build --release && sh scripts/check-examples.sh"
 
+[tasks.libraries]
+description = "Type-check and test stdlib/std and packages/*"
+run = "cargo build --release && sh scripts/check-libraries.sh"
+
 [tasks.lang-ref]
 description = "Verify the language reference generates"
 run = "cargo run --release --bin lumen -- lang-ref > /dev/null"
@@ -52,6 +56,10 @@ run = [
   "cargo check --locked --manifest-path rust/lumen-wasm/Cargo.toml --target wasm32-unknown-unknown",
 ]
 
+[tasks.semver]
+description = "Enforce SemVer on workspace versions and, on a version bump, on the library APIs"
+run = "python3 scripts/check-versions.py --api"
+
 [tasks.vscode]
 description = "Type-check and test the VS Code extension"
 dir = "editors/vscode"
@@ -70,6 +78,7 @@ env = { DOCS_BASE = "/" }
 run = [
   "wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm",
   "npm --prefix docs ci",
+  "./scripts/gen-api-docs.sh",
   "cd docs && npx vitepress build .",
 ]
 

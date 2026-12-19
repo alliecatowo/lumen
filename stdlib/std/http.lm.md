@@ -1,175 +1,100 @@
 # Standard Library: HTTP
 
-HTTP client utilities for making web requests.
+HTTP client built on the runtime's HTTP builtins. No tool providers needed.
+Error statuses (4xx, 5xx) are normal responses. A request that gets no response
+(DNS, refused connection, timeout) has status 0 and a message in `error`.
+
+The builtins are not subject to `grant` policies. To restrict which hosts a
+program may call, use `use tool http.get as ...` with a grant instead.
+
+Import the `http` effect along with the cells you call:
+`import std.http: get, http`.
 
 ```lumen
-use tool "http_get"
-use tool "http_post"
-use tool "http_put"
-use tool "http_delete"
-
-effect http
-
-grant http_access
-  use tool "http_get"
-  use tool "http_post"
-  use tool "http_put"
-  use tool "http_delete"
-  policy
-    timeout_ms: 30000
-    domain: ".*"
-  end
+pub effect http
 end
 
-bind effect http to "http_get"
-bind effect http to "http_post"
-bind effect http to "http_put"
-bind effect http to "http_delete"
-
-# Request record type
-pub record HttpRequest
-  url: string
-  headers: map[string, string]
-  body: string
-end
-
-# Response record type
 pub record HttpResponse
-  status: int
-  headers: map[string, string]
-  body: string
+  status: Int
+  headers: map[String, String]
+  body: String
+  error: String
 end
 
-# Make a GET request
-pub cell get(url: string) -> HttpResponse / {http}
-  let result = http_get({
-    url: url,
-    headers: {}
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+# Build an HttpResponse from the map an HTTP builtin returns.
+pub cell to_response(raw: Any) -> HttpResponse
+  let mut headers = {}
+  if has_key(raw, "headers")
+    headers = raw["headers"]
+  end
+  let mut error = ""
+  if has_key(raw, "error")
+    error = raw["error"]
+  end
+  return HttpResponse(status: raw["status"], headers: headers, body: raw["body"], error: error)
 end
 
-# Make a GET request with headers
-pub cell get_with_headers(url: string, headers: map[string, string]) -> HttpResponse / {http}
-  let result = http_get({
-    url: url,
-    headers: headers
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+# Any method (GET, POST, PUT, DELETE, PATCH, HEAD) with a body and headers.
+pub cell request(method: String, url: String, body: String, headers: map[String, String]) -> HttpResponse / {http}
+  return to_response(http_request(method, url, body, headers))
 end
 
-# Make a POST request
-pub cell post(url: string, body: string) -> HttpResponse / {http}
-  let result = http_post({
-    url: url,
-    headers: {"Content-Type": "application/json"},
-    body: body
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+pub cell get(url: String) -> HttpResponse / {http}
+  return to_response(http_get(url))
 end
 
-# Make a POST request with custom headers
-pub cell post_with_headers(url: string, body: string, headers: map[string, string]) -> HttpResponse / {http}
-  let result = http_post({
-    url: url,
-    headers: headers,
-    body: body
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+pub cell get_with_headers(url: String, headers: map[String, String]) -> HttpResponse / {http}
+  return request("GET", url, "", headers)
 end
 
-# Make a PUT request
-pub cell put(url: string, body: string) -> HttpResponse / {http}
-  let result = http_put({
-    url: url,
-    headers: {"Content-Type": "application/json"},
-    body: body
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+# POST with Content-Type: application/json.
+pub cell post(url: String, body: String) -> HttpResponse / {http}
+  return to_response(http_post(url, body))
 end
 
-# Make a PUT request with custom headers
-pub cell put_with_headers(url: string, body: string, headers: map[string, string]) -> HttpResponse / {http}
-  let result = http_put({
-    url: url,
-    headers: headers,
-    body: body
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+pub cell post_with_headers(url: String, body: String, headers: map[String, String]) -> HttpResponse / {http}
+  return request("POST", url, body, headers)
 end
 
-# Make a DELETE request
-pub cell delete(url: string) -> HttpResponse / {http}
-  let result = http_delete({
-    url: url,
-    headers: {}
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+# PUT with Content-Type: application/json.
+pub cell put(url: String, body: String) -> HttpResponse / {http}
+  return to_response(http_put(url, body))
 end
 
-# Make a DELETE request with headers
-pub cell delete_with_headers(url: string, headers: map[string, string]) -> HttpResponse / {http}
-  let result = http_delete({
-    url: url,
-    headers: headers
-  })
-  return HttpResponse{
-    status: result["status"],
-    headers: result["headers"],
-    body: result["body"]
-  }
+pub cell put_with_headers(url: String, body: String, headers: map[String, String]) -> HttpResponse / {http}
+  return request("PUT", url, body, headers)
+end
+
+pub cell delete(url: String) -> HttpResponse / {http}
+  return to_response(http_delete(url))
+end
+
+pub cell delete_with_headers(url: String, headers: map[String, String]) -> HttpResponse / {http}
+  return request("DELETE", url, "", headers)
 end
 
 # Check if response status indicates success (2xx)
-pub cell is_success(response: HttpResponse) -> bool
+pub cell is_success(response: HttpResponse) -> Bool
   return response.status >= 200 and response.status < 300
 end
 
 # Check if response status indicates redirect (3xx)
-pub cell is_redirect(response: HttpResponse) -> bool
+pub cell is_redirect(response: HttpResponse) -> Bool
   return response.status >= 300 and response.status < 400
 end
 
 # Check if response status indicates client error (4xx)
-pub cell is_client_error(response: HttpResponse) -> bool
+pub cell is_client_error(response: HttpResponse) -> Bool
   return response.status >= 400 and response.status < 500
 end
 
 # Check if response status indicates server error (5xx)
-pub cell is_server_error(response: HttpResponse) -> bool
+pub cell is_server_error(response: HttpResponse) -> Bool
   return response.status >= 500 and response.status < 600
 end
 
-# Get a header value from response (case-insensitive key lookup)
-pub cell get_header(response: HttpResponse, key: string) -> string
+# Get a header value from response (case-insensitive), or "" when absent
+pub cell get_header(response: HttpResponse, key: String) -> String
   let lower_key = lower(key)
   let header_keys = keys(response.headers)
 

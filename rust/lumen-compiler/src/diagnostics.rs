@@ -767,13 +767,18 @@ fn format_parse_error(error: &ParseError, source: &str, filename: &str) -> Diagn
                 suggestions: vec![],
             }
         }
-        ParseError::MalformedConstruct { line, col, .. } => {
+        ParseError::MalformedConstruct {
+            construct,
+            reason,
+            line,
+            col,
+        } => {
             let source_line = get_source_line(source, *line);
             let underline = source_line.as_ref().map(|_| make_underline(*col, 1));
             Diagnostic {
                 severity: Severity::Error,
                 code: Some(code),
-                message: "malformed construct".to_string(),
+                message: format!("malformed {construct}: {reason}"),
                 file: Some(filename.to_string()),
                 line: Some(*line),
                 col: Some(*col),

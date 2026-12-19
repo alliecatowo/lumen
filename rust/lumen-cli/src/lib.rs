@@ -12,6 +12,7 @@ pub mod ci;
 pub mod ci_output;
 pub mod colors;
 pub mod config;
+pub mod dap;
 pub mod doc;
 pub mod error_chain;
 pub mod fmt;

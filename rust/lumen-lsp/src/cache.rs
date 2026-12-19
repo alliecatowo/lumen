@@ -57,6 +57,17 @@ impl CompilationCache {
         );
     }
 
+    /// Every open document with its current text, in a stable order.
+    pub fn documents(&self) -> Vec<(&Uri, &str)> {
+        let mut documents: Vec<(&Uri, &str)> = self
+            .entries
+            .iter()
+            .map(|(uri, entry)| (uri, entry.text.as_str()))
+            .collect();
+        documents.sort_by_key(|(uri, _)| uri.as_str());
+        documents
+    }
+
     pub fn update_text_only(&mut self, uri: &Uri, text: String) {
         if let Some(entry) = self.entries.get_mut(uri) {
             entry.text = text;

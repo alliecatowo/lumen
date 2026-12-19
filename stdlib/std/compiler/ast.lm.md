@@ -10,17 +10,17 @@ import std.compiler.span: Span
 # Program — root AST node
 # ══════════════════════════════════════════════════════════════════
 
-pub record Program(
-  directives: list[Directive],
-  items: list[Item],
+pub record Program
+  directives: list[Directive]
+  items: list[Item]
   span: Span
-)
+end
 
-pub record Directive(
-  name: String,
-  value: String?,
+pub record Directive
+  name: String
+  value: String?
   span: Span
-)
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Type expressions
@@ -49,26 +49,60 @@ pub enum TypeExpr
   GenericType(payload: GenericTypeExpr)
 end
 
-pub record NamedTypeExpr(name: String, span: Span)
-pub record ListTypeExpr(element: TypeExpr, span: Span)
-pub record MapTypeExpr(key: TypeExpr, value: TypeExpr, span: Span)
-pub record ResultTypeExpr(ok: TypeExpr, err: TypeExpr, span: Span)
-pub record UnionTypeExpr(members: list[TypeExpr], span: Span)
-pub record NullTypeExpr(span: Span)
-pub record TupleTypeExpr(elements: list[TypeExpr], span: Span)
-pub record SetTypeExpr(element: TypeExpr, span: Span)
-pub record FnTypeExpr(params: list[TypeExpr], ret: TypeExpr, effects: list[String], span: Span)
-pub record GenericTypeExpr(name: String, args: list[TypeExpr], span: Span)
+pub record NamedTypeExpr
+  name: String
+  span: Span
+end
+pub record ListTypeExpr
+  element: TypeExpr
+  span: Span
+end
+pub record MapTypeExpr
+  key: TypeExpr
+  value: TypeExpr
+  span: Span
+end
+pub record ResultTypeExpr
+  ok: TypeExpr
+  err: TypeExpr
+  span: Span
+end
+pub record UnionTypeExpr
+  members: list[TypeExpr]
+  span: Span
+end
+pub record NullTypeExpr
+  span: Span
+end
+pub record TupleTypeExpr
+  elements: list[TypeExpr]
+  span: Span
+end
+pub record SetTypeExpr
+  element: TypeExpr
+  span: Span
+end
+pub record FnTypeExpr
+  params: list[TypeExpr]
+  ret: TypeExpr
+  effects: list[String]
+  span: Span
+end
+pub record GenericTypeExpr
+  name: String
+  args: list[TypeExpr]
+  span: Span
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Generic parameters
 # ══════════════════════════════════════════════════════════════════
 
-pub record GenericParam(
-  name: String,
-  bounds: list[String],
+pub record GenericParam
+  name: String
+  bounds: list[String]
   span: Span
-)
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Operators
@@ -147,184 +181,184 @@ end
 
 # ── Records ──────────────────────────────────────────────────────
 
-pub record RecordDef(
-  name: String,
-  generic_params: list[GenericParam],
-  fields: list[FieldDef],
-  is_pub: Bool,
-  span: Span,
-  doc: String?
-)
-
-pub record FieldDef(
-  name: String,
-  ty: TypeExpr,
-  default_value: Expr?,
-  constraint: Expr?,
+pub record RecordDef
+  name: String
+  generic_params: list[GenericParam]
+  fields: list[FieldDef]
+  is_pub: Bool
   span: Span
-)
+  doc: String?
+end
+
+pub record FieldDef
+  name: String
+  ty: TypeExpr
+  default_value: Expr?
+  constraint: Expr?
+  span: Span
+end
 
 # ── Enums ────────────────────────────────────────────────────────
 
-pub record EnumDef(
-  name: String,
-  generic_params: list[GenericParam],
-  variants: list[EnumVariant],
-  methods: list[CellDef],
-  is_pub: Bool,
-  span: Span,
-  doc: String?
-)
-
-pub record EnumVariant(
-  name: String,
-  payload: TypeExpr?,
+pub record EnumDef
+  name: String
+  generic_params: list[GenericParam]
+  variants: list[EnumVariant]
+  methods: list[CellDef]
+  is_pub: Bool
   span: Span
-)
+  doc: String?
+end
+
+pub record EnumVariant
+  name: String
+  payload: TypeExpr?
+  span: Span
+end
 
 # ── Cells (functions) ────────────────────────────────────────────
 
-pub record CellDef(
-  name: String,
-  generic_params: list[GenericParam],
-  params: list[Param],
-  return_type: TypeExpr?,
-  effects: list[String],
-  body: list[Stmt],
-  is_pub: Bool,
-  is_async: Bool,
-  is_extern: Bool,
-  must_use: Bool,
-  where_clauses: list[Expr],
-  span: Span,
-  doc: String?
-)
-
-pub record Param(
-  name: String,
-  ty: TypeExpr,
-  default_value: Expr?,
-  variadic: Bool,
+pub record CellDef
+  name: String
+  generic_params: list[GenericParam]
+  params: list[Param]
+  return_type: TypeExpr?
+  effects: list[String]
+  body: list[Stmt]
+  is_pub: Bool
+  is_async: Bool
+  is_extern: Bool
+  must_use: Bool
+  where_clauses: list[Expr]
   span: Span
-)
+  doc: String?
+end
+
+pub record Param
+  name: String
+  ty: TypeExpr
+  default_value: Expr?
+  variadic: Bool
+  span: Span
+end
 
 # ── Agents ───────────────────────────────────────────────────────
 
-pub record AgentDecl(
-  name: String,
-  cells: list[CellDef],
-  grants: list[GrantDecl],
+pub record AgentDecl
+  name: String
+  cells: list[CellDef]
+  grants: list[GrantDecl]
   span: Span
-)
+end
 
 # ── Processes ────────────────────────────────────────────────────
 
-pub record ProcessDecl(
-  kind: String,
-  name: String,
-  configs: map[String, Expr],
-  cells: list[CellDef],
-  grants: list[GrantDecl],
-  pipeline_stages: list[String],
-  machine_initial: String?,
-  machine_states: list[MachineStateDecl],
+pub record ProcessDecl
+  kind: String
+  name: String
+  configs: map[String, Expr]
+  cells: list[CellDef]
+  grants: list[GrantDecl]
+  pipeline_stages: list[String]
+  machine_initial: String?
+  machine_states: list[MachineStateDecl]
   span: Span
-)
+end
 
-pub record MachineStateDecl(
-  name: String,
-  params: list[Param],
-  terminal: Bool,
-  guard: Expr?,
-  transition_to: String?,
-  transition_args: list[Expr],
+pub record MachineStateDecl
+  name: String
+  params: list[Param]
+  terminal: Bool
+  guard: Expr?
+  transition_to: String?
+  transition_args: list[Expr]
   span: Span
-)
+end
 
 # ── Effects ──────────────────────────────────────────────────────
 
-pub record EffectDecl(
-  name: String,
-  operations: list[CellDef],
+pub record EffectDecl
+  name: String
+  operations: list[CellDef]
   span: Span
-)
+end
 
-pub record EffectBindDecl(
-  effect_path: String,
-  tool_alias: String,
+pub record EffectBindDecl
+  effect_path: String
+  tool_alias: String
   span: Span
-)
+end
 
-pub record HandlerDecl(
-  name: String,
-  handles: list[CellDef],
-  span: Span,
+pub record HandlerDecl
+  name: String
+  handles: list[CellDef]
+  span: Span
   doc: String?
-)
+end
 
-pub record EffectHandler(
-  effect_name: String,
-  operation: String,
-  params: list[Param],
-  body: list[Stmt],
+pub record EffectHandler
+  effect_name: String
+  operation: String
+  params: list[Param]
+  body: list[Stmt]
   span: Span
-)
+end
 
 # ── Addons ───────────────────────────────────────────────────────
 
-pub record AddonDecl(
-  kind: String,
-  name: String?,
+pub record AddonDecl
+  kind: String
+  name: String?
   span: Span
-)
+end
 
 # ── Tools and Grants ─────────────────────────────────────────────
 
-pub record UseToolDecl(
-  tool_path: String,
-  alias: String,
-  mcp_url: String?,
+pub record UseToolDecl
+  tool_path: String
+  alias: String
+  mcp_url: String?
   span: Span
-)
+end
 
-pub record GrantDecl(
-  tool_alias: String,
-  constraints: list[GrantConstraint],
+pub record GrantDecl
+  tool_alias: String
+  constraints: list[GrantConstraint]
   span: Span
-)
+end
 
-pub record GrantConstraint(
-  key: String,
-  value: Expr,
+pub record GrantConstraint
+  key: String
+  value: Expr
   span: Span
-)
+end
 
 # ── Type aliases, traits, impls ──────────────────────────────────
 
-pub record TypeAliasDef(
-  name: String,
-  generic_params: list[GenericParam],
-  type_expr: TypeExpr,
-  is_pub: Bool,
-  span: Span,
+pub record TypeAliasDef
+  name: String
+  generic_params: list[GenericParam]
+  type_expr: TypeExpr
+  is_pub: Bool
+  span: Span
   doc: String?
-)
+end
 
-pub record TraitDef(
-  name: String,
-  parent_traits: list[String],
-  methods: list[CellDef],
-  is_pub: Bool,
+pub record TraitDef
+  name: String
+  parent_traits: list[String]
+  methods: list[CellDef]
+  is_pub: Bool
   span: Span
-)
+end
 
-pub record ImplDef(
-  trait_name: String,
-  generic_params: list[GenericParam],
-  target_type: String,
-  cells: list[CellDef],
+pub record ImplDef
+  trait_name: String
+  generic_params: list[GenericParam]
+  target_type: String
+  cells: list[CellDef]
   span: Span
-)
+end
 
 # ── Imports ──────────────────────────────────────────────────────
 
@@ -333,36 +367,38 @@ pub enum ImportList
   ImportWildcard
 end
 
-pub record ImportNamesVal(names: list[ImportName])
+pub record ImportNamesVal
+  names: list[ImportName]
+end
 
-pub record ImportName(
-  name: String,
-  alias: String?,
+pub record ImportName
+  name: String
+  alias: String?
   span: Span
-)
+end
 
-pub record ImportDecl(
-  path: list[String],
-  names: ImportList,
-  is_pub: Bool,
+pub record ImportDecl
+  path: list[String]
+  names: ImportList
+  is_pub: Bool
   span: Span
-)
+end
 
 # ── Constants and Macros ─────────────────────────────────────────
 
-pub record ConstDeclDef(
-  name: String,
-  type_ann: TypeExpr?,
-  value: Expr,
+pub record ConstDeclDef
+  name: String
+  type_ann: TypeExpr?
+  value: Expr
   span: Span
-)
+end
 
-pub record MacroDeclDef(
-  name: String,
-  params: list[String],
-  body: list[Stmt],
+pub record MacroDeclDef
+  name: String
+  params: list[String]
+  body: list[Stmt]
   span: Span
-)
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Statements
@@ -390,110 +426,110 @@ pub enum Stmt
   LocalCell(payload: CellDef)
 end
 
-pub record LetStmtDef(
-  name: String,
-  mutable: Bool,
-  pattern: Pattern?,
-  ty: TypeExpr?,
-  value: Expr,
+pub record LetStmtDef
+  name: String
+  mutable: Bool
+  pattern: Pattern?
+  ty: TypeExpr?
+  value: Expr
   span: Span
-)
+end
 
-pub record IfStmtDef(
-  condition: Expr,
-  then_body: list[Stmt],
-  else_body: list[Stmt]?,
+pub record IfStmtDef
+  condition: Expr
+  then_body: list[Stmt]
+  else_body: list[Stmt]?
   span: Span
-)
+end
 
-pub record ForStmtDef(
-  label: String?,
-  var: String,
-  pattern: Pattern?,
-  iter: Expr,
-  filter: Expr?,
-  body: list[Stmt],
+pub record ForStmtDef
+  label: String?
+  var: String
+  pattern: Pattern?
+  iter: Expr
+  filter: Expr?
+  body: list[Stmt]
   span: Span
-)
+end
 
-pub record MatchStmtDef(
-  subject: Expr,
-  arms: list[MatchArm],
+pub record MatchStmtDef
+  subject: Expr
+  arms: list[MatchArm]
   span: Span
-)
+end
 
-pub record MatchArm(
-  pattern: Pattern,
-  body: list[Stmt],
+pub record MatchArm
+  pattern: Pattern
+  body: list[Stmt]
   span: Span
-)
+end
 
-pub record ReturnStmtDef(
-  value: Expr,
+pub record ReturnStmtDef
+  value: Expr
   span: Span
-)
+end
 
-pub record HaltStmtDef(
-  message: Expr,
+pub record HaltStmtDef
+  message: Expr
   span: Span
-)
+end
 
-pub record ExprStmtDef(
-  expr: Expr,
+pub record ExprStmtDef
+  expr: Expr
   span: Span
-)
+end
 
-pub record AssignStmtDef(
-  target: String,
-  value: Expr,
+pub record AssignStmtDef
+  target: String
+  value: Expr
   span: Span
-)
+end
 
-pub record WhileStmtDef(
-  label: String?,
-  condition: Expr,
-  body: list[Stmt],
+pub record WhileStmtDef
+  label: String?
+  condition: Expr
+  body: list[Stmt]
   span: Span
-)
+end
 
-pub record LoopStmtDef(
-  label: String?,
-  body: list[Stmt],
+pub record LoopStmtDef
+  label: String?
+  body: list[Stmt]
   span: Span
-)
+end
 
-pub record BreakStmtDef(
-  label: String?,
-  value: Expr?,
+pub record BreakStmtDef
+  label: String?
+  value: Expr?
   span: Span
-)
+end
 
-pub record ContinueStmtDef(
-  label: String?,
+pub record ContinueStmtDef
+  label: String?
   span: Span
-)
+end
 
-pub record EmitStmtDef(
-  value: Expr,
+pub record EmitStmtDef
+  value: Expr
   span: Span
-)
+end
 
-pub record CompoundAssignStmtDef(
-  target: String,
-  op: CompoundOp,
-  value: Expr,
+pub record CompoundAssignStmtDef
+  target: String
+  op: CompoundOp
+  value: Expr
   span: Span
-)
+end
 
-pub record DeferStmtDef(
-  body: list[Stmt],
+pub record DeferStmtDef
+  body: list[Stmt]
   span: Span
-)
+end
 
-pub record YieldStmtDef(
-  value: Expr,
+pub record YieldStmtDef
+  value: Expr
   span: Span
-)
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Patterns
@@ -524,18 +560,60 @@ pub enum Pattern
   RangePat(payload: RangePatDef)
 end
 
-pub record LiteralPatDef(expr: Expr)
-pub record VariantPatDef(name: String, inner: Pattern?, span: Span)
-pub record WildcardPatDef(span: Span)
-pub record IdentPatDef(name: String, span: Span)
-pub record GuardPatDef(inner: Pattern, condition: Expr, span: Span)
-pub record OrPatDef(patterns: list[Pattern], span: Span)
-pub record ListDestructureDef(elements: list[Pattern], rest: String?, span: Span)
-pub record TupleDestructureDef(elements: list[Pattern], span: Span)
-pub record RecordDestructureField(name: String, pattern: Pattern?)
-pub record RecordDestructureDef(type_name: String, fields: list[RecordDestructureField], open: Bool, span: Span)
-pub record TypeCheckPatDef(name: String, type_expr: TypeExpr, span: Span)
-pub record RangePatDef(start: Expr, end_val: Expr, inclusive: Bool, span: Span)
+pub record LiteralPatDef
+  expr: Expr
+end
+pub record VariantPatDef
+  name: String
+  inner: Pattern?
+  span: Span
+end
+pub record WildcardPatDef
+  span: Span
+end
+pub record IdentPatDef
+  name: String
+  span: Span
+end
+pub record GuardPatDef
+  inner: Pattern
+  condition: Expr
+  span: Span
+end
+pub record OrPatDef
+  patterns: list[Pattern]
+  span: Span
+end
+pub record ListDestructureDef
+  elements: list[Pattern]
+  rest: String?
+  span: Span
+end
+pub record TupleDestructureDef
+  elements: list[Pattern]
+  span: Span
+end
+pub record RecordDestructureField
+  name: String
+  pattern: Pattern?
+end
+pub record RecordDestructureDef
+  type_name: String
+  fields: list[RecordDestructureField]
+  open: Bool
+  span: Span
+end
+pub record TypeCheckPatDef
+  name: String
+  type_expr: TypeExpr
+  span: Span
+end
+pub record RangePatDef
+  start: Expr
+  end_val: Expr
+  inclusive: Bool
+  span: Span
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Expressions
@@ -548,9 +626,16 @@ pub enum StringSegment
   FormattedInterpSeg(payload: FormattedInterpVal)
 end
 
-pub record StringLitVal(text: String)
-pub record InterpExprVal(expr: Expr)
-pub record FormattedInterpVal(expr: Expr, spec: FormatSpec)
+pub record StringLitVal
+  text: String
+end
+pub record InterpExprVal
+  expr: Expr
+end
+pub record FormattedInterpVal
+  expr: Expr
+  spec: FormatSpec
+end
 
 # Format spec components
 pub enum FormatAlign
@@ -571,17 +656,17 @@ pub enum FormatType
   FmtStr
 end
 
-pub record FormatSpec(
-  fill: String?,
-  align: FormatAlign?,
-  sign: String?,
-  alternate: Bool,
-  zero_pad: Bool,
-  width: Int?,
-  precision: Int?,
-  fmt_type: FormatType?,
+pub record FormatSpec
+  fill: String?
+  align: FormatAlign?
+  sign: String?
+  alternate: Bool
+  zero_pad: Bool
+  width: Int?
+  precision: Int?
+  fmt_type: FormatType?
   raw: String
-)
+end
 
 # Call argument kinds
 pub enum CallArg
@@ -590,22 +675,32 @@ pub enum CallArg
   RoleArg(payload: RoleArgDef)
 end
 
-pub record PositionalArgDef(expr: Expr)
-pub record NamedArgDef(name: String, expr: Expr, span: Span)
-pub record RoleArgDef(role: String, expr: Expr, span: Span)
+pub record PositionalArgDef
+  expr: Expr
+end
+pub record NamedArgDef
+  name: String
+  expr: Expr
+  span: Span
+end
+pub record RoleArgDef
+  role: String
+  expr: Expr
+  span: Span
+end
 
 # When-expression arm
-pub record WhenArm(
-  condition: Expr,
-  body: Expr,
+pub record WhenArm
+  condition: Expr
+  body: Expr
   span: Span
-)
+end
 
 # Comprehension clause
-pub record ComprehensionClause(
-  var: String,
+pub record ComprehensionClause
+  var: String
   iter: Expr
-)
+end
 
 pub enum ComprehensionKind
   ListComp
@@ -619,8 +714,12 @@ pub enum LambdaBody
   LambdaBlock(payload: LambdaBlockBody)
 end
 
-pub record LambdaExprBody(expr: Expr)
-pub record LambdaBlockBody(stmts: list[Stmt])
+pub record LambdaExprBody
+  expr: Expr
+end
+pub record LambdaBlockBody
+  stmts: list[Stmt]
+end
 
 # ── The Expr enum ────────────────────────────────────────────────
 
@@ -711,77 +810,244 @@ end
 
 # ── Expr payload records ─────────────────────────────────────────
 
-pub record IntLitExprDef(value: Int, span: Span)
-pub record BigIntLitExprDef(value: String, span: Span)
-pub record FloatLitExprDef(value: Float, span: Span)
-pub record StringLitExprDef(value: String, span: Span)
-pub record StringInterpExprDef(segments: list[StringSegment], span: Span)
-pub record BoolLitExprDef(value: Bool, span: Span)
-pub record NullLitExprDef(span: Span)
-pub record RawStringLitExprDef(value: String, span: Span)
-pub record BytesLitExprDef(value: list[Int], span: Span)
-
-pub record IdentExprDef(name: String, span: Span)
-
-pub record ListLitExprDef(elements: list[Expr], span: Span)
-pub record MapLitExprDef(entries: list[MapEntry], span: Span)
-pub record MapEntry(key: Expr, value: Expr)
-pub record RecordLitExprDef(name: String, fields: list[RecordFieldInit], span: Span)
-pub record RecordFieldInit(name: String, value: Expr)
-pub record TupleLitExprDef(elements: list[Expr], span: Span)
-pub record SetLitExprDef(elements: list[Expr], span: Span)
-
-pub record BinOpExprDef(left: Expr, op: BinOp, right: Expr, span: Span)
-pub record UnaryOpExprDef(op: UnaryOp, operand: Expr, span: Span)
-
-pub record CallExprDef(callee: Expr, args: list[CallArg], span: Span)
-pub record ToolCallExprDef(callee: Expr, args: list[CallArg], span: Span)
-
-pub record DotAccessExprDef(object: Expr, field: String, span: Span)
-pub record IndexAccessExprDef(object: Expr, index: Expr, span: Span)
-
-pub record RoleBlockExprDef(role: String, body: Expr, span: Span)
-pub record ExpectSchemaExprDef(expr: Expr, schema_name: String, span: Span)
-
-pub record LambdaExprDef(params: list[Param], return_type: TypeExpr?, body: LambdaBody, span: Span)
-
-pub record RangeExprDef(start: Expr?, end_val: Expr?, inclusive: Bool, step: Expr?, span: Span)
-
-pub record TryExprDef(expr: Expr, span: Span)
-pub record TryElseExprDef(expr: Expr, error_binding: String, handler: Expr, span: Span)
-
-pub record NullCoalesceExprDef(lhs: Expr, rhs: Expr, span: Span)
-pub record NullSafeAccessExprDef(object: Expr, field: String, span: Span)
-pub record NullSafeIndexExprDef(object: Expr, index: Expr, span: Span)
-pub record NullAssertExprDef(expr: Expr, span: Span)
-
-pub record SpreadExprDef(expr: Expr, span: Span)
-
-pub record IfExprDef(cond: Expr, then_val: Expr, else_val: Expr, span: Span)
-pub record MatchExprDef(subject: Expr, arms: list[MatchArm], span: Span)
-pub record WhenExprDef(arms: list[WhenArm], else_body: Expr?, span: Span)
-pub record BlockExprDef(stmts: list[Stmt], span: Span)
-
-pub record AwaitExprDef(expr: Expr, span: Span)
-
-pub record ComprehensionExprDef(
-  body: Expr,
-  var: String,
-  iter: Expr,
-  extra_clauses: list[ComprehensionClause],
-  condition: Expr?,
-  kind: ComprehensionKind,
+pub record IntLitExprDef
+  value: Int
   span: Span
-)
+end
+pub record BigIntLitExprDef
+  value: String
+  span: Span
+end
+pub record FloatLitExprDef
+  value: Float
+  span: Span
+end
+pub record StringLitExprDef
+  value: String
+  span: Span
+end
+pub record StringInterpExprDef
+  segments: list[StringSegment]
+  span: Span
+end
+pub record BoolLitExprDef
+  value: Bool
+  span: Span
+end
+pub record NullLitExprDef
+  span: Span
+end
+pub record RawStringLitExprDef
+  value: String
+  span: Span
+end
+pub record BytesLitExprDef
+  value: list[Int]
+  span: Span
+end
 
-pub record PipeExprDef(left: Expr, right: Expr, span: Span)
+pub record IdentExprDef
+  name: String
+  span: Span
+end
 
-pub record IsTypeExprDef(expr: Expr, type_name: String, span: Span)
-pub record TypeCastExprDef(expr: Expr, target_type: String, span: Span)
+pub record ListLitExprDef
+  elements: list[Expr]
+  span: Span
+end
+pub record MapLitExprDef
+  entries: list[MapEntry]
+  span: Span
+end
+pub record MapEntry
+  key: Expr
+  value: Expr
+end
+pub record RecordLitExprDef
+  name: String
+  fields: list[RecordFieldInit]
+  span: Span
+end
+pub record RecordFieldInit
+  name: String
+  value: Expr
+end
+pub record TupleLitExprDef
+  elements: list[Expr]
+  span: Span
+end
+pub record SetLitExprDef
+  elements: list[Expr]
+  span: Span
+end
 
-pub record ComptimeExprDef(expr: Expr, span: Span)
+pub record BinOpExprDef
+  left: Expr
+  op: BinOp
+  right: Expr
+  span: Span
+end
+pub record UnaryOpExprDef
+  op: UnaryOp
+  operand: Expr
+  span: Span
+end
 
-pub record PerformExprDef(effect_name: String, operation: String, args: list[Expr], span: Span)
-pub record HandleExprDef(body: list[Stmt], handlers: list[EffectHandler], span: Span)
-pub record ResumeExprDef(value: Expr, span: Span)
+pub record CallExprDef
+  callee: Expr
+  args: list[CallArg]
+  span: Span
+end
+pub record ToolCallExprDef
+  callee: Expr
+  args: list[CallArg]
+  span: Span
+end
+
+pub record DotAccessExprDef
+  object: Expr
+  field: String
+  span: Span
+end
+pub record IndexAccessExprDef
+  object: Expr
+  index: Expr
+  span: Span
+end
+
+pub record RoleBlockExprDef
+  role: String
+  body: Expr
+  span: Span
+end
+pub record ExpectSchemaExprDef
+  expr: Expr
+  schema_name: String
+  span: Span
+end
+
+pub record LambdaExprDef
+  params: list[Param]
+  return_type: TypeExpr?
+  body: LambdaBody
+  span: Span
+end
+
+pub record RangeExprDef
+  start: Expr?
+  end_val: Expr?
+  inclusive: Bool
+  step: Expr?
+  span: Span
+end
+
+pub record TryExprDef
+  expr: Expr
+  span: Span
+end
+pub record TryElseExprDef
+  expr: Expr
+  error_binding: String
+  handler: Expr
+  span: Span
+end
+
+pub record NullCoalesceExprDef
+  lhs: Expr
+  rhs: Expr
+  span: Span
+end
+pub record NullSafeAccessExprDef
+  object: Expr
+  field: String
+  span: Span
+end
+pub record NullSafeIndexExprDef
+  object: Expr
+  index: Expr
+  span: Span
+end
+pub record NullAssertExprDef
+  expr: Expr
+  span: Span
+end
+
+pub record SpreadExprDef
+  expr: Expr
+  span: Span
+end
+
+pub record IfExprDef
+  cond: Expr
+  then_val: Expr
+  else_val: Expr
+  span: Span
+end
+pub record MatchExprDef
+  subject: Expr
+  arms: list[MatchArm]
+  span: Span
+end
+pub record WhenExprDef
+  arms: list[WhenArm]
+  else_body: Expr?
+  span: Span
+end
+pub record BlockExprDef
+  stmts: list[Stmt]
+  span: Span
+end
+
+pub record AwaitExprDef
+  expr: Expr
+  span: Span
+end
+
+pub record ComprehensionExprDef
+  body: Expr
+  var: String
+  iter: Expr
+  extra_clauses: list[ComprehensionClause]
+  condition: Expr?
+  kind: ComprehensionKind
+  span: Span
+end
+
+pub record PipeExprDef
+  left: Expr
+  right: Expr
+  span: Span
+end
+
+pub record IsTypeExprDef
+  expr: Expr
+  type_name: String
+  span: Span
+end
+pub record TypeCastExprDef
+  expr: Expr
+  target_type: String
+  span: Span
+end
+
+pub record ComptimeExprDef
+  expr: Expr
+  span: Span
+end
+
+pub record PerformExprDef
+  effect_name: String
+  operation: String
+  args: list[Expr]
+  span: Span
+end
+pub record HandleExprDef
+  body: list[Stmt]
+  handlers: list[EffectHandler]
+  span: Span
+end
+pub record ResumeExprDef
+  value: Expr
+  span: Span
+end
 ```

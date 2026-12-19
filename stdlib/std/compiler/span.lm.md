@@ -8,13 +8,13 @@ and reporting compiler diagnostics.
 
 # Byte-level span in source text.
 # start/end_pos are byte offsets; line/col are 1-based.
-pub record Span(
-  file: String,
-  start: Int,
-  end_pos: Int,
-  start_line: Int,
+pub record Span
+  file: String
+  start: Int
+  end_pos: Int
+  start_line: Int
   start_col: Int
-)
+end
 
 # Create a dummy span (used in generated/synthetic nodes).
 pub cell dummy_span() -> Span
@@ -38,16 +38,16 @@ end
 # ── Source file ──────────────────────────────────────────────────
 
 # A loaded source file with its content and line-start offsets.
-pub record Source(
-  filename: String,
-  content: String,
+pub record Source
+  filename: String
+  content: String
   lines: list[Int]
-)
+end
 
 # Build a Source from filename and raw content string.
 # Populates the line-start offset table.
 pub cell make_source(filename: String, content: String) -> Source
-  let lines = [0]
+  let mut lines = [0]
   for i in range(0, length(content)) if slice(content, i, i + 1) == "\n"
     lines = append(lines, i + 1)
   end
@@ -64,20 +64,20 @@ pub enum DiagnosticLevel
 end
 
 # A single compiler diagnostic with location, message, and optional notes.
-pub record Diagnostic(
-  level: DiagnosticLevel,
-  message: String,
-  span: Span,
+pub record Diagnostic
+  level: DiagnosticLevel
+  message: String
+  span: Span
   notes: list[String]
-)
+end
 
 # Format a diagnostic as a human-readable string.
 pub cell format_diagnostic(diag: Diagnostic, src: Source) -> String
   let prefix = match diag.level
-    case Error -> "error"
-    case Warning -> "warning"
-    case Note -> "note"
-    case Help -> "help"
+    Error -> "error"
+    Warning -> "warning"
+    Note -> "note"
+    Help -> "help"
   end
 
   let loc = "{src.filename}:{diag.span.start_line}:{diag.span.start_col}"

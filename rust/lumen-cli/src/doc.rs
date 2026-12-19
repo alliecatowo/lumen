@@ -5,7 +5,7 @@ use lumen_compiler::compiler::ast::{
 };
 use lumen_compiler::markdown::extract::{extract_blocks, CodeBlock};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Documentation for a module
@@ -142,17 +142,24 @@ fn write_output(content: &str, output: Option<&Path>) -> Result<(), String> {
 fn extract_module_doc(source: &str, module_name: &str) -> Result<ModuleDoc, String> {
     let extracted = extract_blocks(source);
 
-    // Extract prose comments that precede code blocks
-    let prose_map = extract_prose_comments(source, &extracted.code_blocks);
-
-    // Concatenate all code blocks
+    // Concatenate all code blocks, remembering which line each one starts on so
+    // that the Markdown prose before a block can document its first declaration.
+    let prose = extract_prose_comments(source, &extracted.code_blocks);
     let mut combined_code = String::new();
-    for block in &extracted.code_blocks {
+    let mut block_prose = Vec::new();
+    for (index, block) in extracted.code_blocks.iter().enumerate() {
         if !combined_code.is_empty() {
             combined_code.push('\n');
         }
+        let start_line = combined_code.matches('\n').count() + 1;
+        block_prose.push((start_line, prose.get(&index).cloned()));
         combined_code.push_str(&block.code);
     }
+    // Raw `.lm` / `.lumen` sources have no fences.
+    if extracted.code_blocks.is_empty() {
+        combined_code = source.to_string();
+    }
+    let code_lines: Vec<&str> = combined_code.lines().collect();
 
     // Extract declarations with their doc comments
     let mut cells = Vec::new();
@@ -163,22 +170,37 @@ fn extract_module_doc(source: &str, module_name: &str) -> Result<ModuleDoc, Stri
     // Parse to AST
     let ast_program = parse_to_ast(&combined_code)?;
 
+    let mut documented_blocks = HashSet::new();
     for item in &ast_program.items {
+        let (line, ast_doc) = match item {
+            Item::Cell(c) => (c.span.line, c.doc.as_ref()),
+            Item::Record(r) => (r.span.line, r.doc.as_ref()),
+            Item::Enum(e) => (e.span.line, e.doc.as_ref()),
+            Item::TypeAlias(t) => (t.span.line, t.doc.as_ref()),
+            _ => continue,
+        };
+        let block = block_prose.iter().rposition(|(start, _)| *start <= line);
+        let first_in_block = block.is_some_and(|b| documented_blocks.insert(b));
+        let doc_comment = comment_above(&code_lines, line)
+            .or_else(|| ast_doc.map(|d| d.trim().to_string()))
+            .or_else(|| {
+                block
+                    .filter(|_| first_in_block)
+                    .and_then(|b| block_prose[b].1.clone())
+            })
+            .unwrap_or_default();
+
         match item {
             Item::Cell(c) => {
-                let doc_comment = find_doc_for_span(c.span.start, &prose_map);
                 cells.push(extract_cell_doc(c, &doc_comment));
             }
             Item::Record(r) => {
-                let doc_comment = find_doc_for_span(r.span.start, &prose_map);
                 records.push(extract_record_doc(r, &doc_comment));
             }
             Item::Enum(e) => {
-                let doc_comment = find_doc_for_span(e.span.start, &prose_map);
                 enums.push(extract_enum_doc(e, &doc_comment));
             }
             Item::TypeAlias(t) => {
-                let doc_comment = find_doc_for_span(t.span.start, &prose_map);
                 type_aliases.push(extract_type_alias_doc(t, &doc_comment));
             }
             _ => {}
@@ -208,16 +230,32 @@ fn parse_to_ast(source: &str) -> Result<Program, String> {
         .map_err(|e| format!("Parse error: {:?}", e))
 }
 
-fn find_doc_for_span(start: usize, prose_map: &HashMap<usize, String>) -> String {
-    prose_map.get(&start).cloned().unwrap_or_default()
+/// The contiguous `#` comment lines directly above a 1-based line number.
+fn comment_above(lines: &[&str], line: usize) -> Option<String> {
+    let mut comment: Vec<&str> = lines
+        .iter()
+        .take(line.saturating_sub(1))
+        .rev()
+        .map(|l| l.trim())
+        .take_while(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches('#').trim())
+        .collect();
+    comment.reverse();
+    let text = comment.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
-/// Extract prose that appears before each code block
+/// Keep comment text such as `list<T>` from being read as HTML.
+fn escape_html(text: &str) -> String {
+    text.replace('<', "&lt;")
+}
+
+/// Extract prose that appears before each code block, keyed by block index
 fn extract_prose_comments(source: &str, blocks: &[CodeBlock]) -> HashMap<usize, String> {
     let mut map = HashMap::new();
     let lines: Vec<&str> = source.lines().collect();
 
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         // Look backward from block start line to find prose
         let block_start_line = block.code_start_line;
         let mut prose_lines = Vec::new();
@@ -246,7 +284,7 @@ fn extract_prose_comments(source: &str, blocks: &[CodeBlock]) -> HashMap<usize, 
 
         if !prose_lines.is_empty() {
             let prose = prose_lines.join(" ");
-            map.insert(block.code_offset, prose);
+            map.insert(index, prose);
         }
     }
 
@@ -386,24 +424,23 @@ fn render_doc_markdown(doc: &ModuleDoc) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
 
-            let sig = if cell.effects.is_empty() {
-                format!(
-                    "### `{}({}) -> {}`\n",
-                    cell.name, params_str, cell.return_type
-                )
-            } else {
-                format!(
-                    "### `{}({}) -> {} / {{{}}}`\n",
-                    cell.name,
-                    params_str,
-                    cell.return_type,
-                    cell.effects.join(", ")
-                )
+            let returns = match cell.return_type.as_str() {
+                "void" => String::new(),
+                ty => format!(" -> {}", ty),
             };
+            let effects = if cell.effects.is_empty() {
+                String::new()
+            } else {
+                format!(" / {{{}}}", cell.effects.join(", "))
+            };
+            let sig = format!(
+                "### `{}({}){}{}`\n",
+                cell.name, params_str, returns, effects
+            );
             out.push_str(&sig);
 
             if !cell.doc_comment.is_empty() {
-                out.push_str(&format!("{}\n", cell.doc_comment));
+                out.push_str(&format!("{}\n", escape_html(&cell.doc_comment)));
             }
             out.push('\n');
         }
@@ -414,12 +451,12 @@ fn render_doc_markdown(doc: &ModuleDoc) -> String {
         for record in &doc.records {
             out.push_str(&format!("### `{}`\n", record.name));
             if !record.doc_comment.is_empty() {
-                out.push_str(&format!("{}\n\n", record.doc_comment));
+                out.push_str(&format!("{}\n\n", escape_html(&record.doc_comment)));
             }
             out.push_str("| Field | Type |\n");
             out.push_str("|-------|------|\n");
             for (name, ty) in &record.fields {
-                out.push_str(&format!("| {} | {} |\n", name, ty));
+                out.push_str(&format!("| {} | {} |\n", name, ty.replace('|', "\\|")));
             }
             out.push('\n');
         }
@@ -430,7 +467,7 @@ fn render_doc_markdown(doc: &ModuleDoc) -> String {
         for enum_def in &doc.enums {
             out.push_str(&format!("### `{}`\n", enum_def.name));
             if !enum_def.doc_comment.is_empty() {
-                out.push_str(&format!("{}\n\n", enum_def.doc_comment));
+                out.push_str(&format!("{}\n\n", escape_html(&enum_def.doc_comment)));
             }
             for variant in &enum_def.variants {
                 out.push_str(&format!("- `{}`\n", variant));
@@ -444,7 +481,7 @@ fn render_doc_markdown(doc: &ModuleDoc) -> String {
         for alias in &doc.type_aliases {
             out.push_str(&format!("### `{} = {}`\n", alias.name, alias.target_type));
             if !alias.doc_comment.is_empty() {
-                out.push_str(&format!("{}\n", alias.doc_comment));
+                out.push_str(&format!("{}\n", escape_html(&alias.doc_comment)));
             }
             out.push('\n');
         }
@@ -536,4 +573,18 @@ fn render_docs_json(docs: &[ModuleDoc]) -> String {
     });
 
     serde_json::to_string_pretty(&output).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_and_prose_document_declarations() {
+        let source = "# Title\n\nAdds things.\n```lumen\ncell first() -> Int\n  return 1\nend\n\n# Takes a list<T>.\npub cell second() -> Int\n  return 2\nend\n```\n";
+        let doc = extract_module_doc(source, "m").unwrap();
+        assert_eq!(doc.cells[0].doc_comment, "Adds things.");
+        assert_eq!(doc.cells[1].doc_comment, "Takes a list<T>.");
+        assert!(render_doc_markdown(&doc).contains("Takes a list&lt;T>."));
+    }
 }

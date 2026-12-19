@@ -129,7 +129,7 @@ const FETCH_WASM_STATUS_RE = /failed to fetch wasm:\s*(\d{3})/i;
 // Only messages that a failed fetch or dynamic import actually produces. Broad
 // words such as "fetch" or "abort" also appear in genuine runtime faults.
 const NETWORK_ERROR_MESSAGE_RE =
-  /failed to fetch|load failed|networkerror|network error|dynamically imported module|importing a module script failed|err_failed|err_internet|err_name_not_resolved|err_connection|err_timed_out|econn|enotfound|etimedout/i;
+  /failed to fetch|load failed|networkerror|network error|dynamically imported module|importing a module script failed|err_failed|err_internet|err_name_not_resolved|err_connection|err_timed_out|\beconn(?:refused|reset|aborted)\b|\benotfound\b|\betimedout\b/i;
 
 let wasmPromise: Promise<WasmApi> | null = null;
 let currentWasmApi: WasmApi | null = null;
@@ -432,6 +432,14 @@ function loadLumenWasmModule(options?: {
           status: response.status,
         });
       }
+      const type = response.headers.get("content-type") ?? "";
+      if (!type.startsWith("application/wasm")) {
+        // e.g. an HTML fallback page served for a purged asset.
+        throw new LumenWasmLoadError(
+          `Lumen WebAssembly binary is unavailable: ${wasmUrl} (served as "${type}")`,
+          { kind: "unavailable", stage: "wasm-init", url: wasmUrl },
+        );
+      }
       await wasmInit({ module_or_path: response });
     } catch (err) {
       throw toLoadError(err, "wasm-init", wasmUrl);
@@ -494,7 +502,12 @@ export function initLumenWasm(): Promise<WasmApi> {
   return loadLumenWasmModule({ reloadToken: 0, networkRetry });
 }
 
+// The reload currently in flight, so overlapping Retry clicks share one load
+// instead of initialising the same module twice.
+let pendingReload: Promise<WasmApi> | null = null;
+
 export function reloadLumenWasm(): Promise<WasmApi> {
+  if (pendingReload && pendingReload === wasmPromise) return pendingReload;
   wasmPromise = null;
   currentWasmApi = null;
   inspectCache.clear();
@@ -507,10 +520,16 @@ export function reloadLumenWasm(): Promise<WasmApi> {
     networkRetry = networkRetryCount;
     hasPendingNetworkRetry = false;
   }
-  return loadLumenWasmModule({
+  const pending = loadLumenWasmModule({
     reloadToken: nextReloadToken,
     networkRetry,
   });
+  pendingReload = pending;
+  const settled = () => {
+    if (pendingReload === pending) pendingReload = null;
+  };
+  pending.then(settled, settled);
+  return pending;
 }
 
 export async function ensureLumenWasm(

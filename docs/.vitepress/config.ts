@@ -35,8 +35,11 @@ export function computeWasmAssetVersion(wasmDir: string): string {
 
 // `vitepress dev` serves public/ with revalidation, so it takes no fingerprint:
 // one computed at startup would go stale as soon as the WASM is rebuilt.
-function resolveWasmAssetVersion(wasmDir: string): string {
-  if (!process.argv.includes("build")) {
+function resolveWasmAssetVersion(
+  wasmDir: string,
+  command: "build" | "serve",
+): string {
+  if (command !== "build") {
     return "";
   }
   const version = computeWasmAssetVersion(wasmDir);
@@ -53,9 +56,7 @@ function resolveWasmAssetVersion(wasmDir: string): string {
 }
 
 const configDir = dirname(fileURLToPath(import.meta.url));
-const wasmAssetVersion = resolveWasmAssetVersion(
-  resolve(configDir, "../public/wasm"),
-);
+const wasmDir = resolve(configDir, "../public/wasm");
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.
@@ -90,9 +91,18 @@ export default defineConfig({
     languages: shikiLanguages,
   },
   vite: {
-    define: {
-      __LUMEN_WASM_VERSION__: JSON.stringify(wasmAssetVersion),
-    },
+    plugins: [
+      {
+        name: "lumen-wasm-version",
+        config: (_config, { command }) => ({
+          define: {
+            __LUMEN_WASM_VERSION__: JSON.stringify(
+              resolveWasmAssetVersion(wasmDir, command),
+            ),
+          },
+        }),
+      },
+    ],
     optimizeDeps: {
       exclude: ["/wasm/lumen_wasm.js"],
     },

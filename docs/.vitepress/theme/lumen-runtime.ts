@@ -338,11 +338,17 @@ function createWasmInitInput(
   }
 }
 
+// The load currently in flight (first load or reload). Every caller shares it,
+// so two can never initialise at once.
+let pendingLoad: Promise<WasmApi> | null = null;
+
 function markWasmFault() {
-  wasmNeedsReload = true;
-  wasmPromise = null;
   currentWasmApi = null;
   inspectCache.clear();
+  // A load in flight already replaces the faulted instance: keep it.
+  if (pendingLoad) return;
+  wasmNeedsReload = true;
+  wasmPromise = null;
 }
 
 export function markWasmNeedsReload() {
@@ -467,6 +473,11 @@ function loadLumenWasmModule(options?: {
   })();
 
   wasmPromise = pending;
+  pendingLoad = pending;
+  const settled = () => {
+    if (pendingLoad === pending) pendingLoad = null;
+  };
+  pending.then(settled, settled);
   pending.catch((err: unknown) => {
     if (wasmPromise === pending) {
       wasmPromise = null;
@@ -503,12 +514,8 @@ export function initLumenWasm(): Promise<WasmApi> {
   return loadLumenWasmModule({ reloadToken: 0, networkRetry });
 }
 
-// The reload currently in flight, so overlapping Retry clicks share one load
-// instead of initialising the same module twice.
-let pendingReload: Promise<WasmApi> | null = null;
-
 export function reloadLumenWasm(): Promise<WasmApi> {
-  if (pendingReload && pendingReload === wasmPromise) return pendingReload;
+  if (pendingLoad) return pendingLoad;
   wasmPromise = null;
   currentWasmApi = null;
   inspectCache.clear();
@@ -521,16 +528,10 @@ export function reloadLumenWasm(): Promise<WasmApi> {
     networkRetry = networkRetryCount;
     hasPendingNetworkRetry = false;
   }
-  const pending = loadLumenWasmModule({
+  return loadLumenWasmModule({
     reloadToken: nextReloadToken,
     networkRetry,
   });
-  pendingReload = pending;
-  const settled = () => {
-    if (pendingReload === pending) pendingReload = null;
-  };
-  pending.then(settled, settled);
-  return pending;
 }
 
 export async function ensureLumenWasm(

@@ -199,6 +199,37 @@ test.describe("Playground WASM versioned caching and reload resilience", () => {
     expect(diagnostics.deprecationWarnings).toEqual([]);
   });
 
+  test("Run retries a failed first load without leaving the page", async ({
+    page,
+  }) => {
+    let failWasm = true;
+    await page.route("**/wasm/lumen_wasm_bg.wasm*", async (route) => {
+      if (failWasm) {
+        await route.fulfill({ status: 503, body: "Service Unavailable" });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto("/playground");
+    const statusIndicator = page.locator(".wasm-playground .status-indicator");
+    await expect(statusIndicator).toContainText("WASM failed to load", {
+      timeout: 20_000,
+    });
+
+    const run = page.getByRole("button", { name: "Run", exact: true });
+    await expect(run).toBeEnabled();
+    failWasm = false;
+    await run.click();
+
+    await expect(statusIndicator).toContainText("Ready (lumen-wasm v", {
+      timeout: 20_000,
+    });
+    await expect(page.locator(".playground-console .output")).toContainText(
+      "Hello, World!",
+    );
+  });
+
   test("HTTP 503 on initial lumen_wasm_bg.wasm surfaces clean network diagnostic, avoids auto-retry loops, and recovers via ?retry=1&v=<hash>", async ({
     page,
   }) => {
@@ -233,7 +264,7 @@ test.describe("Playground WASM versioned caching and reload resilience", () => {
     const statusIndicator = page.locator(".wasm-playground .status-indicator");
     const errorOutput = page.locator(".playground-console .output.error");
 
-    await expect(statusIndicator).toContainText("WASM not available", {
+    await expect(statusIndicator).toContainText("WASM failed to load", {
       timeout: 20_000,
     });
     await expect(errorOutput).toContainText("503");
@@ -303,7 +334,7 @@ test.describe("Playground WASM versioned caching and reload resilience", () => {
     const statusIndicator = page.locator(".wasm-playground .status-indicator");
     const errorOutput = page.locator(".playground-console .output.error");
 
-    await expect(statusIndicator).toContainText("WASM not available", {
+    await expect(statusIndicator).toContainText("WASM failed to load", {
       timeout: 20_000,
     });
     await expect(errorOutput).toContainText(NETWORK_ERROR_RE);

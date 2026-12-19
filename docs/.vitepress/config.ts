@@ -37,6 +37,11 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 const wasmAssetVersion = computeWasmAssetVersion(
   resolve(configDir, "../public/wasm"),
 );
+if (!wasmAssetVersion) {
+  console.warn(
+    "[lumen] docs/public/wasm is missing: WASM asset URLs will be unversioned. Run `npm run build:wasm` first.",
+  );
+}
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.

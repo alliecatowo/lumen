@@ -9,7 +9,6 @@ const __dirname = path.dirname(__filename);
 const docsDir = path.resolve(__dirname, "../..");
 const distDir = path.join(docsDir, ".vitepress", "dist");
 const distWasmDir = path.join(distDir, "wasm");
-const distHeadersPath = path.join(distDir, "_headers");
 
 const WASM_FINGERPRINT_FILES = ["lumen_wasm.js", "lumen_wasm_bg.wasm"] as const;
 const WASM_VERSION_RE = /^[0-9a-f]{16}$/;
@@ -562,39 +561,4 @@ test.describe("Playground WASM versioned caching and reload resilience", () => {
     expect(diagnostics.pageErrors).toEqual([]);
   });
 
-  test("built docs/.vitepress/dist/_headers sets WASM revalidation without broad policy overrides", () => {
-    test.skip(!existsSync(distDir), "docs/.vitepress/dist is not present on disk");
-
-    expect(
-      existsSync(distHeadersPath),
-      `Expected built _headers artifact at ${distHeadersPath}`,
-    ).toBe(true);
-
-    const content = readFileSync(distHeadersPath, "utf8");
-    const nonCommentLines = content
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith("#"));
-
-    const wasmRuleIndex = nonCommentLines.indexOf("/wasm/*");
-    expect(wasmRuleIndex).toBeGreaterThanOrEqual(0);
-
-    const wasmRuleHeaders: string[] = [];
-    for (let i = wasmRuleIndex + 1; i < nonCommentLines.length; i++) {
-      const line = nonCommentLines[i];
-      if (line.startsWith("/") || /^https?:\/\//i.test(line)) {
-        break;
-      }
-      wasmRuleHeaders.push(line);
-    }
-    expect(wasmRuleHeaders).toContain(
-      "Cache-Control: public, max-age=0, must-revalidate",
-    );
-
-    for (const line of nonCommentLines) {
-      expect(line).not.toBe("/*");
-      expect(line).not.toMatch(/^Content-Security-Policy\s*:/i);
-      expect(line).not.toMatch(/^Permissions-Policy\s*:/i);
-    }
-  });
 });

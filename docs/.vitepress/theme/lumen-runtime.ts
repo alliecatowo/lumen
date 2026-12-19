@@ -126,8 +126,10 @@ const REQUIRED_WASM_EXPORTS = [
 
 const FETCH_WASM_STATUS_RE = /failed to fetch wasm:\s*(\d{3})/i;
 
+// Only messages that a failed fetch or dynamic import actually produces. Broad
+// words such as "fetch" or "abort" also appear in genuine runtime faults.
 const NETWORK_ERROR_MESSAGE_RE =
-  /failed to fetch|load failed|networkerror|network error|dynamically imported module|importing a module script failed|err_failed|err_internet|err_name_not_resolved|err_connection|econn|enotfound|etimedout|timed out|abort|offline|fetch/i;
+  /failed to fetch|load failed|networkerror|network error|dynamically imported module|importing a module script failed|err_failed|err_internet|err_name_not_resolved|err_connection|err_timed_out|econn|enotfound|etimedout/i;
 
 let wasmPromise: Promise<WasmApi> | null = null;
 let currentWasmApi: WasmApi | null = null;
@@ -207,10 +209,7 @@ function extractHttpStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-export function classifyWasmError(
-  err: unknown,
-  stage?: WasmLoadStage,
-): WasmErrorKind {
+export function classifyWasmError(err: unknown): WasmErrorKind {
   if (err instanceof LumenWasmLoadError) {
     return err.kind;
   }
@@ -229,30 +228,11 @@ export function classifyWasmError(
     return "network";
   }
 
-  if (stage === "js-import") {
-    if (err instanceof SyntaxError || name === "SyntaxError") {
-      return "runtime-fault";
-    }
-    return "network";
-  }
-
-  const message = getErrorMessage(err);
-  const lowerMessage = message.toLowerCase();
-
-  if (err instanceof TypeError || name === "TypeError") {
-    if (
-      !lowerMessage.includes("webassembly") &&
-      !lowerMessage.includes("not a function")
-    ) {
-      return "network";
-    }
-  }
-
-  if (NETWORK_ERROR_MESSAGE_RE.test(message)) {
-    return "network";
-  }
-
-  return "runtime-fault";
+  // Anything else thrown while importing or instantiating (including a loader
+  // that throws during evaluation) is a fault, not a connectivity problem.
+  return NETWORK_ERROR_MESSAGE_RE.test(getErrorMessage(err))
+    ? "network"
+    : "runtime-fault";
 }
 
 function toLoadError(
@@ -263,7 +243,7 @@ function toLoadError(
   if (err instanceof LumenWasmLoadError) {
     return err;
   }
-  const kind = classifyWasmError(err, stage);
+  const kind = classifyWasmError(err);
   const status = extractHttpStatus(err);
   const rawMessage = getErrorMessage(err).trim();
   const detail =
@@ -439,12 +419,20 @@ function loadLumenWasmModule(options?: {
     }
 
     const wasmInit = wasmModule.default as (input?: {
-      module_or_path: string | Request;
+      module_or_path: Response;
     }) => Promise<unknown>;
     const wasmInput = createWasmInitInput(wasmUrl, bypassCache);
 
     try {
-      await wasmInit({ module_or_path: wasmInput });
+      // Fetch here so an HTTP error keeps its status; the generated glue would
+      // otherwise surface it as a MIME-type or compile error.
+      const response = await fetch(wasmInput);
+      if (!response.ok) {
+        throw Object.assign(new Error(`HTTP ${response.status}`), {
+          status: response.status,
+        });
+      }
+      await wasmInit({ module_or_path: response });
     } catch (err) {
       throw toLoadError(err, "wasm-init", wasmUrl);
     }

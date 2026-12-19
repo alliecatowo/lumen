@@ -356,6 +356,38 @@ html.dark .lumen-inline-output.error {
   color: #ff8080;
 }
 
+/* The playground uses `layout: page`, which adds no gutters of its own. */
+.playground-page .VPPage > div {
+  box-sizing: border-box;
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 32px 16px 48px;
+}
+
+.playground-page .VPPage .playground-wrapper {
+  margin: 24px 0 32px;
+  padding: 0;
+}
+
+.playground-page .VPPage h2:first-child {
+  margin-top: 16px;
+}
+
+/* VitePress bleeds code blocks 24px on phones; match our 16px gutter. */
+@media (max-width: 639px) {
+  .playground-page .VPPage .vp-doc div[class*="language-"] {
+    margin-left: -16px;
+    margin-right: -16px;
+  }
+}
+
+@media (min-width: 768px) {
+  .playground-page .VPPage > div {
+    padding-left: 32px;
+    padding-right: 32px;
+  }
+}
+
 @keyframes hero-rise {
   from {
     opacity: 0;
@@ -364,5 +396,16 @@ html.dark .lumen-inline-output.error {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+/* Honor the OS "reduce motion" setting across the whole site. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
   }
 }

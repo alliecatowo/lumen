@@ -1,0 +1,20 @@
+name: Dependabot review signal
+
+# Does nothing but finish, so that dependabot-automerge.yml (workflow_run)
+# re-evaluates a Dependabot PR after it is approved. It holds no permissions;
+# the privileged workflow trusts nothing from this run and rechecks everything.
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  approved:
+    if: >-
+      github.event.review.state == 'approved' &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "review submitted"

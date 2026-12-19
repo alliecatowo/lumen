@@ -48,7 +48,8 @@ export function openInPlayground(
     const el = document.querySelector(".wasm-playground");
     if (el) {
       playgroundHandoff.value = handoff;
-      el.scrollIntoView({ behavior: "smooth" });
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
       return;
     }
   }

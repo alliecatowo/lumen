@@ -1,6 +1,7 @@
-# Weekly version updates. Minor and patch bumps are grouped into one PR and
-# auto-merged by .github/workflows/dependabot-automerge.yml once required CI is
-# green; major bumps arrive as separate PRs labelled `major-update`.
+# Weekly version updates. Minor and patch bumps are grouped into one PR, which
+# .github/workflows/dependabot-automerge.yml merges once required CI is green
+# and a maintainer has approved it; major bumps arrive as separate PRs that it
+# labels `major-update`.
 version: 2
 updates:
 - package-ecosystem: github-actions
@@ -17,7 +18,10 @@ updates:
   - /
   - /docs
   - /editors/vscode
+  - /tree-sitter-lumen
   - /wares-site
+  - /workers/registry
+  - /workers/transparency-log
   schedule:
     interval: weekly
   groups:
@@ -30,7 +34,10 @@ updates:
   # or `vsce package` refuses to build the extension.
   - dependency-name: "@types/vscode"
 - package-ecosystem: cargo
-  directory: /
+  directories:
+  - /
+  # Excluded from the workspace, with its own Cargo.lock.
+  - /rust/lumen-wasm
   schedule:
     interval: weekly
   groups:

@@ -1,44 +1,111 @@
 name: Dependabot auto-merge
 
-# Standard pattern from GitHub's docs ("Automating Dependabot with GitHub Actions").
-# Patch and minor updates are approved and set to auto-merge; GitHub then merges
-# them only once the branch's REQUIRED status checks pass (see the `require-ci`
-# ruleset), so a PR that breaks CI never lands. Major updates are labelled and
-# left for a human. pull_request_target is safe here: this job never checks out
-# or runs code from the PR, it only reads Dependabot's metadata.
+# Merges a Dependabot patch/minor PR only when, for its exact current head, the
+# required checks succeeded AND a maintainer has approved it. It never approves.
+#
+# Trigger: workflow_run, so this file always comes from the default branch
+# (pull_request_target is blocked by the repository's Actions policy). It runs
+# when CI finishes and when a review is submitted
+# (dependabot-review-signal.yml), whichever happens last. It never checks out
+# or runs PR code and reads no artifacts or caches.
+#
+# The approval is checked here, not left to the ruleset: github-actions[bot] may
+# be listed as a ruleset bypass actor, so GitHub cannot be relied on to hold a
+# merge made with GITHUB_TOKEN until someone has reviewed it. For the same
+# reason this does not use auto-merge, which would stay armed across new pushes.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: [CI, Dependabot review signal]
+    types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
   dependabot:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'pull_request_review') &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Approve and enable auto-merge (patch and minor)
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
-        run: |
-          gh pr review --approve "$PR_URL" || echo "approval not possible, relying on required checks only"
-          gh pr merge --auto --squash "$PR_URL"
+      - name: Recheck eligibility and merge the exact head
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Label major updates for manual review
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BASE: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          gh label create major-update --color D93F0B --description "Major version bump, needs a human" 2>/dev/null || true
-          gh pr edit "$PR_URL" --add-label major-update
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          set -euo pipefail
+          skip() { echo "::notice::not merging: $1"; exit 0; }
+
+          # Open PR from this repository's branch, by Dependabot, into the
+          # default branch, whose head is still the revision that triggered us.
+          number="$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$OWNER:$BRANCH" -f base="$BASE" |
+            jq -r --arg repo "$REPO" --arg sha "$SHA" '
+              [.[] | select(.user.login == "dependabot[bot]" and .user.type == "Bot"
+                            and .head.repo.full_name == $repo and .head.sha == $sha)]
+              | first | .number // empty')"
+          [ -n "$number" ] || skip "no open Dependabot PR has head $SHA"
+
+          # A single signed Dependabot commit, so its metadata can be trusted.
+          commits="$(gh api "repos/$REPO/pulls/$number/commits?per_page=100")"
+          jq -e --arg sha "$SHA" '
+            length == 1 and .[0].sha == $sha
+            and .[0].author.login == "dependabot[bot]"
+            and .[0].commit.verification.verified' <<<"$commits" >/dev/null ||
+            skip "PR #$number is not a single verified Dependabot commit"
+
+          metadata="$(jq -r '.[0].commit.message' <<<"$commits" |
+            tr -d '\r' | sed -n '/^updated-dependencies:$/,/^\.\.\.$/p')"
+          if grep -q '^  update-type: version-update:semver-major$' <<<"$metadata"; then
+            gh label create major-update --repo "$REPO" --color D93F0B \
+              --description "Major version bump, needs a human" 2>/dev/null || true
+            gh pr edit "$number" --repo "$REPO" --add-label major-update
+            skip "PR #$number has a major update"
+          fi
+          # Every listed dependency must state a patch or minor update type.
+          total="$(grep -c '^- dependency-name:' <<<"$metadata" || true)"
+          small="$(grep -Ec '^  update-type: version-update:semver-(patch|minor)$' <<<"$metadata" || true)"
+          [ "$total" -gt 0 ] && [ "$total" -eq "$small" ] ||
+            skip "PR #$number is not provably patch/minor only"
+
+          # Keep in step with the require-ci ruleset.
+          gh api --paginate "repos/$REPO/commits/$SHA/check-runs?filter=latest&per_page=100" \
+            --jq '.check_runs[]' |
+            jq -es '
+              . as $runs
+              | all("Formatting", "Clippy", "Check (ubuntu-latest)", "Test (ubuntu-latest)";
+                  . as $name
+                  | [$runs[] | select(.name == $name and .app.slug == "github-actions")]
+                  | length > 0 and all(.[]; .conclusion == "success"))' >/dev/null ||
+            skip "required checks have not all succeeded on $SHA"
+
+          # Each maintainer's latest verdict: at least one approval of this
+          # head, and no outstanding request for changes.
+          gh api --paginate "repos/$REPO/pulls/$number/reviews?per_page=100" --jq '.[]' |
+            jq -es --arg sha "$SHA" '
+              [ .[]
+                | select(.user.type == "User"
+                         and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+                         and .state != "COMMENTED") ]
+              | group_by(.user.id) | map(max_by(.submitted_at))
+              | any(.[]; .state == "APPROVED" and .commit_id == $sha)
+                and all(.[]; .state != "CHANGES_REQUESTED")' >/dev/null ||
+            skip "PR #$number is waiting for a maintainer's approval of $SHA"
+
+          # "sha" makes GitHub refuse the merge if the head has moved since.
+          gh api -X PUT "repos/$REPO/pulls/$number/merge" -f merge_method=squash -f sha="$SHA"

@@ -83,20 +83,10 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Extract deterministic program output (printed/emitted lines + return value)
-/// from `lumen run` stdout, stripping ANSI escapes, CRLF, and CLI status lines.
+/// Normalize `lumen run` stdout (ANSI escapes, CRLF). Stdout carries only
+/// program output; CLI status lines go to stderr.
 fn program_output(stdout: &str) -> String {
-    let clean = strip_ansi(stdout).replace("\r\n", "\n");
-    let lines: Vec<&str> = clean
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with("Compiling ")
-                && !trimmed.starts_with("Running ")
-                && !trimmed.contains("Finished in ")
-        })
-        .collect();
-    lines.join("\n").trim().to_string()
+    strip_ansi(stdout).replace("\r\n", "\n").trim().to_string()
 }
 
 fn check_file(file: &Path, cwd: &Path) -> (bool, String, String) {
@@ -266,7 +256,6 @@ end
         "Circle(radius: 5.0)",
         "Msg(code: 200, text: \"hi\")",
         "Point",
-        "",
         "Circle(radius: 5.0)",
     ]
     .join("\n");
@@ -358,7 +347,6 @@ end
         "err(\"boom\")",
         "hi",
         "99",
-        "",
         "hello|hi|ok(\"hello\")|err(\"boom\")",
     ]
     .join("\n");
@@ -432,7 +420,6 @@ end
         "Point",
         "Wrap(Pt(x: 3, y: 4))",
         "mod:Circle(radius: 5.0)|Msg(code: 201, text: \"created\")|Point|Wrap(Pt(x: 3, y: 4))",
-        "",
         "Wrap(Pt(x: 3, y: 4))",
     ]
     .join("\n");
@@ -602,7 +589,6 @@ end
         "val:Pt(Pt(x: 1, y: 2))",
         "fmt:Pt(Pt(x: 1, y: 2))",
         "Pt(Pt(x: 1, y: 2))",
-        "",
         "Pt(Pt(x: 1, y: 2))",
     ]
     .join("\n");
@@ -659,7 +645,6 @@ end
         "fmt:Pt(x: 1, y: 2)|Pt(Pt(x: 1, y: 2))",
         "Pt(x: 1, y: 2)",
         "Pt(Pt(x: 1, y: 2))",
-        "",
         "(Pt(x: 1, y: 2), Pt(Pt(x: 1, y: 2)))",
     ]
     .join("\n");

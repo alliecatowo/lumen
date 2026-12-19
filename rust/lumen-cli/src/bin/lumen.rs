@@ -1166,7 +1166,7 @@ fn cmd_run(
     let source = read_source(file);
     let filename = file.display().to_string();
 
-    println!("{} {}", status_label("Compiling"), bold(&filename));
+    eprintln!("{} {}", status_label("Compiling"), bold(&filename));
     let start = std::time::Instant::now();
     let module = match compile_source_file(file, &source, allow_unstable) {
         Ok(m) => m,
@@ -1207,7 +1207,7 @@ fn cmd_run(
         }
     }
 
-    println!("{} {}", status_label("Running"), cyan(cell));
+    eprintln!("{} {}", status_label("Running"), cyan(cell));
     let mut vm = lumen_runtime::vm::vm::VM::new();
     // Enable tiered JIT: with --jit-threshold=0 (default), eligible cells are
     // compiled to native code on their very first call. Use a higher value to
@@ -1270,14 +1270,17 @@ fn cmd_run(
                     ts.cell_end(cell);
                     ts.end_run();
                     let run_id = ts.run_id().to_string();
-                    println!("{} {}", gray("trace:"), run_id);
+                    eprintln!("{} {}", gray("trace:"), run_id);
                 }
             }
-            println!("\n{}", result.display_pretty_resolved(&vm.strings));
+            // Stdout carries only the program's output; the separator and the
+            // status footer go to stderr so pipes and redirects stay clean.
+            eprintln!();
+            println!("{}", result.display_pretty_resolved(&vm.strings));
             // Show tiered JIT stats if any cells were compiled at runtime
             let jit_stats = vm.jit_stats();
             if jit_stats.cells_compiled > 0 {
-                println!(
+                eprintln!(
                     "{} Finished in {:.4}s (tiered JIT: {} cells compiled, {} native calls)",
                     green("✓"),
                     elapsed.as_secs_f64(),
@@ -1285,7 +1288,7 @@ fn cmd_run(
                     jit_stats.jit_executions,
                 );
             } else {
-                println!("{} Finished in {:.2}s", green("✓"), elapsed.as_secs_f64());
+                eprintln!("{} Finished in {:.2}s", green("✓"), elapsed.as_secs_f64());
             }
         }
         Err(e) => {
@@ -1355,11 +1358,12 @@ fn cmd_trace_show(run_id: &str, trace_dir: &Path, format: TraceShowFormat, verif
     let path = trace_dir.join(format!("{}.jsonl", run_id));
     match read_trace_events(&path) {
         Ok(events) => {
-            println!("{} trace for run {}", status_label("Showing"), cyan(run_id));
+            // Status goes to stderr: stdout is the event stream only.
+            eprintln!("{} trace for run {}", status_label("Showing"), cyan(run_id));
 
             if verify_chain {
                 match verify_trace_chain(&events) {
-                    Ok(()) => println!("{} trace chain verified", green("✓")),
+                    Ok(()) => eprintln!("{} trace chain verified", green("✓")),
                     Err(msg) => {
                         eprintln!("{} {}", red("error:"), msg);
                         std::process::exit(EXIT_ERROR);

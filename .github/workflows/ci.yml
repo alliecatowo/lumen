@@ -20,6 +20,15 @@
 #                    in Chromium and WebKit (desktop and phone projects).
 #                    Uploads traces and the HTML report on failure.
 #
+# Cost control: every job sets timeout-minutes. Pull requests that only touch
+# docs/** or top-level *.md files (SPEC.md excepted: the compiler tests read it)
+# skip the non-required Rust and Node jobs and the macOS/Windows legs; the
+# `changes` job decides. Playground E2E still runs for docs/** changes. The jobs
+# the require-ci ruleset names (Formatting, Clippy, Check (ubuntu-latest),
+# Test (ubuntu-latest)) always run. Never add workflow-level `paths` filters:
+# they would leave those checks unreported and block merging. If `changes`
+# fails or is skipped, everything runs.
+#
 # Adding a new CI job:
 #   - Add a new job below following the existing pattern.
 #   - Toolchains come from mise.toml via jdx/mise-action; put the commands in a
@@ -45,12 +54,51 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      site: ${{ steps.diff.outputs.site }}
+      os: ${{ steps.diff.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          site=true
+          if [ "$EVENT" = pull_request ]; then
+            # HEAD is the PR merge commit, HEAD^1 its base. --no-renames lists
+            # both sides of a move.
+            files="$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)"
+            if [ -n "$files" ]; then
+              grep -Evq '^(docs/.*|[^/]*\.md)$' <<<"$files" || grep -qx 'SPEC.md' <<<"$files" || code=false
+              grep -Evq '^[^/]*\.md$' <<<"$files" || grep -qx 'SPEC.md' <<<"$files" || site=false
+            fi
+          fi
+          os='["ubuntu-latest","macos-latest","windows-latest"]'
+          if [ "$code" = false ]; then os='["ubuntu-latest"]'; fi
+          {
+            echo "code=$code"
+            echo "site=$site"
+            echo "os=$os"
+          } >> "$GITHUB_OUTPUT"
+
   check:
     name: Check
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.os || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -61,10 +109,13 @@ jobs:
 
   test:
     name: Test
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.os || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -76,6 +127,7 @@ jobs:
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -86,6 +138,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -96,7 +149,10 @@ jobs:
 
   examples:
     name: Examples
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -107,7 +163,10 @@ jobs:
 
   lang-ref:
     name: Language Reference
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -118,7 +177,10 @@ jobs:
 
   diag-latency-gate:
     name: LSP Diag Latency Gate
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -129,7 +191,10 @@ jobs:
 
   audit:
     name: Cargo Audit
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -142,7 +207,10 @@ jobs:
 
   vscode-extension:
     name: VS Code Extension (tsc)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -152,7 +220,10 @@ jobs:
 
   workers:
     name: Workers (${{ matrix.worker }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         worker: [registry, transparency-log]
@@ -165,7 +236,10 @@ jobs:
 
   install-script:
     name: install.sh (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -178,7 +252,10 @@ jobs:
 
   wasm:
     name: lumen-wasm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
@@ -191,6 +268,8 @@ jobs:
 
   playground-e2e:
     name: Playground E2E
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.site != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -203,6 +282,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/lumen-wasm
+          # Also restored (never saved) by deploy-sites.yml.
+          shared-key: lumen-wasm-web
       - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
         with:
           version: 'v0.13.1'

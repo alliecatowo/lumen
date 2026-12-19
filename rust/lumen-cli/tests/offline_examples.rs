@@ -119,7 +119,7 @@ const OFFLINE_RUNNABLE_TOP_LEVEL: &[OfflineExampleCase] = &[
     },
     OfflineExampleCase {
         rel_path: "record_validation.lm.md",
-        expected_fragments: &["\n0"],
+        expected_fragments: &["0"],
     },
     OfflineExampleCase {
         rel_path: "role_interpolation.lm.md",
@@ -130,7 +130,7 @@ const OFFLINE_RUNNABLE_TOP_LEVEL: &[OfflineExampleCase] = &[
     },
     OfflineExampleCase {
         rel_path: "role_repro.lm.md",
-        expected_fragments: &["\n0"],
+        expected_fragments: &["0"],
     },
     OfflineExampleCase {
         rel_path: "sorting.lm.md",
@@ -229,7 +229,7 @@ const OFFLINE_RUNNABLE_TOP_LEVEL: &[OfflineExampleCase] = &[
     },
     OfflineExampleCase {
         rel_path: "wasm_hello.lm.md",
-        expected_fragments: &["\n120"],
+        expected_fragments: &["120"],
     },
     OfflineExampleCase {
         rel_path: "where_constraints.lm.md",
@@ -370,9 +370,14 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Normalize `lumen run` stdout by stripping ANSI escapes and dropping only the
-/// final timing / tiered-JIT footer line (`✓ Finished in ...`).
+/// Normalize `lumen run` output by stripping ANSI escapes.
 fn normalize_run_stdout(raw: &str) -> String {
+    strip_ansi(raw).lines().collect::<Vec<_>>().join("\n")
+}
+
+/// Stderr carries the status lines; drop only the timing / tiered-JIT footer
+/// (`✓ Finished in ...`), which legitimately differs between VM and JIT.
+fn normalize_run_stderr(raw: &str) -> String {
     strip_ansi(raw)
         .lines()
         .filter(|line| !line.trim_start().starts_with("✓ Finished in"))
@@ -418,8 +423,8 @@ fn verify_runnable_offline_case(dir: &Path, case: &OfflineExampleCase) {
         case.rel_path
     );
     assert_eq!(
-        strip_ansi(&vm_run.stderr),
-        strip_ansi(&jit_run.stderr),
+        normalize_run_stderr(&vm_run.stderr),
+        normalize_run_stderr(&jit_run.stderr),
         "VM (--no-jit) and default JIT stderr diverged for {}",
         case.rel_path
     );

@@ -33,19 +33,29 @@ export function computeWasmAssetVersion(wasmDir: string): string {
   return hash.digest("hex").slice(0, 16);
 }
 
+// `vitepress dev` serves public/ with revalidation, so it takes no fingerprint:
+// one computed at startup would go stale as soon as the WASM is rebuilt.
+function resolveWasmAssetVersion(wasmDir: string): string {
+  if (!process.argv.includes("build")) {
+    return "";
+  }
+  const version = computeWasmAssetVersion(wasmDir);
+  if (!version) {
+    const message =
+      "[lumen] docs/public/wasm is missing: WASM asset URLs would be unversioned. Run `npm run build:wasm` first.";
+    // A deployed site must never ship unversioned assets; local work may.
+    if (process.env.CI) {
+      throw new Error(message);
+    }
+    console.warn(message);
+  }
+  return version;
+}
+
 const configDir = dirname(fileURLToPath(import.meta.url));
-const wasmAssetVersion = computeWasmAssetVersion(
+const wasmAssetVersion = resolveWasmAssetVersion(
   resolve(configDir, "../public/wasm"),
 );
-if (!wasmAssetVersion) {
-  const message =
-    "[lumen] docs/public/wasm is missing: WASM asset URLs would be unversioned. Run `npm run build:wasm` first.";
-  // A deployed site must never ship unversioned assets; local work may.
-  if (process.env.CI && process.argv.includes("build")) {
-    throw new Error(message);
-  }
-  console.warn(message);
-}
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.

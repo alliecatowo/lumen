@@ -6,12 +6,12 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 INSTALL="$ROOT/scripts/install.sh"
 WORK="$(mktemp -d)"
 SERVER_PID=""
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
-# shellcheck disable=SC2317
 
 FAILED=0
 ok() { printf 'ok   - %s\n' "$1"; }
@@ -83,6 +83,54 @@ mkdir "$WORK/tmpdir"
 TMPDIR="$WORK/tmpdir" sh "$INSTALL" --version v9.9.9 --install-dir "$WORK/cleanup" >/dev/null 2>&1 || true
 TMPDIR="$WORK/tmpdir" sh "$INSTALL" --version v0.0.0-missing --install-dir "$WORK/cleanup2" >/dev/null 2>&1 || true
 if [ -z "$(ls -A "$WORK/tmpdir")" ]; then ok "removes its temp directory (success and failure)"; else bad "removes its temp directory"; fi
+
+# 6. a failed or interrupted upgrade keeps the previous pair and no temp files
+SHIM="$WORK/shim"; mkdir "$SHIM"
+REAL_CP="$(command -v cp)"
+REAL_MV="$(command -v mv)"
+old_pair() {
+  rm -rf "$1"; mkdir -p "$1"
+  for b in lumen lumen-lsp; do
+    printf '#!/bin/sh\necho "%s 1.0.0"\n' "$b" > "$1/$b"; chmod +x "$1/$b"
+  done
+}
+# shellcheck disable=SC2012
+pair_is() {
+  [ "$("$1/lumen")" = "lumen $2" ] && [ "$("$1/lumen-lsp")" = "lumen-lsp $2" ] \
+    && [ "$(ls -A "$1" | tr '\n' ' ')" = "lumen lumen-lsp " ]
+}
+# shim <cp|mv> <source pattern> <action>: replaces the command for matching sources.
+# shellcheck disable=SC2016
+shim() {
+  rm -f "$SHIM/cp" "$SHIM/mv"
+  if [ "$1" = cp ]; then real="$REAL_CP"; else real="$REAL_MV"; fi
+  printf '#!/bin/sh\nfor a in "$@"; do case "$a" in %s) %s ;; esac; done\nexec "%s" "$@"\n' \
+    "$2" "$3" "$real" > "$SHIM/$1"
+  chmod +x "$SHIM/$1"
+}
+upgrade_fails() { # <name> <dir>
+  if PATH="$SHIM:$PATH" sh "$INSTALL" --version v9.9.9 --install-dir "$2" >"$WORK/out6" 2>&1; then
+    bad "$1 (installer succeeded)"; return
+  fi
+  if pair_is "$2" 1.0.0 && grep -Eq "could not|did not finish" "$WORK/out6"; then ok "$1"; else
+    bad "$1"; ls -A "$2"; cat "$WORK/out6"; fi
+}
+
+D="$WORK/upgrade"
+old_pair "$D"; shim cp '*/out/lumen-lsp' 'exit 1'
+upgrade_fails "keeps the old pair when the second copy fails" "$D"
+old_pair "$D"; shim mv '*/.lumen-lsp.new' 'exit 1'
+upgrade_fails "rolls back when the second rename fails" "$D"
+old_pair "$D"; shim mv '*/.lumen.new' "\"$REAL_MV\" \"\$@\"; kill -TERM \$PPID; exit 0"
+upgrade_fails "rolls back when terminated between renames" "$D"
+if sh "$INSTALL" --version v9.9.9 --install-dir "$D" >"$WORK/out7" 2>&1 && pair_is "$D" 9.9.9; then
+  ok "a retry upgrades cleanly"; else bad "a retry upgrades cleanly"; cat "$WORK/out7"; fi
+
+D="$WORK/fresh"; shim mv '*/.lumen-lsp.new' 'exit 1'
+if PATH="$SHIM:$PATH" sh "$INSTALL" --version v9.9.9 --install-dir "$D" >"$WORK/out8" 2>&1; then
+  bad "a failed fresh install leaves nothing"
+elif [ -z "$(ls -A "$D")" ]; then ok "a failed fresh install leaves nothing"; else
+  bad "a failed fresh install leaves nothing"; ls -A "$D"; fi
 
 [ "$FAILED" = 0 ] && echo "all install.sh tests passed"
 exit "$FAILED"

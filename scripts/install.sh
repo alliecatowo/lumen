@@ -93,8 +93,50 @@ esac
 
 BASE="${LUMEN_RELEASE_BASE:-https://github.com/$REPO/releases/download/$VERSION}"
 
+# Install state read by cleanup: "" = install dir untouched, "staging" = temp
+# copies may exist, "swapping" = binaries are being replaced.
+PHASE=""
+
+# A binary has been swapped once its staged copy is gone; put the old one back.
+rollback() {
+  for bin in lumen lumen-lsp; do
+    [ ! -e "$INSTALL_DIR/.$bin$EXE.new" ] || continue
+    old="$INSTALL_DIR/.$bin$EXE.old"
+    if [ -e "$old" ] || [ -L "$old" ]; then
+      mv -f "$old" "$INSTALL_DIR/$bin$EXE" || {
+        printf 'could not restore %s; the previous copy is at %s\n' "$INSTALL_DIR/$bin$EXE" "$old" >&2
+        KEEP_OLD="$old"
+      }
+    else
+      rm -f "$INSTALL_DIR/$bin$EXE"
+    fi
+  done
+}
+
+cleanup() {
+  status=$?
+  trap '' HUP INT TERM
+  set +e
+  KEEP_OLD=""
+  if [ "$PHASE" = "swapping" ]; then
+    printf 'Install did not finish; restoring the previous lumen and lumen-lsp.\n' >&2
+    rollback
+  fi
+  if [ -n "$PHASE" ]; then
+    for bin in lumen lumen-lsp; do
+      rm -f "$INSTALL_DIR/.$bin$EXE.new"
+      [ "$INSTALL_DIR/.$bin$EXE.old" = "$KEEP_OLD" ] || rm -f "$INSTALL_DIR/.$bin$EXE.old"
+    done
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$status"
+}
+
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 info "Downloading Lumen $VERSION for $PLATFORM-$ARCH_NAME..."
 curl -fsSL -o "$TMP_DIR/$ASSET" "$BASE/$ASSET" \
@@ -150,12 +192,30 @@ fi
 mkdir -p "$INSTALL_DIR" || fail "cannot create $INSTALL_DIR"
 [ -w "$INSTALL_DIR" ] || fail "$INSTALL_DIR is not writable; re-run with --install-dir <dir> or with sudo"
 
-# Move into place via temp names so an interrupted install never leaves a half-written binary.
+# lumen and lumen-lsp are replaced as a pair: stage both and keep copies of the
+# old ones before renaming anything, so a failure leaves the previous pair.
 for bin in lumen lumen-lsp; do
-  cp "$TMP_DIR/out/$bin$EXE" "$INSTALL_DIR/.$bin$EXE.new"
-  chmod +x "$INSTALL_DIR/.$bin$EXE.new"
-  mv -f "$INSTALL_DIR/.$bin$EXE.new" "$INSTALL_DIR/$bin$EXE"
+  [ ! -d "$INSTALL_DIR/$bin$EXE" ] || fail "$INSTALL_DIR/$bin$EXE is a directory"
 done
+PHASE="staging"
+for bin in lumen lumen-lsp; do
+  target="$INSTALL_DIR/$bin$EXE"
+  new="$INSTALL_DIR/.$bin$EXE.new"
+  old="$INSTALL_DIR/.$bin$EXE.old"
+  rm -f "$new" "$old" || fail "could not remove leftover temp files in $INSTALL_DIR"
+  { cp "$TMP_DIR/out/$bin$EXE" "$new" && chmod +x "$new"; } \
+    || fail "could not copy $bin$EXE into $INSTALL_DIR (disk full?); nothing was changed"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    # -R keeps a symlinked binary as a symlink.
+    cp -Rp "$target" "$old" || fail "could not back up $target; nothing was changed"
+  fi
+done
+PHASE="swapping"
+for bin in lumen lumen-lsp; do
+  mv -f "$INSTALL_DIR/.$bin$EXE.new" "$INSTALL_DIR/$bin$EXE" \
+    || fail "could not replace $INSTALL_DIR/$bin$EXE (is it in use?)"
+done
+PHASE="staging"
 
 printf '\n%bLumen %s installed to %s%b\n' "$GREEN" "$VERSION" "$INSTALL_DIR" "$NC"
 

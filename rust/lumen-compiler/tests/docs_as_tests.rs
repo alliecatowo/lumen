@@ -54,10 +54,34 @@ fn docs_directive_no_test() {
 }
 
 #[test]
-fn docs_directive_unknown_defaults_to_compile_ok() {
-    assert_eq!(
-        DocExtractor::parse_directive("unknown-thing"),
-        DocDirective::CompileOk
+fn docs_directive_misspellings_are_invalid() {
+    for typo in [
+        "unknown-thing",
+        "run_ok",
+        "skp",
+        "notest",
+        "compile-error(TypeMismatch",
+        "compile-error TypeMismatch",
+        "compile-errors(TypeMismatch)",
+        "run-ok skip",
+    ] {
+        let directive = DocExtractor::parse_directive(typo);
+        assert!(
+            matches!(&directive, DocDirective::Invalid(m) if m.contains(typo)),
+            "{typo}: {directive:?}"
+        );
+    }
+}
+
+#[test]
+fn docs_misspelled_directive_fails_at_the_fence() {
+    let md = "intro\n\n```lumen skp\npseudo code\n```\n\n```lumen\ncell main() -> Int\n  return 1\nend\n```\n";
+    let summary = DocTestRunner::run_all(&DocExtractor::extract_blocks(md, "doc.md"));
+    assert_eq!((summary.passed, summary.failed, summary.skipped), (1, 1, 0));
+    let report = DocTestRunner::format_failures(&summary);
+    assert!(
+        report.starts_with("FAIL doc.md:3 - unrecognized doc-test directive 'skp'"),
+        "{report}"
     );
 }
 

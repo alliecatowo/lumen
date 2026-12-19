@@ -25,7 +25,8 @@ pub enum DocDirective {
     Skip,
     /// This block is not a test (e.g., pseudo-code).
     NoTest,
-    /// The block cannot be tested as written (missing closing fence). Always fails, with the contained diagnostic.
+    /// The block cannot be tested as written (unrecognized directive or
+    /// missing closing fence). Always fails, with the contained diagnostic.
     Invalid(String),
 }
 
@@ -182,27 +183,28 @@ impl DocExtractor {
     }
 
     /// Parse a directive string from the code block info line.
+    ///
+    /// An empty string means [`DocDirective::CompileOk`]; unrecognized text
+    /// yields [`DocDirective::Invalid`].
     pub fn parse_directive(info_string: &str) -> DocDirective {
-        let trimmed = info_string.trim();
-        if trimmed.is_empty() || trimmed == "compile-ok" {
-            DocDirective::CompileOk
-        } else if let Some(rest) = trimmed.strip_prefix("compile-error") {
-            let rest = rest.trim();
-            if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                DocDirective::CompileError(inner.to_string())
-            } else {
-                // compile-error without parens: expect any compile error
-                DocDirective::CompileError(String::new())
-            }
-        } else if trimmed == "run-ok" {
-            DocDirective::RunOk
-        } else if trimmed == "skip" {
-            DocDirective::Skip
-        } else if trimmed == "no-test" {
-            DocDirective::NoTest
-        } else {
-            // Unknown directive, default to CompileOk
-            DocDirective::CompileOk
+        match info_string.trim() {
+            "" | "compile-ok" => DocDirective::CompileOk,
+            // Without parens: expect any compile error.
+            "compile-error" => DocDirective::CompileError(String::new()),
+            "run-ok" => DocDirective::RunOk,
+            "skip" => DocDirective::Skip,
+            "no-test" => DocDirective::NoTest,
+            other => other
+                .strip_prefix("compile-error")
+                .and_then(|rest| rest.trim_start().strip_prefix('('))
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(|expected| DocDirective::CompileError(expected.to_string()))
+                .unwrap_or_else(|| {
+                    DocDirective::Invalid(format!(
+                        "unrecognized doc-test directive '{other}' (expected compile-ok, \
+                         compile-error, compile-error(TEXT), run-ok, skip or no-test)"
+                    ))
+                }),
         }
     }
 }

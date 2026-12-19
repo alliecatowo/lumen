@@ -231,10 +231,10 @@ fn format_value_resolved(value: &Value, strings: &StringTable, quoted: bool) -> 
                 // Named-field enum variants lower to `Value::Union` wrapping a synthetic
                 // `Value::Record` whose `type_name` equals the variant tag; format the inner
                 // record directly to avoid double-wrapping (e.g., `Circle(Circle(radius: 5.0))`).
-                // Matches `Value::as_string_resolved`: a positional enum variant whose tag matches
-                // a wrapped record's `type_name` shares this runtime representation until
-                // variant-kind metadata is tracked in LIR/VM.
-                Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                // A positional variant wrapping a same-named record keeps its wrapper.
+                Value::Record(r)
+                    if u.is_named_fields && resolved_tag == Some(r.type_name.as_str()) =>
+                {
                     format_value_resolved(&u.payload, strings, true)
                 }
                 payload => format!("{}({})", tag, format_value_resolved(payload, strings, true)),
@@ -2708,6 +2708,7 @@ end
         ));
         let u = Value::Union(lumen_runtime::vm::values::UnionValue {
             tag: 9999,
+            is_named_fields: true,
             payload: std::sync::Arc::new(rec),
         });
         assert_eq!(

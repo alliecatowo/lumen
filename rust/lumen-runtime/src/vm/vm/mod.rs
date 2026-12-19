@@ -9161,6 +9161,8 @@ end
         assert_eq!(result, Value::Int(1035));
     }
 
+    #[test]
+
     fn test_new_named_union_opcode_and_register_validation() {
         let make_union_cell = |name: &str, op: OpCode| LirCell {
             name: name.into(),

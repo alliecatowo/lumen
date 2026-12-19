@@ -91,14 +91,24 @@ impl UnionValue {
     }
 }
 
+/// Marks a named-field variant in the serialized tag of a [`UnionValue`].
+const NAMED_FIELDS_BIT: u32 = 1 << 31;
+
 impl Serialize for UnionValue {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         // Keep the 2-field wire format (`tag`, `payload`) for bincode `Value`
-        // compatibility across idempotency/versioning caches.
+        // compatibility across idempotency/versioning caches. `is_named_fields`
+        // travels in the tag's high bit, which interned IDs never reach, so
+        // older data decodes unchanged.
         let mut s = serializer.serialize_struct("UnionValue", 2)?;
         // Serialize the intern ID as-is; the deserializer will re-intern.
-        s.serialize_field("tag", &self.tag)?;
+        let flag = if self.is_named_fields {
+            NAMED_FIELDS_BIT
+        } else {
+            0
+        };
+        s.serialize_field("tag", &(self.tag | flag))?;
         s.serialize_field("payload", &self.payload)?;
         s.end()
     }
@@ -113,8 +123,8 @@ impl<'de> Deserialize<'de> for UnionValue {
         }
         let h = Helper::deserialize(deserializer)?;
         Ok(UnionValue {
-            tag: h.tag,
-            is_named_fields: false,
+            tag: h.tag & !NAMED_FIELDS_BIT,
+            is_named_fields: h.tag & NAMED_FIELDS_BIT != 0,
             payload: Arc::new(h.payload),
         })
     }
@@ -1628,5 +1638,19 @@ mod tests {
 
         let unresolved_unit = Value::Union(UnionValue::positional(9999, Value::Null));
         assert_eq!(unresolved_unit.display_pretty_resolved(&table), "<unknown>");
+    }
+
+    #[test]
+    fn test_union_serde_round_trip_keeps_named_fields_flag() {
+        for u in [
+            UnionValue::named(7, Value::Int(1)),
+            UnionValue::positional(7, Value::Int(1)),
+        ] {
+            let bytes = bincode::serde::encode_to_vec(&u, bincode::config::legacy()).unwrap();
+            let (back, _): (UnionValue, usize) =
+                bincode::serde::decode_from_slice(&bytes, bincode::config::legacy()).unwrap();
+            assert_eq!(back.tag, u.tag);
+            assert_eq!(back.is_named_fields, u.is_named_fields);
+        }
     }
 }

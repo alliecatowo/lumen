@@ -12,6 +12,8 @@
     "docs:build": "vitepress build ."
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.2",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "nuxt": "^4.7.1",
     "vue": "^3.5.47",
     "vue-router": "^5.5.1"

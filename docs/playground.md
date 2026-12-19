@@ -1,15 +1,24 @@
 ---
 layout: page
 title: Playground
+pageClass: playground-page
 ---
+
+<div class="vp-doc">
 
 # Playground
 
 Try Lumen directly in your browser. Edit the code and click **Run** to see the results.
 
+</div>
+
 <WasmPlayground />
 
+<div class="vp-doc">
+
 ## Quick Examples
+
+</div>
 
 <ExampleBlock title="Hello World" :initialOpen="true">
 
@@ -103,6 +112,8 @@ end
 
 </ExampleBlock>
 
+<div class="vp-doc">
+
 ## Running Locally
 
 To run Lumen on your machine:
@@ -126,3 +137,5 @@ lumen run hello.lm.md
 
 - [Hello World](./examples/hello-world) — Basic program
 - [AI Chat](./examples/ai-chat) — AI-powered chatbot
+
+</div>

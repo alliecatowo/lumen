@@ -32,42 +32,52 @@ const builtins = new Set([
 
 interface LumenState {
   inString: boolean;
-  inInterpolation: number;
+  // One entry per open "{...}" interpolation: the count of unclosed braces
+  // inside it. StreamLanguage's default copyState clones this array.
+  interpolations: number[];
+}
+
+// Consumes string text up to the closing quote, an interpolation, or line end.
+function tokenString(stream: StringStream, state: LumenState): string {
+  while (!stream.eol()) {
+    const ch = stream.next();
+    if (ch === "\\") {
+      stream.next(); // skip escaped char
+    } else if (ch === "{") {
+      state.interpolations.push(0);
+      state.inString = false;
+      break;
+    } else if (ch === '"') {
+      state.inString = false;
+      break;
+    }
+  }
+  return "string";
 }
 
 const lumenStreamParser = {
   name: "lumen",
   startState(): LumenState {
-    return { inString: false, inInterpolation: 0 };
+    return { inString: false, interpolations: [] };
   },
   token(stream: StringStream, state: LumenState): string | null {
-    // Inside string interpolation
-    if (state.inInterpolation > 0 && !state.inString) {
-      if (stream.peek() === "}") {
-        state.inInterpolation--;
-        stream.next();
-        return "string";
-      }
-      // Tokenize interpolation contents normally
-      return tokenNormal(stream, state);
-    }
+    if (state.inString) return tokenString(stream, state);
 
-    // Inside a string
-    if (state.inString) {
-      while (!stream.eol()) {
-        const ch = stream.next();
-        if (ch === "\\") {
-          stream.next(); // skip escaped char
-        } else if (ch === "{") {
-          state.inInterpolation++;
-          state.inString = false;
-          return "string";
-        } else if (ch === '"') {
-          state.inString = false;
+    // Inside string interpolation: braces may nest, and the brace that closes
+    // the interpolation returns to the surrounding string.
+    const open = state.interpolations.length - 1;
+    if (open >= 0) {
+      if (stream.peek() === "{") {
+        state.interpolations[open]++;
+      } else if (stream.peek() === "}") {
+        if (state.interpolations[open] === 0) {
+          stream.next();
+          state.interpolations.pop();
+          state.inString = true;
           return "string";
         }
+        state.interpolations[open]--;
       }
-      return "string";
     }
 
     return tokenNormal(stream, state);
@@ -91,21 +101,7 @@ function tokenNormal(stream: StringStream, state: LumenState): string | null {
   if (stream.peek() === '"') {
     stream.next();
     state.inString = true;
-    // Read until end of string or interpolation
-    while (!stream.eol()) {
-      const ch = stream.next();
-      if (ch === "\\") {
-        stream.next();
-      } else if (ch === "{") {
-        state.inInterpolation++;
-        state.inString = false;
-        return "string";
-      } else if (ch === '"') {
-        state.inString = false;
-        return "string";
-      }
-    }
-    return "string";
+    return tokenString(stream, state);
   }
 
   // Numbers

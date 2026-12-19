@@ -11,7 +11,8 @@ name: Publish Ecosystem
 on:
   push:
     tags:
-      - 'v*'
+      # Digit required so extension tags (vscode-v*) do not match.
+      - 'v[0-9]*'
   # v0.5.0 is already tagged (and tags pushed by auto-release with GITHUB_TOKEN
   # do not trigger workflows), so publishing is also a manual run:
   #   gh workflow run publish.yml -R alliecatowo/lumen -f target=crates

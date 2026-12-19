@@ -772,15 +772,27 @@ fn wrap_as_source(input: &str, session_state: &SessionState) -> String {
     }
 }
 
-/// Evaluate input: compile and run, printing the result.
-fn eval_input(input: &str, session_state: &mut SessionState) {
+/// Outcome of evaluating a single REPL input.
+#[derive(Debug, PartialEq, Eq)]
+enum EvalOutcome {
+    Defined,
+    Silent,
+    Value {
+        formatted: String,
+        type_name: &'static str,
+    },
+    CompileError(String),
+    RuntimeError(String),
+}
+
+/// Evaluate input and return a structured outcome for display or testing.
+fn eval_input_outcome(input: &str, session_state: &mut SessionState) -> EvalOutcome {
     let source = wrap_as_source(input, session_state);
 
     let module = match lumen_compiler::compile(&source) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("{} {}", red("Error:"), e);
-            return;
+            return EvalOutcome::CompileError(e.to_string());
         }
     };
 
@@ -793,8 +805,7 @@ fn eval_input(input: &str, session_state: &mut SessionState) {
     }
 
     if is_definition {
-        println!("{}", gray("(defined)"));
-        return;
+        return EvalOutcome::Defined;
     }
 
     // Find the entry cell — prefer "main" (synthesized from top-level stmts)
@@ -806,8 +817,7 @@ fn eval_input(input: &str, session_state: &mut SessionState) {
         module.cells[0].name.clone()
     } else {
         // Definition-only input (records, enums, etc.) — nothing to execute
-        println!("{}", gray("(defined)"));
-        return;
+        return EvalOutcome::Defined;
     };
 
     let registry = lumen_runtime::tools::ProviderRegistry::new();
@@ -818,12 +828,34 @@ fn eval_input(input: &str, session_state: &mut SessionState) {
     match vm.execute(&entry, vec![]) {
         Ok(result) => {
             // Don't print Null for side-effect-only statements
-            if !matches!(result, Value::Null) {
-                let type_name = value_type_name(&result);
-                println!("{} {}", result, gray(&format!(": {}", type_name)));
+            if matches!(result, Value::Null) {
+                EvalOutcome::Silent
+            } else {
+                EvalOutcome::Value {
+                    formatted: result.display_pretty_resolved(&vm.strings),
+                    type_name: value_type_name(&result),
+                }
             }
         }
-        Err(e) => {
+        Err(e) => EvalOutcome::RuntimeError(e.to_string()),
+    }
+}
+
+/// Evaluate input: compile and run, printing the result.
+fn eval_input(input: &str, session_state: &mut SessionState) {
+    match eval_input_outcome(input, session_state) {
+        EvalOutcome::Defined => println!("{}", gray("(defined)")),
+        EvalOutcome::Silent => {}
+        EvalOutcome::Value {
+            formatted,
+            type_name,
+        } => {
+            println!("{} {}", formatted, gray(&format!(": {}", type_name)));
+        }
+        EvalOutcome::CompileError(e) => {
+            eprintln!("{} {}", red("Error:"), e);
+        }
+        EvalOutcome::RuntimeError(e) => {
             eprintln!("{} {}", red("Runtime error:"), e);
         }
     }
@@ -890,7 +922,11 @@ fn cmd_load(path: &str) {
         Ok(result) => {
             if !matches!(result, Value::Null) {
                 let type_name = value_type_name(&result);
-                println!("{} {}", result, gray(&format!(": {}", type_name)));
+                println!(
+                    "{} {}",
+                    result.display_pretty_resolved(&vm.strings),
+                    gray(&format!(": {}", type_name))
+                );
             }
         }
         Err(e) => {
@@ -1169,7 +1205,11 @@ fn cmd_time(expr: &str, session_state: &SessionState) {
             let total_time = compile_start.elapsed();
             if !matches!(result, Value::Null) {
                 let type_name = value_type_name(&result);
-                println!("{} {}", result, gray(&format!(": {}", type_name)));
+                println!(
+                    "{} {}",
+                    result.display_pretty_resolved(&vm.strings),
+                    gray(&format!(": {}", type_name))
+                );
             }
             println!(
                 "{}",
@@ -1396,5 +1436,71 @@ mod tests {
         let rendered = render_doc("length", &state).expect("intrinsic doc");
         assert!(rendered.contains("Intrinsic `len`"));
         assert!(rendered.contains("Alias: `length` resolves to `len`"));
+    }
+
+    #[test]
+    fn test_eval_input_formats_resolved_unions_and_controls() {
+        let mut state = SessionState::default();
+
+        assert_eq!(
+            eval_input_outcome("record Pt\n  x: Int\n  y: Int\nend", &mut state),
+            EvalOutcome::Defined
+        );
+        assert_eq!(
+            eval_input_outcome(
+                "enum Shape\n  Circle(radius: Float)\n  Msg(code: Int, text: String)\n  Wrap(Pt)\n  Point\nend",
+                &mut state
+            ),
+            EvalOutcome::Defined
+        );
+        assert_eq!(
+            eval_input_outcome(
+                "enum Node\n  Cons(value: Int, next: Node)\n  Nil\nend",
+                &mut state
+            ),
+            EvalOutcome::Defined
+        );
+        assert_eq!(
+            eval_input_outcome("enum SameWrap\n  Pt(Pt)\nend", &mut state),
+            EvalOutcome::Defined
+        );
+
+        let cases = [
+            ("Circle(radius: 5.0)", "Circle(radius: 5.0)", "Union"),
+            (
+                "Msg(code: 200, text: \"hi\")",
+                "Msg(code: 200, text: \"hi\")",
+                "Union",
+            ),
+            ("Point", "Point", "Union"),
+            ("Wrap(Pt(x: 1, y: 2))", "Wrap(Pt(x: 1, y: 2))", "Union"),
+            ("SameWrap.Pt(Pt(x: 1, y: 2))", "Pt(Pt(x: 1, y: 2))", "Union"),
+            (
+                "Cons(value: 1, next: Cons(value: 2, next: Nil))",
+                "Cons(next: Cons(next: Nil, value: 2), value: 1)",
+                "Union",
+            ),
+            ("\"hello\"", "hello", "String"),
+            ("[\"a\", \"b\"]", "[\"a\", \"b\"]", "List"),
+            ("Pt(x: 3, y: 4)", "Pt(x: 3, y: 4)", "Record"),
+            ("5.0", "5.0", "Float"),
+        ];
+
+        for (expr, expected_display, expected_type) in cases {
+            match eval_input_outcome(expr, &mut state) {
+                EvalOutcome::Value {
+                    formatted,
+                    type_name,
+                } => {
+                    assert!(
+                        !formatted.contains("<union:"),
+                        "unexpected unresolved union tag for `{expr}`: {formatted}"
+                    );
+                    assert_eq!(formatted, expected_display, "expr: {expr}");
+                    assert_eq!(type_name, expected_type, "expr: {expr}");
+                }
+                other => panic!("expected EvalOutcome::Value for `{expr}`, got {other:?}"),
+            }
+        }
     }
 }

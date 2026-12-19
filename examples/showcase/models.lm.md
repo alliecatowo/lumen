@@ -3,7 +3,7 @@
 Shared data types for the showcase project.
 
 ```lumen
-type TaskId = String
+pub type TaskId = String
 
 pub record Task
   id: TaskId

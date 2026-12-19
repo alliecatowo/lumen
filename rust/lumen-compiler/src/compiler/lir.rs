@@ -31,12 +31,13 @@ pub enum OpCode {
     MoveOwn = 0x0C,  // A, B:  move register B to A (B becomes Null) — used when B is dead after
 
     // Data construction
-    NewList = 0x06,   // A, B:  create list from B values at A+1..
-    NewMap = 0x07,    // A, B:  create map from B kv pairs at A+1..
-    NewRecord = 0x08, // A, Bx: create record of type Bx
-    NewUnion = 0x09,  // A, B, C: create union tag=B payload=C
-    NewTuple = 0x0A,  // A, B:  create tuple from B values at A+1..
-    NewSet = 0x0B,    // A, B:  create set from B values at A+1..
+    NewList = 0x06,       // A, B:  create list from B values at A+1..
+    NewMap = 0x07,        // A, B:  create map from B kv pairs at A+1..
+    NewRecord = 0x08,     // A, Bx: create record of type Bx
+    NewUnion = 0x09,      // A, B, C: create union tag=B payload=C
+    NewTuple = 0x0A,      // A, B:  create tuple from B values at A+1..
+    NewSet = 0x0B,        // A, B:  create set from B values at A+1..
+    NewNamedUnion = 0x0D, // A, B, C: create named-field union tag=B payload=C
 
     // Access
     GetField = 0x10, // A, B, C: A = B.field[C]

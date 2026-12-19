@@ -5,7 +5,6 @@
 use lumen_compiler::compile;
 use lumen_runtime::vm::values::{UnionValue, Value};
 use lumen_runtime::vm::vm::VM;
-use std::sync::Arc;
 
 /// Helper: wrap raw Lumen code in markdown, compile, run `main`, return the VM and result.
 fn run_main_with_vm(source: &str) -> (VM, Value) {
@@ -18,17 +17,11 @@ fn run_main_with_vm(source: &str) -> (VM, Value) {
 }
 
 fn ok_int(tag_ok: u32, n: i64) -> Value {
-    Value::Union(UnionValue {
-        tag: tag_ok,
-        payload: Arc::new(Value::Int(n)),
-    })
+    Value::Union(UnionValue::positional(tag_ok, Value::Int(n)))
 }
 
 fn ok_float(tag_ok: u32, f: f64) -> Value {
-    Value::Union(UnionValue {
-        tag: tag_ok,
-        payload: Arc::new(Value::Float(f)),
-    })
+    Value::Union(UnionValue::positional(tag_ok, Value::Float(f)))
 }
 
 fn is_err_union(tag_err: u32, v: &Value) -> bool {

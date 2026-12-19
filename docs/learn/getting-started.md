@@ -10,7 +10,7 @@ Make sure you have [installed Lumen](./installation).
 
 Create a file called `hello.lm.md`:
 
-```markdown
+````markdown
 # My First Lumen Program
 
 This is a simple hello world example.
@@ -20,7 +20,7 @@ cell main() -> String
   return "Hello, World!"
 end
 ```
-```
+````
 
 ## Run It
 

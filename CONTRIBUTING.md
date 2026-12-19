@@ -35,13 +35,47 @@ Agentic contributions are still expected to meet normal engineering standards:
 1. Open an issue (or reference an existing one) describing the intended change.
    Use the relevant issue template for consistency.
 2. Use your agent workflow to implement the change.
-3. Run checks locally (at minimum: `cargo test --workspace`).
+3. Run checks locally with the same tasks CI uses (see [Local checks](#local-checks)).
 4. Submit a PR with:
    - concise summary,
    - motivation,
    - testing evidence,
    - any follow-up work.
    Use the PR template at `.github/pull_request_template.md`.
+
+## Local checks
+
+CI gets its toolchains and commands from [`mise.toml`](mise.toml). Install [mise](https://mise.jdx.dev/getting-started.html), then from the repository root:
+
+```sh
+mise trust
+mise install
+```
+
+Run these before every PR; they cover the checks required to merge, plus `lumen-wasm`, which is outside the Cargo workspace:
+
+```sh
+mise run fmt
+mise run clippy
+mise run check      # workspace and lumen-wasm
+mise run test       # workspace tests only
+mise run wasm-test  # lumen-wasm tests
+```
+
+Run the others when your change touches what they cover:
+
+| Command | Covers |
+| --- | --- |
+| `mise run examples` | `examples/*.lm.md` |
+| `mise run lang-ref` | language reference generation |
+| `mise run diag-latency` | LSP diagnostic latency |
+| `mise run audit` | Rust advisories (needs `cargo-audit`) |
+| `mise run vscode` | VS Code extension |
+| `mise run worker-test registry` | registry worker |
+| `mise run worker-test transparency-log` | transparency log worker |
+| `mise run playground-build` | WASM assets and docs site (needs `wasm-pack` 0.13.1) |
+| `mise run playground-browsers` | Playwright browsers for the playground tests |
+| `mise run playground-e2e` | playground tests, after the two commands above |
 
 ## Automated pull request reviews
 

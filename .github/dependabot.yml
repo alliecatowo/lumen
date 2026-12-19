@@ -18,7 +18,10 @@ updates:
   - /
   - /docs
   - /editors/vscode
+  - /tree-sitter-lumen
   - /wares-site
+  - /workers/registry
+  - /workers/transparency-log
   schedule:
     interval: weekly
   groups:
@@ -31,7 +34,10 @@ updates:
   # or `vsce package` refuses to build the extension.
   - dependency-name: "@types/vscode"
 - package-ecosystem: cargo
-  directory: /
+  directories:
+  - /
+  # Excluded from the workspace, with its own Cargo.lock.
+  - /rust/lumen-wasm
   schedule:
     interval: weekly
   groups:

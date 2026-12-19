@@ -282,6 +282,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/lumen-wasm
+          # Also restored (never saved) by deploy-sites.yml.
+          shared-key: lumen-wasm-web
       - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
         with:
           version: 'v0.13.1'

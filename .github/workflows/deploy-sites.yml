@@ -12,6 +12,17 @@ on:
       - 'docs/**'
       - 'wares-site/**'
       - 'rust/lumen-wasm/**'
+      # Compiled into the playground WASM.
+      - 'rust/lumen-compiler/**'
+      - 'rust/lumen-runtime/**'
+      - 'Cargo.toml'
+      # Highlighting grammar imported by the docs config.
+      - 'editors/vscode/syntaxes/lumen.tmLanguage.json'
+      # Toolchain versions, the locked Wrangler and the publish-time unpacker.
+      - 'mise.toml'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/unpack-site.py'
       - '.github/workflows/deploy-sites.yml'
   workflow_dispatch:
 
@@ -30,6 +41,7 @@ jobs:
       github.workflow_sha == github.sha &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment:
       name: workers-deploy
       deployment: false
@@ -52,6 +64,7 @@ jobs:
     needs: configured
     if: needs.configured.outputs.enabled == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       DOCS_BASE: /
     steps:
@@ -61,6 +74,12 @@ jobs:
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           install_args: rust node
+      # Restore only: CI's Playground E2E job on main saves this cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust/lumen-wasm
+          shared-key: lumen-wasm-web
+          save-if: false
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
         with:
@@ -74,9 +93,6 @@ jobs:
             exit 1
           fi
           wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          install_args: node
       - name: Build docs
         run: npm ci && npm run docs:build
         working-directory: docs
@@ -95,6 +111,7 @@ jobs:
     needs: configured
     if: needs.configured.outputs.enabled == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -119,6 +136,7 @@ jobs:
     name: Docs -> lumen-lang.com
     needs: build-docs
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: workers-deploy
     env:
       SITE_ARTIFACT: ${{ needs.build-docs.outputs.artifact }}
@@ -166,6 +184,7 @@ jobs:
     name: Wares UI -> wares.lumen-lang.com
     needs: build-wares
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: workers-deploy
     env:
       SITE_ARTIFACT: ${{ needs.build-wares.outputs.artifact }}

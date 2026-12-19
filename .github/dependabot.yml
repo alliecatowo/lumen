@@ -1,6 +1,7 @@
-# Weekly version updates. Minor and patch bumps are grouped into one PR and
-# auto-merged by .github/workflows/dependabot-automerge.yml once required CI is
-# green; major bumps arrive as separate PRs labelled `major-update`.
+# Weekly version updates. Minor and patch bumps are grouped into one PR, which
+# .github/workflows/dependabot-automerge.yml merges once required CI is green
+# and a maintainer has approved it; major bumps arrive as separate PRs that it
+# labels `major-update`.
 version: 2
 updates:
 - package-ecosystem: github-actions

@@ -56,6 +56,10 @@ run = [
   "cargo check --locked --manifest-path rust/lumen-wasm/Cargo.toml --target wasm32-unknown-unknown",
 ]
 
+[tasks.semver]
+description = "Enforce SemVer on workspace versions and, on a version bump, on the library APIs"
+run = "python3 scripts/check-versions.py --api"
+
 [tasks.vscode]
 description = "Type-check and test the VS Code extension"
 dir = "editors/vscode"

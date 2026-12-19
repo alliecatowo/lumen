@@ -1,0 +1,30 @@
+# Maintainer: alliecatowo <https://github.com/alliecatowo>
+#
+# Not yet on the AUR. To publish (needs the maintainer's AUR account), or to
+# update for a new release: set pkgver, run `updpkgsums` and
+# `makepkg --printsrcinfo > .SRCINFO`, then push both files to
+# ssh://aur@aur.archlinux.org/lumen-lang-bin.git
+
+pkgname=lumen-lang-bin
+pkgver=0.7.0
+pkgrel=1
+pkgdesc='Markdown-native, statically typed language for AI-native workflows (prebuilt binaries)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/alliecatowo/lumen'
+license=('MIT')
+depends_aarch64=('glibc' 'gcc-libs')
+provides=('lumen-lang')
+# The unrelated `lumen` backlight tool also installs /usr/bin/lumen.
+conflicts=('lumen-lang' 'lumen')
+_release="$url/releases/download/v$pkgver"
+source=("LICENSE-$pkgver::https://raw.githubusercontent.com/alliecatowo/lumen/v$pkgver/LICENSE")
+source_x86_64=("lumen-$pkgver-x86_64.tar.gz::$_release/lumen-linux-x64-musl.tar.gz")
+source_aarch64=("lumen-$pkgver-aarch64.tar.gz::$_release/lumen-linux-arm64.tar.gz")
+sha256sums=('ad832c3fd3023766049c49460d938b89ec04e856536e98aef800be6ca1fe8577')
+sha256sums_x86_64=('245cb00fd3080802494ad8eecf85dd5af5510aa343a1e56023c48a21035fa152')
+sha256sums_aarch64=('438d6d856f9e22c392c5f22fe828c87ac0b6c953a2b201548139060dd87c3921')
+
+package() {
+  install -Dm755 lumen lumen-lsp -t "$pkgdir/usr/bin"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

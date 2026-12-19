@@ -1,0 +1,20 @@
+# Nightly builds of main for every release platform, kept as workflow artifacts
+# (no tags, no GitHub release, nothing published).
+name: Nightly
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'alliecatowo/lumen'
+    uses: ./.github/workflows/build-binaries.yml

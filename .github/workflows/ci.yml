@@ -15,6 +15,10 @@
 #   6. lang-ref    — Verifies `lumen lang-ref` generates without errors.
 #   7. diag-latency-gate — LSP diagnostic latency benchmark must stay under
 #                    the p95 threshold (currently 8ms, 120 iterations).
+#   8. playground-e2e — Builds the lumen-wasm docs assets and the VitePress site,
+#                    then runs the Playwright tests in docs/tests/e2e against it
+#                    in Chromium and WebKit (desktop and phone projects).
+#                    Uploads traces and the HTML report on failure.
 #
 # Adding a new CI job:
 #   - Add a new job below following the existing pattern.
@@ -184,3 +188,33 @@ jobs:
         with:
           workspaces: rust/lumen-wasm
       - run: mise run wasm-test
+
+  playground-e2e:
+    name: Playground E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          install_args: rust node
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust/lumen-wasm
+      - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: 'v0.13.1'
+      - run: mise run playground-build
+      - run: mise run playground-browsers
+      - run: mise run playground-e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playground-e2e-results
+          path: |
+            docs/test-results/
+            docs/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 14

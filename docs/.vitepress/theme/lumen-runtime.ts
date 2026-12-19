@@ -433,8 +433,9 @@ function loadLumenWasmModule(options?: {
         });
       }
       const type = response.headers.get("content-type") ?? "";
-      if (!type.startsWith("application/wasm")) {
-        // e.g. an HTML fallback page served for a purged asset.
+      if (type.startsWith("text/html")) {
+        // An HTML fallback page served for a purged asset. Other types are
+        // left to wasm-bindgen, which falls back to arrayBuffer() for them.
         throw new LumenWasmLoadError(
           `Lumen WebAssembly binary is unavailable: ${wasmUrl} (served as "${type}")`,
           { kind: "unavailable", stage: "wasm-init", url: wasmUrl },

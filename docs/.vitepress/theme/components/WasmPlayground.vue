@@ -164,6 +164,7 @@ const sourceCode = ref(examples.hello.source);
 const api = ref<WasmApi | null>(null);
 const status = ref("Loading WebAssembly runtime...");
 const busy = ref(false);
+const loading = ref(true);
 const output = ref("Click Run to execute the code.");
 const outputKind = ref<"neutral" | "ok" | "error">("neutral");
 const consoleVisible = ref(true);
@@ -281,6 +282,7 @@ function setEditorContent(content: string) {
 }
 
 const FAULT_STATUS = "WASM runtime fault — click Run or Check to retry";
+const LOAD_FAILED_STATUS = "WASM failed to load — Run or Check to retry";
 const INSPECT_FAULT_STATUS = "Runtime error — retry to reload WASM";
 
 function refreshInspection(): InspectInfo | null {
@@ -410,17 +412,21 @@ async function initWasm() {
     status.value = `Ready (lumen-wasm v${api.value.version()})`;
     refreshInspection();
   } catch (error) {
-    status.value =
-      "WASM not available. Build lumen-wasm first: `cd rust/lumen-wasm && wasm-pack build --target web`";
-    outputKind.value = "error";
-    output.value = String(error);
+    showLoadFailure(error);
+  } finally {
+    loading.value = false;
   }
 }
 
-async function runCheck() {
-  if (!api.value || busy.value) return;
-  busy.value = true;
-  consoleVisible.value = true;
+function showLoadFailure(error: unknown) {
+  status.value = LOAD_FAILED_STATUS;
+  outputKind.value = "error";
+  output.value = String(error);
+}
+
+// Returns the runtime to use for Run/Check, loading it again if the first load
+// failed or a fault discarded it. Returns null after reporting a load failure.
+async function acquireApi(): Promise<WasmApi | null> {
   try {
     const previousApi = api.value;
     const activeApi = await ensureLumenWasm(previousApi);
@@ -431,6 +437,20 @@ async function runCheck() {
     ) {
       status.value = `Ready (lumen-wasm v${activeApi.version()})`;
     }
+    return activeApi;
+  } catch (error) {
+    showLoadFailure(error);
+    return null;
+  }
+}
+
+async function runCheck() {
+  if (loading.value || busy.value) return;
+  busy.value = true;
+  consoleVisible.value = true;
+  try {
+    const activeApi = await acquireApi();
+    if (!activeApi) return;
 
     const res = checkSnippet(activeApi, sourceCode.value);
     if (res.thrown) {
@@ -480,19 +500,12 @@ async function runCheck() {
 }
 
 async function runProgram() {
-  if (!api.value || busy.value) return;
+  if (loading.value || busy.value) return;
   busy.value = true;
   consoleVisible.value = true;
   try {
-    const previousApi = api.value;
-    const activeApi = await ensureLumenWasm(previousApi);
-    api.value = activeApi;
-    if (
-      activeApi !== previousApi ||
-      !status.value.startsWith("Ready (lumen-wasm v")
-    ) {
-      status.value = `Ready (lumen-wasm v${activeApi.version()})`;
-    }
+    const activeApi = await acquireApi();
+    if (!activeApi) return;
 
     const info = refreshInspection();
     if (!info) return;
@@ -768,7 +781,7 @@ onUnmounted(() => {
             <div class="actions">
               <button
                 type="button"
-                :disabled="busy || !api"
+                :disabled="busy || loading"
                 @click="runCheck"
                 class="btn btn-ghost"
                 title="Type-check code"
@@ -789,7 +802,7 @@ onUnmounted(() => {
               </button>
               <button
                 type="button"
-                :disabled="busy || !api"
+                :disabled="busy || loading"
                 @click="runProgram"
                 class="btn btn-primary"
                 title="Execute program"

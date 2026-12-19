@@ -61,3 +61,25 @@ run = ["npm ci", "npx tsc --noEmit -p .", "node --test \"test/*.test.js\""]
 description = "Test one Cloudflare worker: mise run worker-test registry"
 usage = 'arg "<worker>" help="registry or transparency-log"'
 run = ["npm --prefix workers/${usage_worker} ci", "npm --prefix workers/${usage_worker} test"]
+
+# DOCS_BASE=/ because the tests navigate from the server root; with CI set, the
+# VitePress config would otherwise serve the site under /<repo>/.
+[tasks.playground-build]
+description = "Build the WASM assets and docs site for the playground tests (needs wasm-pack)"
+env = { DOCS_BASE = "/" }
+run = [
+  "wasm-pack build rust/lumen-wasm --target web --release --out-dir ../../docs/public/wasm",
+  "npm --prefix docs ci",
+  "cd docs && npx vitepress build .",
+]
+
+[tasks.playground-browsers]
+description = "Install the Playwright browsers and their system packages"
+dir = "docs"
+run = "npx playwright install --with-deps chromium webkit"
+
+[tasks.playground-e2e]
+description = "Run the playground Playwright tests against the built docs site"
+dir = "docs"
+env = { DOCS_BASE = "/" }
+run = "npx playwright test"

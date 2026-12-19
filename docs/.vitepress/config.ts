@@ -1,5 +1,81 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
 import { shikiLanguages } from "./shiki-languages";
+
+const WASM_VERSION_FILES = ["lumen_wasm.js", "lumen_wasm_bg.wasm"] as const;
+
+export function computeWasmAssetVersion(wasmDir: string): string {
+  const hash = createHash("sha256");
+  for (const filename of WASM_VERSION_FILES) {
+    const filePath = join(wasmDir, filename);
+    if (!existsSync(filePath)) {
+      return "";
+    }
+    let content: Buffer;
+    try {
+      content = readFileSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return "";
+      }
+      throw err;
+    }
+    hash.update(filename, "utf8");
+    hash.update("\0", "utf8");
+    hash.update(String(content.byteLength), "utf8");
+    hash.update("\0", "utf8");
+    hash.update(content);
+    hash.update("\0", "utf8");
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+// `vitepress dev` serves public/ with revalidation, so it takes no fingerprint:
+// one computed at startup would go stale as soon as the WASM is rebuilt.
+function resolveWasmAssetVersion(
+  wasmDir: string,
+  command: "build" | "serve",
+): string {
+  if (command !== "build") {
+    return "";
+  }
+  const version = computeWasmAssetVersion(wasmDir);
+  if (!version) {
+    const message =
+      "[lumen] docs/public/wasm is missing: WASM asset URLs would be unversioned. Run `npm run build:wasm` first.";
+    // A deployed site must never ship unversioned assets; local work may.
+    if (process.env.CI) {
+      throw new Error(message);
+    }
+    console.warn(message);
+  }
+  return version;
+}
+
+// VitePress (1.6.4) bug: the outline scroll-spy's throttled scroll handler
+// leaves a trailing timer running after the doc page unmounts, which then reads
+// `.style` from a null marker ref. The composable is internal to the default
+// theme, so it can only be guarded by rewriting it at build time.
+const OUTLINE_MODULE_RE = /\/theme-default\/composables\/outline\.js(\?|$)/;
+const ACTIVATE_LINK = "function activateLink(hash) {";
+
+export function guardOutlineAfterUnmount(code: string): string {
+  if (!code.includes(ACTIVATE_LINK)) {
+    throw new Error(
+      "[lumen] VitePress outline.js changed: re-check the unmount guard in docs/.vitepress/config.ts.",
+    );
+  }
+  return code.replace(
+    ACTIVATE_LINK,
+    `${ACTIVATE_LINK}\nif (!container.value || !marker.value) return;`,
+  );
+}
+
+const configDir = dirname(fileURLToPath(import.meta.url));
+const wasmDir = resolve(configDir, "../public/wasm");
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1] ?? "lumen";
 // DOCS_BASE=/ builds for lumen-lang.com (Cloudflare Pages); GitHub Pages serves /<repo>/.
@@ -34,6 +110,26 @@ export default defineConfig({
     languages: shikiLanguages,
   },
   vite: {
+    plugins: [
+      {
+        name: "lumen-outline-unmount-guard",
+        enforce: "pre",
+        transform: (code, id) =>
+          OUTLINE_MODULE_RE.test(id)
+            ? { code: guardOutlineAfterUnmount(code), map: null }
+            : null,
+      },
+      {
+        name: "lumen-wasm-version",
+        config: (_config, { command }) => ({
+          define: {
+            __LUMEN_WASM_VERSION__: JSON.stringify(
+              resolveWasmAssetVersion(wasmDir, command),
+            ),
+          },
+        }),
+      },
+    ],
     optimizeDeps: {
       exclude: ["/wasm/lumen_wasm.js"],
     },

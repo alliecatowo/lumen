@@ -26,6 +26,12 @@
     "vitepress": {
       "vite": "^6.4.6"
     },
-    "tar": "^8.1.10"
+    "tar": "^8.1.10",
+    "readdir-glob": {
+      "minimatch": "^11.0.8"
+    },
+    "replace-in-file": {
+      "glob": "^14.0.6"
+    }
   }
 }

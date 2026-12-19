@@ -16,6 +16,7 @@ mod hover;
 mod implementations;
 mod inlay_hints;
 mod position;
+mod references;
 mod rename;
 mod semantic_tokens;
 mod signature_help;
@@ -30,6 +31,7 @@ use lumen_compiler::compiler::parser::Parser;
 use lumen_compiler::markdown::extract::extract_blocks;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -102,10 +104,13 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) = connection.initialize(caps_json) {
-        eprintln!("lumen-lsp: initialize failed: {e}");
-        std::process::exit(1);
-    }
+    let roots = match connection.initialize(caps_json) {
+        Ok(params) => workspace_roots(params),
+        Err(e) => {
+            eprintln!("lumen-lsp: initialize failed: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let mut cache = CompilationCache::new();
     let mut diagnostics_latency = DiagnosticsLatency::default();
@@ -133,7 +138,7 @@ fn main() {
                         break;
                     }
                 }
-                dispatch_request(&req, &connection, &cache);
+                dispatch_request(&req, &connection, &cache, &roots);
             }
             _ => {}
         }
@@ -142,6 +147,19 @@ fn main() {
     if let Err(e) = io_threads.join() {
         eprintln!("lumen-lsp: io threads ended with an error: {e}");
     }
+}
+
+/// The local folders the client opened, from the `initialize` parameters.
+#[allow(deprecated)] // `root_uri` is what older clients send.
+fn workspace_roots(params: serde_json::Value) -> Vec<PathBuf> {
+    let Ok(params) = serde_json::from_value::<InitializeParams>(params) else {
+        return Vec::new();
+    };
+    let uris: Vec<Uri> = match params.workspace_folders {
+        Some(folders) if !folders.is_empty() => folders.into_iter().map(|f| f.uri).collect(),
+        _ => params.root_uri.into_iter().collect(),
+    };
+    uris.iter().filter_map(references::uri_to_path).collect()
 }
 
 thread_local! {
@@ -156,10 +174,15 @@ fn send_response(connection: &Connection, response: Response) {
 
 /// Run a request handler so that every request gets exactly one reply and a
 /// panic in a handler is reported as an error instead of killing the server.
-fn dispatch_request(req: &Request, connection: &Connection, cache: &CompilationCache) {
+fn dispatch_request(
+    req: &Request,
+    connection: &Connection,
+    cache: &CompilationCache,
+    roots: &[PathBuf],
+) {
     REPLIED.with(|r| r.set(false));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handle_request(req, connection, cache)
+        handle_request(req, connection, cache, roots)
     }));
     if REPLIED.with(|r| r.get()) {
         return;
@@ -681,7 +704,12 @@ fn publish_diagnostics(connection: &Connection, uri: Uri, diagnostics: Vec<Diagn
 }
 
 /// Returns false when the method is not one this server implements.
-fn handle_request(req: &Request, connection: &Connection, cache: &CompilationCache) -> bool {
+fn handle_request(
+    req: &Request,
+    connection: &Connection,
+    cache: &CompilationCache,
+    roots: &[PathBuf],
+) -> bool {
     match req.method.as_str() {
         request::GotoDefinition::METHOD => {
             if let Ok(params) = serde_json::from_value::<GotoDefinitionParams>(req.params.clone()) {
@@ -875,18 +903,41 @@ fn handle_request(req: &Request, connection: &Connection, cache: &CompilationCac
             }
         }
         request::References::METHOD => {
-            let response = Response {
-                id: req.id.clone(),
-                response_result: Ok(serde_json::to_value(Vec::<Location>::new()).unwrap()),
-            };
-            send_response(connection, response);
+            if let Ok(params) = serde_json::from_value::<ReferenceParams>(req.params.clone()) {
+                let workspace = references::Workspace {
+                    roots,
+                    open: cache.documents(),
+                };
+                let result = workspace.references(
+                    &params.text_document_position.text_document.uri,
+                    params.text_document_position.position,
+                    params.context.include_declaration,
+                );
+                let response = Response {
+                    id: req.id.clone(),
+                    response_result: Ok(
+                        serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
+                    ),
+                };
+                send_response(connection, response);
+            }
         }
         request::WorkspaceSymbolRequest::METHOD => {
-            let response = Response {
-                id: req.id.clone(),
-                response_result: Ok(serde_json::to_value(Vec::<SymbolInformation>::new()).unwrap()),
-            };
-            send_response(connection, response);
+            if let Ok(params) = serde_json::from_value::<WorkspaceSymbolParams>(req.params.clone())
+            {
+                let workspace = references::Workspace {
+                    roots,
+                    open: cache.documents(),
+                };
+                let result = workspace.symbols(&params.query);
+                let response = Response {
+                    id: req.id.clone(),
+                    response_result: Ok(
+                        serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
+                    ),
+                };
+                send_response(connection, response);
+            }
         }
         request::Rename::METHOD => {
             let result =

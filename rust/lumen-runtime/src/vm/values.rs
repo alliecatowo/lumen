@@ -1310,18 +1310,27 @@ mod tests {
 
         // Control types match display_pretty() verbatim.
         let mut map = BTreeMap::new();
-        map.insert("a".to_string(), Value::String(StringRef::Owned("hi".into())));
+        map.insert(
+            "a".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
         map.insert("b".to_string(), Value::Int(2));
         let mut rec_fields = BTreeMap::new();
         rec_fields.insert("x".to_string(), Value::Int(1));
-        rec_fields.insert("label".to_string(), Value::String(StringRef::Owned("hi".into())));
+        rec_fields.insert(
+            "label".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
 
         let controls: Vec<(Value, &str)> = vec![
             (Value::Null, "null"),
             (Value::Bool(true), "true"),
             (Value::Bool(false), "false"),
             (Value::Int(-42), "-42"),
-            (Value::BigInt(BigInt::from(999_999_999_999_i64)), "999999999999"),
+            (
+                Value::BigInt(BigInt::from(999_999_999_999_i64)),
+                "999999999999",
+            ),
             (Value::Float(5.0), "5.0"),
             (Value::Float(1e20), "100000000000000000000"),
             (Value::String(StringRef::Owned("plain".into())), "plain"),
@@ -1426,11 +1435,17 @@ mod tests {
                 fields: circle_fields,
             })),
         });
-        assert_eq!(circle.display_pretty_resolved(&table), "Circle(radius: 5.0)");
+        assert_eq!(
+            circle.display_pretty_resolved(&table),
+            "Circle(radius: 5.0)"
+        );
 
         let mut msg_fields = BTreeMap::new();
         msg_fields.insert("code".to_string(), Value::Int(200));
-        msg_fields.insert("text".to_string(), Value::String(StringRef::Interned(hi_id)));
+        msg_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Interned(hi_id)),
+        );
         let msg = Value::Union(UnionValue {
             tag: msg_tag,
             payload: Arc::new(Value::new_record(RecordValue {

@@ -22,7 +22,7 @@
 #                    in Chromium and WebKit (desktop and phone projects).
 #                    Uploads traces and the HTML report on failure.
 #
-#   9. semver      — Versions are valid SemVer, agree across manifests and never
+#  10. semver      — Versions are valid SemVer, agree across manifests and never
 #                    go backwards; a version bump must also be large enough for
 #                    the library API changes since the last release tag.
 #

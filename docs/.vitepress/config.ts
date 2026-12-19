@@ -281,6 +281,16 @@ export default defineConfig({
           text: "Basics",
           items: [
             { text: "Hello World", link: "/examples/hello-world" },
+            { text: "Fibonacci", link: "/examples/fibonacci" },
+            { text: "Sorting", link: "/examples/sorting" },
+          ],
+        },
+        {
+          text: "Programs",
+          items: [
+            { text: "State Machine", link: "/examples/state_machine" },
+            { text: "Data Pipeline", link: "/examples/data_pipeline" },
+            { text: "Invoice Agent", link: "/examples/invoice_agent" },
           ],
         },
         {

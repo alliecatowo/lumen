@@ -25,6 +25,7 @@ on:
       - '.github/unpack-site.py'
       - 'stdlib/**'
       - 'packages/**'
+      - 'examples/**'
       - 'scripts/gen-api-docs.sh'
       - '.github/workflows/deploy-sites.yml'
   workflow_dispatch:

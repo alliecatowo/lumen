@@ -321,7 +321,7 @@ cd lumen
 # Build
 cargo build --release
 
-# Test (1365+ tests)
+# Run the test suite
 cargo test --workspace
 
 # Run

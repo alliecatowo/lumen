@@ -31,7 +31,7 @@ features:
     details: Tools, grants, agents, pipelines, state machines, and orchestration are first-class language features with effect tracking.
   - icon: "⚡"
     title: Deterministic Runtime
-    details: Explicit effects, controlled nondeterminism, and reproducible execution for auditable AI workflows. 1180+ tests passing.
+    details: Explicit effects, controlled nondeterminism, and reproducible execution for auditable AI workflows.
   - icon: "🌐"
     title: WASM Ready
     details: Compile to WebAssembly for browser execution or edge deployment with zero external dependencies.
@@ -140,7 +140,20 @@ cell main() -> String / {llm}
 end
 ```
 
+## More Examples
+
+[Fibonacci](./examples/fibonacci), [Sorting](./examples/sorting), [State Machine](./examples/state_machine), [Data Pipeline](./examples/data_pipeline) and [Invoice Agent](./examples/invoice_agent), plus the [standard library reference](./api/stdlib/math).
+
 ## Community
+
+Lumen is alpha software developed in the open. To get involved:
+
+- **Report a bug or request a feature:** [GitHub Issues](https://github.com/alliecatowo/lumen/issues)
+- **Contribute:** read the [contributing guide](https://github.com/alliecatowo/lumen/blob/main/CONTRIBUTING.md) and the [code of conduct](https://github.com/alliecatowo/lumen/blob/main/CODE_OF_CONDUCT.md)
+- **Report a vulnerability:** follow the [security policy](https://github.com/alliecatowo/lumen/blob/main/SECURITY.md)
+- **Share packages:** browse [Wares](https://wares.lumen-lang.com), the package registry
+- **Follow releases:** [GitHub Releases](https://github.com/alliecatowo/lumen/releases) and the [changelog](https://github.com/alliecatowo/lumen/blob/main/CHANGELOG.md)
+
 
 <img src="https://img.shields.io/github/actions/workflow/status/alliecatowo/lumen/pages.yml?branch=main&label=Docs&style=flat-square" alt="Docs Status" />
 <a href="https://open-vsx.org/extension/alliecatowo/lumen"><img src="https://img.shields.io/open-vsx/v/alliecatowo/lumen?style=flat-square&label=Open%20VSX" alt="Open VSX" /></a>

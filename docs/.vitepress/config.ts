@@ -55,6 +55,25 @@ function resolveWasmAssetVersion(
   return version;
 }
 
+// VitePress (1.6.4) bug: the outline scroll-spy's throttled scroll handler
+// leaves a trailing timer running after the doc page unmounts, which then reads
+// `.style` from a null marker ref. The composable is internal to the default
+// theme, so it can only be guarded by rewriting it at build time.
+const OUTLINE_MODULE_RE = /\/theme-default\/composables\/outline\.js(\?|$)/;
+const ACTIVATE_LINK = "function activateLink(hash) {";
+
+export function guardOutlineAfterUnmount(code: string): string {
+  if (!code.includes(ACTIVATE_LINK)) {
+    throw new Error(
+      "[lumen] VitePress outline.js changed: re-check the unmount guard in docs/.vitepress/config.ts.",
+    );
+  }
+  return code.replace(
+    ACTIVATE_LINK,
+    `${ACTIVATE_LINK}\nif (!container.value || !marker.value) return;`,
+  );
+}
+
 const configDir = dirname(fileURLToPath(import.meta.url));
 const wasmDir = resolve(configDir, "../public/wasm");
 
@@ -92,6 +111,14 @@ export default defineConfig({
   },
   vite: {
     plugins: [
+      {
+        name: "lumen-outline-unmount-guard",
+        enforce: "pre",
+        transform: (code, id) =>
+          OUTLINE_MODULE_RE.test(id)
+            ? { code: guardOutlineAfterUnmount(code), map: null }
+            : null,
+      },
       {
         name: "lumen-wasm-version",
         config: (_config, { command }) => ({

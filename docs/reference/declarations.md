@@ -352,6 +352,27 @@ For `import foo: bar`, each search root (the source file's directory, project `s
 11. `foo/main.lm.md`
 12. `foo/main.lumen.md`
 
+### Importing Dependencies
+
+If no local module matches, the first segment names a dependency declared in the
+importing package's `lumen.toml`, by its unscoped name with `-` written as `_`.
+For `"@acme/http-utils"`:
+
+```text
+import http_utils: get          # the package's entry module
+import http_utils.url: parse    # its url.lm (in src/, else the package root)
+```
+
+The entry module is `[package.lib] path`, else `lib`, `mod` or `main` in `src/`
+or the package root. Only `pub` declarations can be imported. A package sees only
+the dependencies it declares (`[dev-dependencies]` also apply to your own
+project). Run `wares install` first for registry and git dependencies; `lumen`
+reads them from `lumen.lock` and does not use the network.
+
+Two dependencies with the same unscoped name, such as `@a/util` and `@b/util`,
+cannot both be imported as `util`; rename one by changing its key for a path
+dependency. All imported declarations still share one namespace at run time.
+
 ## Use Tool
 
 Declare tool dependencies:

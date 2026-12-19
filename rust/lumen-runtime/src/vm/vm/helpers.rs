@@ -339,10 +339,11 @@ pub(crate) fn simple_base64_decode(s: &str) -> Option<Vec<u8>> {
 
     let mut result = Vec::with_capacity(s.len() * 3 / 4);
     let bytes: Vec<u8> = s.bytes().filter(|&b| b != b'\n' && b != b'\r').collect();
+    // A truncated final group is invalid, not something to drop silently.
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
     for chunk in bytes.chunks(4) {
-        if chunk.len() < 4 {
-            break;
-        }
         let mut vals = [0u8; 4];
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'=' {

@@ -13,22 +13,40 @@ import std.compiler.span: Span
 # Lumen enum variants take at most one payload field.
 
 # Payload wrappers for literal variants
-pub record IntLitVal(value: Int)
-pub record FloatLitVal(value: Float)
-pub record StringLitVal(value: String)
-pub record BoolLitVal(value: Bool)
-pub record BytesLitVal(value: list[Int])
-pub record IdentVal(name: String)
-pub record DirectiveVal(name: String)
-pub record SymbolVal(ch: String)
+pub record IntLitVal
+  value: Int
+end
+pub record FloatLitVal
+  value: Float
+end
+pub record StringLitVal
+  value: String
+end
+pub record BoolLitVal
+  value: Bool
+end
+pub record BytesLitVal
+  value: list[Int]
+end
+pub record IdentVal
+  name: String
+end
+pub record DirectiveVal
+  name: String
+end
+pub record SymbolVal
+  ch: String
+end
 
 # String interpolation segment: is_expr=true means expression hole
-pub record InterpSegment(
-  is_expr: Bool,
-  text: String,
+pub record InterpSegment
+  is_expr: Bool
+  text: String
   format_spec: String?
-)
-pub record StringInterpVal(segments: list[InterpSegment])
+end
+pub record StringInterpVal
+  segments: list[InterpSegment]
+end
 
 pub enum TokenKind
   # ── Literals ────────────────────────────────────────────────
@@ -198,11 +216,11 @@ end
 
 # ── Token record ─────────────────────────────────────────────────
 
-pub record Token(
-  kind: TokenKind,
-  lexeme: String,
+pub record Token
+  kind: TokenKind
+  lexeme: String
   span: Span
-)
+end
 
 # ── Helper cells ─────────────────────────────────────────────────
 
@@ -214,122 +232,122 @@ end
 # Check if a token is a keyword.
 pub cell is_keyword(tok: Token) -> Bool
   return match tok.kind
-    case KwRecord -> true
-    case KwEnum -> true
-    case KwCell -> true
-    case KwLet -> true
-    case KwIf -> true
-    case KwElse -> true
-    case KwFor -> true
-    case KwIn -> true
-    case KwMatch -> true
-    case KwReturn -> true
-    case KwHalt -> true
-    case KwEnd -> true
-    case KwUse -> true
-    case KwTool -> true
-    case KwAs -> true
-    case KwGrant -> true
-    case KwExpect -> true
-    case KwSchema -> true
-    case KwRole -> true
-    case KwWhere -> true
-    case KwAnd -> true
-    case KwOr -> true
-    case KwNot -> true
-    case KwNull -> true
-    case KwResult -> true
-    case KwOk -> true
-    case KwErr -> true
-    case KwList -> true
-    case KwMap -> true
-    case KwWhile -> true
-    case KwLoop -> true
-    case KwBreak -> true
-    case KwContinue -> true
-    case KwMut -> true
-    case KwConst -> true
-    case KwPub -> true
-    case KwImport -> true
-    case KwFrom -> true
-    case KwAsync -> true
-    case KwAwait -> true
-    case KwParallel -> true
-    case KwFn -> true
-    case KwTrait -> true
-    case KwImpl -> true
-    case KwType -> true
-    case KwSet -> true
-    case KwTuple -> true
-    case KwEmit -> true
-    case KwYield -> true
-    case KwMod -> true
-    case KwSelf -> true
-    case KwWith -> true
-    case KwTry -> true
-    case KwUnion -> true
-    case KwStep -> true
-    case KwComptime -> true
-    case KwMacro -> true
-    case KwExtern -> true
-    case KwThen -> true
-    case KwWhen -> true
-    case KwIs -> true
-    case KwDefer -> true
-    case KwPerform -> true
-    case KwHandle -> true
-    case KwResume -> true
-    case KwBool -> true
-    case KwInt -> true
-    case KwFloat -> true
-    case KwString -> true
-    case KwBytes -> true
-    case KwJson -> true
-    case _ -> false
+    KwRecord -> true
+    KwEnum -> true
+    KwCell -> true
+    KwLet -> true
+    KwIf -> true
+    KwElse -> true
+    KwFor -> true
+    KwIn -> true
+    KwMatch -> true
+    KwReturn -> true
+    KwHalt -> true
+    KwEnd -> true
+    KwUse -> true
+    KwTool -> true
+    KwAs -> true
+    KwGrant -> true
+    KwExpect -> true
+    KwSchema -> true
+    KwRole -> true
+    KwWhere -> true
+    KwAnd -> true
+    KwOr -> true
+    KwNot -> true
+    KwNull -> true
+    KwResult -> true
+    KwOk -> true
+    KwErr -> true
+    KwList -> true
+    KwMap -> true
+    KwWhile -> true
+    KwLoop -> true
+    KwBreak -> true
+    KwContinue -> true
+    KwMut -> true
+    KwConst -> true
+    KwPub -> true
+    KwImport -> true
+    KwFrom -> true
+    KwAsync -> true
+    KwAwait -> true
+    KwParallel -> true
+    KwFn -> true
+    KwTrait -> true
+    KwImpl -> true
+    KwType -> true
+    KwSet -> true
+    KwTuple -> true
+    KwEmit -> true
+    KwYield -> true
+    KwMod -> true
+    KwSelf -> true
+    KwWith -> true
+    KwTry -> true
+    KwUnion -> true
+    KwStep -> true
+    KwComptime -> true
+    KwMacro -> true
+    KwExtern -> true
+    KwThen -> true
+    KwWhen -> true
+    KwIs -> true
+    KwDefer -> true
+    KwPerform -> true
+    KwHandle -> true
+    KwResume -> true
+    KwBool -> true
+    KwInt -> true
+    KwFloat -> true
+    KwString -> true
+    KwBytes -> true
+    KwJson -> true
+    _ -> false
   end
 end
 
 # Check if a token is a literal.
 pub cell is_literal(tok: Token) -> Bool
   return match tok.kind
-    case IntLit(_) -> true
-    case FloatLit(_) -> true
-    case StringLit(_) -> true
-    case StringInterpLit(_) -> true
-    case BoolLit(_) -> true
-    case RawStringLit(_) -> true
-    case BytesLit(_) -> true
-    case NullLit -> true
-    case _ -> false
+    IntLit(_) -> true
+    FloatLit(_) -> true
+    StringLit(_) -> true
+    StringInterpLit(_) -> true
+    BoolLit(_) -> true
+    RawStringLit(_) -> true
+    BytesLit(_) -> true
+    NullLit -> true
+    _ -> false
   end
 end
 
 # Check if a token is an operator.
 pub cell is_operator(tok: Token) -> Bool
   return match tok.kind
-    case Plus -> true
-    case Minus -> true
-    case Star -> true
-    case Slash -> true
-    case Percent -> true
-    case Eq -> true
-    case NotEq -> true
-    case Lt -> true
-    case LtEq -> true
-    case Gt -> true
-    case GtEq -> true
-    case StarStar -> true
-    case PipeForward -> true
-    case ComposeArrow -> true
-    case PlusPlus -> true
-    case Ampersand -> true
-    case Tilde -> true
-    case Caret -> true
-    case FloorDiv -> true
-    case LeftShift -> true
-    case RightShift -> true
-    case Spaceship -> true
-    case _ -> false
+    Plus -> true
+    Minus -> true
+    Star -> true
+    Slash -> true
+    Percent -> true
+    Eq -> true
+    NotEq -> true
+    Lt -> true
+    LtEq -> true
+    Gt -> true
+    GtEq -> true
+    StarStar -> true
+    PipeForward -> true
+    ComposeArrow -> true
+    PlusPlus -> true
+    Ampersand -> true
+    Tilde -> true
+    Caret -> true
+    FloorDiv -> true
+    LeftShift -> true
+    RightShift -> true
+    Spaceship -> true
+    _ -> false
   end
 end
 ```

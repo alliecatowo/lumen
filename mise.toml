@@ -32,6 +32,10 @@ run = "cargo clippy --workspace -- -D warnings"
 description = "Type-check every example program"
 run = "cargo build --release && sh scripts/check-examples.sh"
 
+[tasks.libraries]
+description = "Type-check and test stdlib/std and packages/*"
+run = "cargo build --release && sh scripts/check-libraries.sh"
+
 [tasks.lang-ref]
 description = "Verify the language reference generates"
 run = "cargo run --release --bin lumen -- lang-ref > /dev/null"

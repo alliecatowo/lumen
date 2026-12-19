@@ -4423,7 +4423,10 @@ impl<'a> Lowerer<'a> {
                         instrs.push(Instruction::abc(OpCode::LoadNil, dest, 0, 0));
                         dest
                     }
-                } else if let Some(constant) = builtin_math_constant_value(name) {
+                } else if let Some(constant) = builtin_math_constant_value(name)
+                    // A user cell called `E` or `PI` shadows the builtin constant.
+                    .filter(|_| !self.symbols.cells.contains_key(name))
+                {
                     let dest = ra.alloc_temp();
                     let kidx = consts.len() as u16;
                     consts.push(constant);

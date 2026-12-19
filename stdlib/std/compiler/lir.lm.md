@@ -210,12 +210,12 @@ end
 # Fields: op (8-bit), a/b/c (8-bit each).
 # ABx format: a (8-bit), bx = (b << 8) | c (16-bit).
 # Ax  format: ax = (a << 16) | (b << 8) | c (24-bit).
-pub record Instruction(
-  op: OpCode,
-  a: Int,
-  b: Int,
+pub record Instruction
+  op: OpCode
+  a: Int
+  b: Int
   c: Int
-)
+end
 
 # Construct an ABC-format instruction.
 pub cell instr_abc(op: OpCode, a: Int, b: Int, c: Int) -> Instruction
@@ -240,7 +240,7 @@ end
 # Construct a signed Ax-format instruction (for jump offsets).
 pub cell instr_sax(op: OpCode, offset: Int) -> Instruction
   # Mask to 24 bits (handles negative via two's complement)
-  let bits = offset % 16777216
+  let mut bits = offset % 16777216
   if bits < 0
     bits = bits + 16777216
   end
@@ -279,128 +279,138 @@ pub enum Constant
   StringConst(payload: StringConstVal)
 end
 
-pub record BoolConstVal(value: Bool)
-pub record IntConstVal(value: Int)
-pub record BigIntConstVal(value: String)
-pub record FloatConstVal(value: Float)
-pub record StringConstVal(value: String)
+pub record BoolConstVal
+  value: Bool
+end
+pub record IntConstVal
+  value: Int
+end
+pub record BigIntConstVal
+  value: String
+end
+pub record FloatConstVal
+  value: Float
+end
+pub record StringConstVal
+  value: String
+end
 
 # ══════════════════════════════════════════════════════════════════
 # LIR Module structure
 # ══════════════════════════════════════════════════════════════════
 
 # A type definition in LIR.
-pub record LirType(
-  kind: String,
-  name: String,
-  fields: list[LirField],
+pub record LirType
+  kind: String
+  name: String
+  fields: list[LirField]
   variants: list[LirVariant]
-)
+end
 
-pub record LirField(
-  name: String,
-  ty: String,
+pub record LirField
+  name: String
+  ty: String
   constraints: list[String]
-)
+end
 
-pub record LirVariant(
-  name: String,
+pub record LirVariant
+  name: String
   payload: String?
-)
+end
 
 # A compiled cell (function) in LIR.
-pub record LirCell(
-  name: String,
-  params: list[LirParam],
-  returns: String?,
-  registers: Int,
-  constants: list[Constant],
-  instructions: list[Instruction],
+pub record LirCell
+  name: String
+  params: list[LirParam]
+  returns: String?
+  registers: Int
+  constants: list[Constant]
+  instructions: list[Instruction]
   effect_handler_metas: list[LirEffectHandlerMeta]
-)
+end
 
-pub record LirParam(
-  name: String,
-  ty: String,
-  register: Int,
+pub record LirParam
+  name: String
+  ty: String
+  register: Int
   variadic: Bool
-)
+end
 
 # Effect handler metadata for handle...with...end expressions.
-pub record LirEffectHandlerMeta(
-  effect_name: String,
-  operation: String,
-  param_count: Int,
+pub record LirEffectHandlerMeta
+  effect_name: String
+  operation: String
+  param_count: Int
   handler_ip: Int
-)
+end
 
 # Tool declaration in LIR.
-pub record LirTool(
-  alias: String,
-  tool_id: String,
-  version: String,
+pub record LirTool
+  alias: String
+  tool_id: String
+  version: String
   mcp_url: String?
-)
+end
 
 # Policy/grant in LIR.
-pub record LirPolicy(
-  tool_alias: String,
+pub record LirPolicy
+  tool_alias: String
   grants: String
-)
+end
 
-pub record LirAgent(
-  name: String,
+pub record LirAgent
+  name: String
   methods: list[String]
-)
+end
 
-pub record LirAddon(
-  kind: String,
+pub record LirAddon
+  kind: String
   name: String?
-)
+end
 
 # Effect definitions in LIR.
-pub record LirEffect(
-  name: String,
+pub record LirEffect
+  name: String
   operations: list[LirEffectOp]
-)
+end
 
-pub record LirEffectOp(
-  name: String,
-  params: list[LirParam],
-  returns: String?,
+pub record LirEffectOp
+  name: String
+  params: list[LirParam]
+  returns: String?
   effects: list[String]
-)
+end
 
-pub record LirEffectBind(
-  effect_path: String,
+pub record LirEffectBind
+  effect_path: String
   tool_alias: String
-)
+end
 
-pub record LirHandler(
-  name: String,
+pub record LirHandler
+  name: String
   handles: list[LirHandle]
-)
+end
 
-pub record LirHandle(
-  operation: String,
+pub record LirHandle
+  operation: String
   cell: String
-)
+end
 
 # Complete LIR module — the output of compilation.
-pub record LirModule(
-  version: String,
-  doc_hash: String,
-  strings: list[String],
-  types: list[LirType],
-  cells: list[LirCell],
-  tools: list[LirTool],
-  policies: list[LirPolicy],
-  agents: list[LirAgent],
-  addons: list[LirAddon],
-  effects: list[LirEffect],
-  effect_binds: list[LirEffectBind],
+pub record LirModule
+  version: String
+  doc_hash: String
+  strings: list[String]
+  types: list[LirType]
+  cells: list[LirCell]
+  tools: list[LirTool]
+  policies: list[LirPolicy]
+  agents: list[LirAgent]
+  addons: list[LirAddon]
+  effects: list[LirEffect]
+  effect_binds: list[LirEffectBind]
   handlers: list[LirHandler]
-)
+end
 
 # Create a new empty LIR module.
 pub cell new_module(doc_hash: String) -> LirModule

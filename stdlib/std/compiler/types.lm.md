@@ -47,15 +47,37 @@ pub enum Type
 end
 
 # Payload records for parameterized Type variants
-pub record TypeListPayload(element: Type)
-pub record TypeMapPayload(key: Type, value: Type)
-pub record TypeSetPayload(element: Type)
-pub record TypeTuplePayload(elements: list[Type])
-pub record TypeNamePayload(name: String)
-pub record TypeResultPayload(ok: Type, err: Type)
-pub record TypeUnionPayload(members: list[Type])
-pub record TypeFnPayload(params: list[Type], ret: Type)
-pub record TypeRefPayload(name: String, args: list[Type])
+pub record TypeListPayload
+  element: Type
+end
+pub record TypeMapPayload
+  key: Type
+  value: Type
+end
+pub record TypeSetPayload
+  element: Type
+end
+pub record TypeTuplePayload
+  elements: list[Type]
+end
+pub record TypeNamePayload
+  name: String
+end
+pub record TypeResultPayload
+  ok: Type
+  err: Type
+end
+pub record TypeUnionPayload
+  members: list[Type]
+end
+pub record TypeFnPayload
+  params: list[Type]
+  ret: Type
+end
+pub record TypeRefPayload
+  name: String
+  args: list[Type]
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Type errors
@@ -84,59 +106,59 @@ pub enum TypeError
   MustUseIgnored(payload: MustUseIgnoredError)
 end
 
-pub record MismatchError(
-  expected: String,
-  actual: String,
+pub record MismatchError
+  expected: String
+  actual: String
   line: Int
-)
+end
 
-pub record UndefinedVarError(
-  name: String,
+pub record UndefinedVarError
+  name: String
   line: Int
-)
+end
 
-pub record NotCallableError(
+pub record NotCallableError
   line: Int
-)
+end
 
-pub record ArgCountError(
-  expected: Int,
-  actual: Int,
+pub record ArgCountError
+  expected: Int
+  actual: Int
   line: Int
-)
+end
 
-pub record UnknownFieldError(
-  field: String,
-  ty: String,
-  line: Int,
+pub record UnknownFieldError
+  field: String
+  ty: String
+  line: Int
   suggestions: list[String]
-)
+end
 
-pub record UndefinedTypeError(
-  name: String,
+pub record UndefinedTypeError
+  name: String
   line: Int
-)
+end
 
-pub record MissingReturnError(
-  name: String,
+pub record MissingReturnError
+  name: String
   line: Int
-)
+end
 
-pub record ImmutableAssignError(
-  name: String,
+pub record ImmutableAssignError
+  name: String
   line: Int
-)
+end
 
-pub record IncompleteMatchError(
-  enum_name: String,
-  missing: list[String],
+pub record IncompleteMatchError
+  enum_name: String
+  missing: list[String]
   line: Int
-)
+end
 
-pub record MustUseIgnoredError(
-  name: String,
+pub record MustUseIgnoredError
+  name: String
   line: Int
-)
+end
 
 # ══════════════════════════════════════════════════════════════════
 # Type display / formatting
@@ -145,32 +167,32 @@ pub record MustUseIgnoredError(
 # Format a Type as a human-readable string.
 pub cell format_type(ty: Type) -> String
   return match ty
-    case TString -> "String"
-    case TInt -> "Int"
-    case TFloat -> "Float"
-    case TBool -> "Bool"
-    case TBytes -> "Bytes"
-    case TJson -> "Json"
-    case TNull -> "Null"
-    case TAny -> "Any"
-    case TList(payload) -> "list[{format_type(payload.element)}]"
-    case TMap(payload) -> "map[{format_type(payload.key)}, {format_type(payload.value)}]"
-    case TSet(payload) -> "set[{format_type(payload.element)}]"
-    case TTuple(payload) ->
-      let parts = map(payload.elements, fn(t: Type) -> String => format_type(t) end)
+    TString -> "String"
+    TInt -> "Int"
+    TFloat -> "Float"
+    TBool -> "Bool"
+    TBytes -> "Bytes"
+    TJson -> "Json"
+    TNull -> "Null"
+    TAny -> "Any"
+    TList(payload) -> "list[{format_type(payload.element)}]"
+    TMap(payload) -> "map[{format_type(payload.key)}, {format_type(payload.value)}]"
+    TSet(payload) -> "set[{format_type(payload.element)}]"
+    TTuple(payload) ->
+      let parts = map(payload.elements, fn(t: Type) -> String => format_type(t))
       "({join(parts, ", ")})"
-    case TRecord(payload) -> payload.name
-    case TEnum(payload) -> payload.name
-    case TResult(payload) -> "result[{format_type(payload.ok)}, {format_type(payload.err)}]"
-    case TUnion(payload) ->
-      let parts = map(payload.members, fn(t: Type) -> String => format_type(t) end)
+    TRecord(payload) -> payload.name
+    TEnum(payload) -> payload.name
+    TResult(payload) -> "result[{format_type(payload.ok)}, {format_type(payload.err)}]"
+    TUnion(payload) ->
+      let parts = map(payload.members, fn(t: Type) -> String => format_type(t))
       join(parts, " | ")
-    case TFn(payload) ->
-      let ps = map(payload.params, fn(t: Type) -> String => format_type(t) end)
+    TFn(payload) ->
+      let ps = map(payload.params, fn(t: Type) -> String => format_type(t))
       "fn({join(ps, ", ")}) -> {format_type(payload.ret)}"
-    case TGeneric(payload) -> payload.name
-    case TTypeRef(payload) ->
-      let args = map(payload.args, fn(t: Type) -> String => format_type(t) end)
+    TGeneric(payload) -> payload.name
+    TTypeRef(payload) ->
+      let args = map(payload.args, fn(t: Type) -> String => format_type(t))
       "{payload.name}[{join(args, ", ")}]"
   end
 end
@@ -178,25 +200,25 @@ end
 # Format a TypeError as a human-readable string.
 pub cell format_type_error(err: TypeError) -> String
   return match err
-    case Mismatch(payload) ->
+    Mismatch(payload) ->
       "type mismatch at line {payload.line}: expected {payload.expected}, got {payload.actual}"
-    case UndefinedVar(payload) ->
+    UndefinedVar(payload) ->
       "undefined variable '{payload.name}' at line {payload.line}"
-    case NotCallable(payload) ->
+    NotCallable(payload) ->
       "not callable at line {payload.line}"
-    case ArgCount(payload) ->
+    ArgCount(payload) ->
       "wrong number of arguments at line {payload.line}: expected {payload.expected}, got {payload.actual}"
-    case UnknownField(payload) ->
+    UnknownField(payload) ->
       "unknown field '{payload.field}' on type '{payload.ty}' at line {payload.line}"
-    case UndefinedType(payload) ->
+    UndefinedType(payload) ->
       "undefined type '{payload.name}' at line {payload.line}"
-    case MissingReturn(payload) ->
+    MissingReturn(payload) ->
       "missing return in cell '{payload.name}' at line {payload.line}"
-    case ImmutableAssign(payload) ->
+    ImmutableAssign(payload) ->
       "cannot assign to immutable variable '{payload.name}' at line {payload.line}"
-    case IncompleteMatch(payload) ->
+    IncompleteMatch(payload) ->
       "incomplete match at line {payload.line}: missing variants {join(payload.missing, ", ")}"
-    case MustUseIgnored(payload) ->
+    MustUseIgnored(payload) ->
       "unused result of @must_use cell '{payload.name}' at line {payload.line}"
   end
 end

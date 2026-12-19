@@ -4618,6 +4618,27 @@ fn http_response_to_value(resp: HttpResponse) -> Value {
     let status = resp.status().as_u16() as i64;
     let ok = (200..300).contains(&(status as u16));
     let mut map = BTreeMap::new();
+    // Response headers, names lowercased; repeated headers are joined.
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in resp.headers() {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        headers
+            .entry(name.as_str().to_string())
+            .and_modify(|v| {
+                v.push_str(", ");
+                v.push_str(&value);
+            })
+            .or_insert_with(|| value.into_owned());
+    }
+    map.insert(
+        "headers".to_string(),
+        Value::new_map(
+            headers
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(StringRef::Owned(v))))
+                .collect(),
+        ),
+    );
     // A body that is too large, not UTF-8 or cut off mid-transfer is an error,
     // not an empty success.
     let body = match resp

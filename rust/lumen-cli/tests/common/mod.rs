@@ -113,7 +113,16 @@ impl FileRegistry {
         let refs: Vec<(&str, &str)> = toml_deps.iter().map(|(d, s)| (*d, s.as_str())).collect();
         write_package(&src, name, version, &refs);
 
-        let bytes = tgz_of(&src);
+        self.upload(&src, name, version, deps)
+    }
+
+    /// Publish an existing package directory with no dependencies.
+    pub fn publish_dir(&self, src: &Path, name: &str, version: &str) -> PathBuf {
+        self.upload(src, name, version, &[])
+    }
+
+    fn upload(&self, src: &Path, name: &str, version: &str, deps: &[(&str, &str)]) -> PathBuf {
+        let bytes = tgz_of(src);
         let hex = sha256_hex(&bytes);
         let rel = format!("artifacts/sha256/{}/{}", &hex[..2], &hex[2..]);
         let artifact = self.root.join(&rel);

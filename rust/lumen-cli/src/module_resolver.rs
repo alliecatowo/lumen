@@ -1,8 +1,20 @@
 //! Module resolution for Lumen imports.
 
+//!
+//! Local modules are searched first. Otherwise the first segment of an import
+//! names a dependency declared in the importing package's `lumen.toml`, by its
+//! unscoped name with `-` written as `_`: `@acme/http-utils` is
+//! `import http_utils: get`, and `import http_utils.url: parse` reads its
+//! `url` module. A package sees only the dependencies it declares.
+
+use crate::config::{DependencySpec, LumenConfig};
+use crate::lockfile::LockFile;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Source file extensions, in lookup order.
+const EXTENSIONS: [&str; 4] = ["lm", "lumen", "lm.md", "lumen.md"];
 
 /// Compile a source file with import resolution.
 pub fn compile_source_file(
@@ -18,11 +30,17 @@ pub struct SourceFailure {
     pub error: lumen_compiler::CompileError,
     pub source: String,
     pub filename: String,
+    /// Why an imported dependency could not be used, if that caused the error.
+    pub hint: Option<String>,
 }
 
 impl SourceFailure {
     pub fn render(&self) -> String {
-        lumen_compiler::format_error(&self.error, &self.source, &self.filename)
+        let mut out = lumen_compiler::format_error(&self.error, &self.source, &self.filename);
+        if let Some(hint) = &self.hint {
+            out.push_str(&format!("\nhint: {hint}\n"));
+        }
+        out
     }
 }
 
@@ -31,6 +49,18 @@ pub fn compile_source_file_located(
     path: &Path,
     source: &str,
     allow_unstable: bool,
+) -> Result<lumen_compiler::compiler::lir::LirModule, Box<SourceFailure>> {
+    compile_source_file_with_packages(path, source, allow_unstable, HashMap::new())
+}
+
+/// Like [`compile_source_file_located`], with dependency directories (by manifest
+/// key) that the caller has already resolved. Any other dependency is found from
+/// its `path`, or from `lumen.lock` and the install directory, without network.
+pub fn compile_source_file_with_packages(
+    path: &Path,
+    source: &str,
+    allow_unstable: bool,
+    located: HashMap<String, PathBuf>,
 ) -> Result<lumen_compiler::compiler::lir::LirModule, Box<SourceFailure>> {
     let source_dir = path
         .parent()
@@ -48,28 +78,38 @@ pub fn compile_source_file_located(
         }
     }
 
+    // Walk up from an absolute path, so this also works from inside `src/`.
+    let project_root = std::path::absolute(path)
+        .ok()
+        .and_then(|p| find_project_root(p.parent()?));
+    if let Some(project_root) = project_root {
+        resolver.packages = Some(Packages::new(project_root, located));
+    }
+
     let entry_module = resolver.entry_module_name(path);
     let resolver = RefCell::new(resolver);
-    let resolve_import = |module_path: &str| resolver.borrow_mut().resolve(module_path);
+    let resolve_import = |importer: Option<&str>, module_path: &str| {
+        resolver.borrow_mut().resolve_from(importer, module_path)
+    };
 
     let opts = lumen_compiler::CompileOptions {
         allow_unstable,
         entry_module,
         ..Default::default()
     };
-    lumen_compiler::compile_with_imports_and_origin(source, &resolve_import, &opts).map_err(
-        |pair| {
-            let (error, origin) = *pair;
-            let (path, source) = origin
-                .and_then(|key| resolver.borrow_mut().cache.remove(&key))
-                .unwrap_or_else(|| (path.to_path_buf(), source.to_owned()));
-            Box::new(SourceFailure {
-                error,
-                filename: path.display().to_string(),
-                source,
-            })
-        },
-    )
+    lumen_compiler::compile_with_importer(source, &resolve_import, &opts).map_err(|pair| {
+        let (error, origin) = *pair;
+        let (path, source) = origin
+            .and_then(|key| resolver.borrow_mut().cache.remove(&key))
+            .unwrap_or_else(|| (path.to_path_buf(), source.to_owned()));
+        let hint = resolver.borrow().hint_for(&error);
+        Box::new(SourceFailure {
+            hint,
+            error,
+            filename: path.display().to_string(),
+            source,
+        })
+    })
 }
 
 /// Find project root by looking for lumen.toml.
@@ -98,6 +138,8 @@ pub struct ModuleResolver {
     search_roots: Vec<PathBuf>,
     /// Cache of resolved module paths to source content
     cache: HashMap<String, (PathBuf, String)>,
+    /// The project whose dependencies can be imported, if there is one.
+    packages: Option<Packages>,
 }
 
 impl ModuleResolver {
@@ -106,6 +148,7 @@ impl ModuleResolver {
         Self {
             search_roots: vec![base_dir],
             cache: HashMap::new(),
+            packages: None,
         }
     }
 
@@ -187,38 +230,253 @@ impl ModuleResolver {
             return Some(cached.clone());
         }
 
-        // Convert module.path.notation to filesystem path
-        let fs_path = module_path.replace('.', "/");
-
         for root in &self.search_roots {
-            let candidates = [
-                root.join(format!("{}.lm", fs_path)),
-                root.join(format!("{}.lumen", fs_path)),
-                root.join(format!("{}.lm.md", fs_path)),
-                root.join(format!("{}.lumen.md", fs_path)),
-                root.join(fs_path.clone()).join("mod.lm"),
-                root.join(fs_path.clone()).join("mod.lumen"),
-                root.join(fs_path.clone()).join("mod.lm.md"),
-                root.join(fs_path.clone()).join("mod.lumen.md"),
-                root.join(fs_path.clone()).join("main.lm"),
-                root.join(fs_path.clone()).join("main.lumen"),
-                root.join(fs_path.clone()).join("main.lm.md"),
-                root.join(fs_path.clone()).join("main.lumen.md"),
-            ];
-
-            for path in &candidates {
-                if path.exists() {
-                    if let Ok(source) = std::fs::read_to_string(path) {
-                        self.cache
-                            .insert(module_path.to_string(), (path.clone(), source.clone()));
-                        return Some(source);
-                    }
+            if let Some(path) = find_module(root, module_path) {
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    self.cache
+                        .insert(module_path.to_string(), (path, source.clone()));
+                    return Some(source);
                 }
             }
         }
 
         None
     }
+
+    /// Resolve an import written in `importer`, returning a key unique to the
+    /// resolved file and its source.
+    fn resolve_from(
+        &mut self,
+        importer: Option<&str>,
+        module_path: &str,
+    ) -> Option<(String, String)> {
+        let importer = importer.and_then(|key| {
+            let package = self.packages.as_ref()?.modules.get(key)?.clone();
+            let dir = self.cache.get(key)?.0.parent()?.to_path_buf();
+            Some((package, dir))
+        });
+
+        // The project's own modules win over its dependencies.
+        if importer.is_none() {
+            if let Some(source) = self.resolve(module_path) {
+                return Some((module_path.to_string(), source));
+            }
+        }
+
+        let packages = self.packages.as_mut()?;
+        let (path, package) = packages.find(importer, module_path)?;
+        let source = std::fs::read_to_string(&path).ok()?;
+        let key = packages.key_for(&package, &path);
+        self.cache.insert(key.clone(), (path, source.clone()));
+        Some((key, source))
+    }
+
+    fn hint_for(&self, error: &lumen_compiler::CompileError) -> Option<String> {
+        let lumen_compiler::CompileError::Resolve(errors) = error else {
+            return None;
+        };
+        let unavailable = &self.packages.as_ref()?.unavailable;
+        errors.iter().find_map(|e| match e {
+            lumen_compiler::compiler::resolve::ResolveError::ModuleNotFound { module, .. } => {
+                unavailable.get(module.split('.').next()?).cloned()
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Find the source file for a dotted module path under `root`.
+fn find_module(root: &Path, module_path: &str) -> Option<PathBuf> {
+    let fs_path = module_path.replace('.', "/");
+    let stems = [
+        fs_path.clone(),
+        format!("{fs_path}/mod"),
+        format!("{fs_path}/main"),
+    ];
+    stems.iter().find_map(|stem| find_stem(root, stem))
+}
+
+fn find_stem(root: &Path, stem: &str) -> Option<PathBuf> {
+    EXTENSIONS
+        .iter()
+        .map(|ext| root.join(format!("{stem}.{ext}")))
+        .find(|p| p.is_file())
+}
+
+/// The name a dependency is imported by: its unscoped name, `-` written `_`.
+pub fn import_name(dependency: &str) -> String {
+    dependency
+        .rsplit('/')
+        .next()
+        .unwrap_or(dependency)
+        .replace('-', "_")
+}
+
+/// A package reached through an import.
+#[derive(Debug, Clone)]
+struct Package {
+    name: String,
+    dir: PathBuf,
+}
+
+/// Locates the packages a project's imports refer to.
+struct Packages {
+    root: PathBuf,
+    located: HashMap<String, PathBuf>,
+    lock: LockFile,
+    /// Module key to the dependency that module belongs to.
+    modules: HashMap<String, Package>,
+    /// Import name to why that dependency cannot be used.
+    unavailable: HashMap<String, String>,
+}
+
+impl Packages {
+    fn new(root: PathBuf, located: HashMap<String, PathBuf>) -> Self {
+        let lock = LockFile::load(&root.join("lumen.lock")).unwrap_or_default();
+        Self {
+            root,
+            located,
+            lock,
+            modules: HashMap::new(),
+            unavailable: HashMap::new(),
+        }
+    }
+
+    /// Find an import that is not a project-local module. `importer` is the
+    /// dependency and directory of the importing file, or None for the project.
+    fn find(
+        &mut self,
+        importer: Option<(Package, PathBuf)>,
+        module_path: &str,
+    ) -> Option<(PathBuf, Package)> {
+        let (first, rest) = match module_path.split_once('.') {
+            Some((first, rest)) => (first, Some(rest)),
+            None => (module_path, None),
+        };
+
+        let from = match &importer {
+            Some((package, file_dir)) => {
+                let roots = [
+                    file_dir.clone(),
+                    package.dir.join("src"),
+                    package.dir.clone(),
+                ];
+                if let Some(path) = roots.iter().find_map(|r| find_module(r, module_path)) {
+                    return Some((path, package.clone()));
+                }
+                if first == import_name(&package.name) {
+                    return Some((module_in(&package.dir, rest)?, package.clone()));
+                }
+                package.dir.clone()
+            }
+            None => self.root.clone(),
+        };
+
+        let config = LumenConfig::load_from(&from.join("lumen.toml")).ok()?;
+        let mut matches: Vec<(&String, &DependencySpec)> = config.dependencies.iter().collect();
+        if importer.is_none() {
+            matches.extend(config.dev_dependencies.iter());
+        }
+        matches.retain(|(name, _)| import_name(name) == first);
+        matches.sort_by(|a, b| a.0.cmp(b.0));
+        matches.dedup_by(|a, b| a.0 == b.0);
+
+        let (name, spec) = match matches.as_slice() {
+            [] => return None,
+            [only] => *only,
+            several => {
+                let names: Vec<&str> = several.iter().map(|(n, _)| n.as_str()).collect();
+                self.unavailable.insert(
+                    first.to_string(),
+                    format!(
+                        "`{first}` is ambiguous between dependencies {}",
+                        names.join(", ")
+                    ),
+                );
+                return None;
+            }
+        };
+
+        let Some(dir) = self
+            .locate(name, spec, &from)
+            .filter(|dir| dir.join("lumen.toml").is_file())
+        else {
+            self.unavailable.insert(
+                first.to_string(),
+                format!("dependency '{name}' is declared but not installed; run `wares install`"),
+            );
+            return None;
+        };
+        let package = Package {
+            name: name.clone(),
+            dir,
+        };
+        Some((module_in(&package.dir, rest)?, package))
+    }
+
+    fn locate(&self, name: &str, spec: &DependencySpec, from: &Path) -> Option<PathBuf> {
+        if let Some(dir) = self.located.get(name) {
+            return Some(dir.clone());
+        }
+        if let DependencySpec::Path { path } = spec {
+            return Some(from.join(path));
+        }
+        let locked = self.lock.get_package(name)?;
+        let registry_dir = crate::wares::ops::registry_dir_for(&self.root);
+        if let Some(path) = locked.get_path() {
+            Some(self.root.join(path))
+        } else if let Some((url, rev)) = locked.parse_git_source() {
+            Some(crate::wares::ops::git_install_dir(
+                &registry_dir,
+                &url,
+                &rev,
+            ))
+        } else {
+            Some(crate::wares::ops::registry_install_dir(
+                &registry_dir,
+                name,
+                &locked.version,
+            ))
+        }
+    }
+
+    /// A key for `path`, a module of `package`, that no local module can have.
+    fn key_for(&mut self, package: &Package, path: &Path) -> String {
+        let rel = path
+            .strip_prefix(package.dir.join("src"))
+            .or_else(|_| path.strip_prefix(&package.dir))
+            .ok()
+            .and_then(module_name_from_rel_path)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| path.display().to_string());
+        let mut key = format!("dep:{}.{rel}", package.name);
+        // Two directories under one name (or `src/x` beside `x`) stay distinct.
+        if self.modules.get(&key).is_some_and(|p| p.dir != package.dir) {
+            key = format!("{key}@{}", package.dir.display());
+        }
+        self.modules.insert(key.clone(), package.clone());
+        key
+    }
+}
+
+/// The module `rest` of the package at `dir`, or its entry module for None:
+/// `[package.lib] path`, else `lib`, `mod` or `main` in `src/` or the root.
+fn module_in(dir: &Path, rest: Option<&str>) -> Option<PathBuf> {
+    let roots = [dir.join("src"), dir.to_path_buf()];
+    if let Some(rest) = rest {
+        return roots.iter().find_map(|r| find_module(r, rest));
+    }
+    let declared = LumenConfig::load_from(&dir.join("lumen.toml"))
+        .ok()
+        .and_then(|c| c.package?.lib?.path);
+    if let Some(path) = declared {
+        return Some(dir.join(path)).filter(|p| p.is_file());
+    }
+    roots.iter().find_map(|root| {
+        ["lib", "mod", "main"]
+            .iter()
+            .find_map(|stem| find_stem(root, stem))
+    })
 }
 
 /// Remove `.` (`CurDir`) components so relative paths like `pkg/sub.lm` and

@@ -279,7 +279,7 @@ pub fn build() {
             bold(&dep.name),
             gray("(dependency)")
         );
-        match compile_package_sources(&dep.path) {
+        match compile_package_sources(&dep.path, &deps) {
             Ok(_count) => {}
             Err(e) => {
                 eprintln!("    {}", red(&e));
@@ -290,7 +290,7 @@ pub fn build() {
 
     // Compile the main package
     println!("{} {}", status_label("Compiling"), bold(pkg_name));
-    match compile_package_sources(project_dir) {
+    match compile_package_sources(project_dir, &deps) {
         Ok(_count) => {}
         Err(e) => {
             eprintln!("    {}", red(&e));
@@ -355,7 +355,7 @@ pub fn check() {
             bold(&dep.name),
             gray("(dependency)")
         );
-        match compile_package_sources(&dep.path) {
+        match compile_package_sources(&dep.path, &deps) {
             Ok(_count) => {}
             Err(e) => {
                 eprintln!("    {}", red(&e));
@@ -365,7 +365,7 @@ pub fn check() {
     }
 
     println!("{} {}", status_label("Checking"), bold(pkg_name));
-    match compile_package_sources(project_dir) {
+    match compile_package_sources(project_dir, &deps) {
         Ok(_count) => {}
         Err(e) => {
             eprintln!("    {}", red(&e));
@@ -433,7 +433,7 @@ fn resolve_dependencies_with_registry(
     // Local cache directory for downloaded packages (separate from registry URL)
     let registry_dir = registry_dir_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(local_registry_dir);
+        .unwrap_or_else(|| registry_dir_for(project_dir));
 
     // Check for lockfile
     let mut lockfile = None;
@@ -720,10 +720,7 @@ fn materialize_package(
                 .map_err(|e| format!("failed to fetch git repo: {}", e))?;
 
             // Create install directory based on URL and revision
-            let install_dir = registry_dir
-                .join("git")
-                .join(sanitize_filename(url))
-                .join(rev.get(..8).unwrap_or(rev.as_str()));
+            let install_dir = git_install_dir(registry_dir, url, rev);
 
             if !install_dir.exists() {
                 println!("{} {} from {}", status_label("Cloning"), pkg.name, url);
@@ -851,7 +848,7 @@ fn resolve_dep(
 
 /// Compile all supported Lumen source files found in a package directory.
 /// Returns the number of files compiled, or the first error.
-fn compile_package_sources(pkg_dir: &Path) -> Result<usize, String> {
+fn compile_package_sources(pkg_dir: &Path, deps: &[ResolvedDep]) -> Result<usize, String> {
     let sources = find_lumen_sources(pkg_dir);
     if sources.is_empty() {
         return Err(format!(
@@ -860,66 +857,35 @@ fn compile_package_sources(pkg_dir: &Path) -> Result<usize, String> {
         ));
     }
 
+    let located: HashMap<String, PathBuf> = deps
+        .iter()
+        .map(|d| (d.name.clone(), d.path.clone()))
+        .collect();
     for src in &sources {
-        compile_source_with_imports(src, pkg_dir)?;
+        compile_source_with_imports(src, located.clone())?;
     }
 
     Ok(sources.len())
 }
 
-fn compile_source_with_imports(source_path: &Path, pkg_dir: &Path) -> Result<(), String> {
+fn compile_source_with_imports(
+    source_path: &Path,
+    located: HashMap<String, PathBuf>,
+) -> Result<(), String> {
     let content = std::fs::read_to_string(source_path)
         .map_err(|e| format!("cannot read '{}': {}", source_path.display(), e))?;
-    let source_dir = source_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| pkg_dir.to_path_buf());
 
-    let mut roots = vec![source_dir];
-    let src_dir = pkg_dir.join("src");
-    if src_dir.is_dir() && !roots.contains(&src_dir) {
-        roots.push(src_dir);
-    }
-    let pkg_root = pkg_dir.to_path_buf();
-    if !roots.contains(&pkg_root) {
-        roots.push(pkg_root);
-    }
-
-    let resolve_import = |module_path: &str| resolve_module_from_roots(module_path, &roots);
-
-    let compile_result = lumen_compiler::compile_with_imports(&content, &resolve_import);
-
-    compile_result.map_err(|e| format!("{}: {}", source_path.display(), e))?;
+    crate::module_resolver::compile_source_file_with_packages(
+        source_path,
+        &content,
+        false,
+        located,
+    )
+    .map_err(|e| {
+        let hint = e.hint.map(|h| format!("\nhint: {h}")).unwrap_or_default();
+        format!("{}: {}{}", e.filename, e.error, hint)
+    })?;
     Ok(())
-}
-
-fn resolve_module_from_roots(module_path: &str, roots: &[PathBuf]) -> Option<String> {
-    let fs_path = module_path.replace('.', "/");
-    for root in roots {
-        let candidates = [
-            root.join(format!("{}.lm", fs_path)),
-            root.join(format!("{}.lumen", fs_path)),
-            root.join(format!("{}.lm.md", fs_path)),
-            root.join(format!("{}.lumen.md", fs_path)),
-            root.join(fs_path.clone()).join("mod.lm"),
-            root.join(fs_path.clone()).join("mod.lumen"),
-            root.join(fs_path.clone()).join("mod.lm.md"),
-            root.join(fs_path.clone()).join("mod.lumen.md"),
-            root.join(fs_path.clone()).join("main.lm"),
-            root.join(fs_path.clone()).join("main.lumen"),
-            root.join(fs_path.clone()).join("main.lm.md"),
-            root.join(fs_path.clone()).join("main.lumen.md"),
-        ];
-
-        for candidate in candidates {
-            if candidate.exists() {
-                if let Ok(src) = std::fs::read_to_string(candidate) {
-                    return Some(src);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn is_lumen_source(path: &Path) -> bool {
@@ -1118,86 +1084,46 @@ fn sync_lockfile(
 
 /// Add a dependency to lumen.toml
 pub fn add(package: &str, path_opt: Option<&str>) {
-    let (config_path, mut config) = match LumenConfig::load_with_path() {
-        Some(pair) => pair,
-        None => {
-            eprintln!(
-                "{} no lumen.toml found (run `wares init` first)",
-                red("error:")
-            );
-            std::process::exit(1);
-        }
+    add_with_kind(package, path_opt, DependencyKind::Normal);
+}
+
+/// Turn `@scope/name` or `@scope/name@constraint` into a manifest entry. Without
+/// a constraint, ask the registry for its newest release.
+fn registry_dependency(
+    package: &str,
+    registry_url: &str,
+) -> Result<(String, DependencySpec), String> {
+    let (name, constraint) = match package.match_indices('@').nth(1) {
+        Some((i, _)) => (&package[..i], Some(&package[i + 1..])),
+        None => (package, None),
     };
-
-    let (dep_name, dep_spec) = if package.starts_with("http") || package.starts_with("git@") {
-        let url = package.to_string();
-        let name_part = url.split('/').next_back().unwrap_or("unknown");
-        let name = name_part
-            .strip_suffix(".git")
-            .unwrap_or(name_part)
-            .to_string();
-
-        (
-            name,
-            DependencySpec::Git {
-                git: url,
-                branch: None,
-                tag: None,
-                rev: None,
-                features: None,
-                optional: None,
-            },
-        )
-    } else if let Some(path) = path_opt {
-        (
-            package.to_string(),
-            DependencySpec::Path {
-                path: path.to_string(),
-            },
-        )
-    } else {
-        eprintln!(
-            "{} --path is required for now (or use a git URL)",
-            red("error:")
-        );
-        std::process::exit(1);
-    };
-
-    // Add to dependencies map
-    config
-        .dependencies
-        .insert(dep_name.clone(), dep_spec.clone());
-
-    // Serialize back to TOML
-    let toml_content = toml::to_string_pretty(&config).unwrap_or_else(|e| {
-        eprintln!("{} serializing config: {}", red("error:"), e);
-        std::process::exit(1);
-    });
-
-    std::fs::write(&config_path, &toml_content).unwrap_or_else(|e| {
-        eprintln!("{} writing lumen.toml: {}", red("error:"), e);
-        std::process::exit(1);
-    });
-
-    match dep_spec {
-        DependencySpec::Path { path } => {
-            println!(
-                "{} dependency {} {{ path = \"{}\" }}",
-                status_label("Added"),
-                bold(&dep_name),
-                path
-            );
-        }
-        DependencySpec::Git { git, .. } => {
-            println!(
-                "{} dependency {} {{ git = \"{}\" }}",
-                status_label("Added"),
-                bold(&dep_name),
-                git
-            );
-        }
-        _ => {}
+    if !crate::config::is_valid_package_name(name) {
+        return Err(format!(
+            "invalid package name '{name}': expected @namespace/name"
+        ));
     }
+    let constraint = match constraint {
+        Some(c) => {
+            crate::semver::Constraint::parse(c)
+                .map_err(|e| format!("invalid version constraint '{c}': {e}"))?;
+            c.to_string()
+        }
+        None => {
+            let index = RegistryClient::new(registry_url)
+                .fetch_package_index(name)
+                .map_err(|e| format!("cannot look up '{name}' in {registry_url}: {e}"))?;
+            let newest = index
+                .versions
+                .iter()
+                .filter(|v| !index.yanked.contains_key(*v))
+                .filter_map(|v| Some((v.parse::<crate::semver::Version>().ok()?, v)))
+                .filter(|(parsed, _)| !parsed.is_prerelease())
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .ok_or_else(|| format!("'{name}' has no installable release"))?;
+            format!("^{}", newest.1)
+        }
+    };
+    Ok((name.to_string(), DependencySpec::Version(constraint)))
 }
 
 /// Remove a dependency from lumen.toml
@@ -1563,7 +1489,20 @@ fn path_display(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn registry_install_dir(registry_dir: &Path, name: &str, version: &str) -> PathBuf {
+/// The install root for a project: `LUMEN_REGISTRY_DIR`, else `.lumen/registry`,
+/// relative to the project.
+pub(crate) fn registry_dir_for(project_dir: &Path) -> PathBuf {
+    project_dir.join(local_registry_dir())
+}
+
+pub(crate) fn git_install_dir(registry_dir: &Path, url: &str, rev: &str) -> PathBuf {
+    registry_dir
+        .join("git")
+        .join(sanitize_filename(url))
+        .join(rev.get(..8).unwrap_or(rev))
+}
+
+pub(crate) fn registry_install_dir(registry_dir: &Path, name: &str, version: &str) -> PathBuf {
     registry_dir.join("installed").join(name).join(version)
 }
 
@@ -2262,11 +2201,10 @@ pub fn add_with_kind(package: &str, path_opt: Option<&str>, kind: DependencyKind
             },
         )
     } else {
-        eprintln!(
-            "{} --path is required for now (or use a git URL)",
-            red("error:")
-        );
-        std::process::exit(1);
+        registry_dependency(package, &config.registry_url()).unwrap_or_else(|e| {
+            eprintln!("{} {}", red("error:"), e);
+            std::process::exit(1);
+        })
     };
 
     // Add to the appropriate dependency set based on kind
@@ -2322,6 +2260,16 @@ pub fn add_with_kind(package: &str, path_opt: Option<&str>, kind: DependencyKind
                 kind_str,
                 bold(&dep_name),
                 git
+            );
+        }
+        DependencySpec::Version(version) => {
+            println!(
+                "{} {} {} = \"{}\" (run `wares install`, then `import {}`)",
+                status_label("Added"),
+                kind_str,
+                bold(&dep_name),
+                version,
+                crate::module_resolver::import_name(&dep_name)
             );
         }
         _ => {}

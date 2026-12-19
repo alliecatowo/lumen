@@ -319,6 +319,26 @@ pub fn compile_with_imports_and_origin(
     resolve_import: &dyn Fn(&str) -> Option<String>,
     options: &CompileOptions,
 ) -> Result<LirModule, Box<(CompileError, Option<String>)>> {
+    let resolve =
+        |_: Option<&str>, path: &str| resolve_import(path).map(|source| (path.to_string(), source));
+    compile_with_importer(source, &resolve, options)
+}
+
+/// Import resolver that knows who is importing: `(importer, written path)` to
+/// `(module key, source)`.
+///
+/// `importer` is the key this resolver returned for the importing module (or the
+/// entry module name, if any). The key identifies a module for cycle detection
+/// and error origins, so two different files must never share one. This lets
+/// packages have their own import scope.
+pub type ImporterResolver<'a> = dyn Fn(Option<&str>, &str) -> Option<(String, String)> + 'a;
+
+/// [`compile_with_imports_and_origin`] with an [`ImporterResolver`].
+pub fn compile_with_importer(
+    source: &str,
+    resolve_import: &ImporterResolver,
+    options: &CompileOptions,
+) -> Result<LirModule, Box<(CompileError, Option<String>)>> {
     with_compiler_stack(|| {
         let mut compilation_stack = Vec::new();
         if let Some(root) = options.entry_module.as_deref().filter(|s| !s.is_empty()) {
@@ -355,14 +375,11 @@ pub fn compile_raw_with_imports(
     let options = CompileOptions::default();
     with_compiler_stack(|| {
         let mut compilation_stack = Vec::new();
-        compile_with_imports_internal(
-            source,
-            resolve_import,
-            &mut compilation_stack,
-            &options,
-            false,
-        )
-        .map(|compiled| compiled.module)
+        let resolve = |_: Option<&str>, path: &str| {
+            resolve_import(path).map(|source| (path.to_string(), source))
+        };
+        compile_with_imports_internal(source, &resolve, &mut compilation_stack, &options, false)
+            .map(|compiled| compiled.module)
     })
 }
 
@@ -370,7 +387,7 @@ pub fn compile_raw_with_imports(
 /// transitive module exports, and deterministic circular-import detection.
 fn compile_with_imports_internal(
     source: &str,
-    resolve_import: &dyn Fn(&str) -> Option<String>,
+    resolve_import: &ImporterResolver,
     compilation_stack: &mut Vec<String>,
     options: &CompileOptions,
     extract_markdown: bool,
@@ -458,10 +475,15 @@ fn compile_with_imports_internal(
     for import in imports {
         let module_path = import.path.join(".");
 
+        // Resolve the module source
+        let importer = compilation_stack.last().map(String::as_str);
+        let resolved = resolve_import(importer, &module_path);
+        let module_key = resolved.as_ref().map_or(&module_path, |(key, _)| key);
+
         // Deterministic circular import detection
-        if let Some(cycle_start) = compilation_stack.iter().position(|m| m == &module_path) {
+        if let Some(cycle_start) = compilation_stack.iter().position(|m| m == module_key) {
             let mut chain_nodes = compilation_stack[cycle_start..].to_vec();
-            chain_nodes.push(module_path.clone());
+            chain_nodes.push(module_key.clone());
             return Err(CompileError::Resolve(vec![
                 compiler::resolve::ResolveError::CircularImport {
                     module: module_path,
@@ -470,20 +492,16 @@ fn compile_with_imports_internal(
             ]));
         }
 
-        // Resolve the module source
-        let imported_source = match resolve_import(&module_path) {
-            Some(src) => src,
-            None => {
-                import_errors.push(compiler::resolve::ResolveError::ModuleNotFound {
-                    module: module_path.clone(),
-                    line: import.span.line,
-                });
-                continue;
-            }
+        let Some((module_key, imported_source)) = resolved else {
+            import_errors.push(compiler::resolve::ResolveError::ModuleNotFound {
+                module: module_path.clone(),
+                line: import.span.line,
+            });
+            continue;
         };
 
         // Keep the failing import chain for diagnostics. Pop successes before visiting siblings.
-        compilation_stack.push(module_path.clone());
+        compilation_stack.push(module_key);
         let compiled_result = compile_with_imports_internal(
             &imported_source,
             resolve_import,

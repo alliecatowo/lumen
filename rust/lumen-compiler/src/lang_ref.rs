@@ -135,6 +135,11 @@ fn opcode_info(op: &OpCode) -> (&str, &str, &str) {
             "Create union with tag B and payload register C",
             "Data Construction",
         ),
+        NewNamedUnion => (
+            "A, B, C",
+            "Create named-field union with tag B and record payload register C",
+            "Data Construction",
+        ),
         NewTuple => (
             "A, B",
             "Create tuple from B values starting at A+1",

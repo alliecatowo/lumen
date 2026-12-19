@@ -525,6 +525,7 @@ fn instr_writes_to_a(op: OpCode) -> bool {
             | OpCode::NewMap
             | OpCode::NewRecord
             | OpCode::NewUnion
+            | OpCode::NewNamedUnion
             | OpCode::NewTuple
             | OpCode::NewSet
             | OpCode::GetField
@@ -607,8 +608,8 @@ fn instr_reads_reg(instr: &Instruction, reg: u8) -> bool {
         OpCode::NewMap => reg > a && reg <= a.saturating_add(b.saturating_mul(2)),
         // NewRecord: reads registers after a (fields), conservatively treat as reading a range
         OpCode::NewRecord => reg > a,
-        // NewUnion reads b and c
-        OpCode::NewUnion => b == reg || c == reg,
+        // NewUnion and NewNamedUnion read b and c
+        OpCode::NewUnion | OpCode::NewNamedUnion => b == reg || c == reg,
         // ToolCall reads a (args map)
         OpCode::ToolCall => a == reg,
         // Perform reads arguments placed in registers a+1..
@@ -674,7 +675,7 @@ fn hoist_may_read(instr: &Instruction, r: u8) -> bool {
         OpCode::Call | OpCode::TailCall => r >= a && r <= a.saturating_add(b),
         OpCode::NewList | OpCode::NewTuple | OpCode::NewSet => r > a && r <= a.saturating_add(b),
         OpCode::NewMap => r > a && r <= a.saturating_add(b.saturating_mul(2)),
-        OpCode::NewRecord | OpCode::NewUnion => r > a || b == r || c == r,
+        OpCode::NewRecord | OpCode::NewUnion | OpCode::NewNamedUnion => r > a || b == r || c == r,
         OpCode::Intrinsic => r >= c,
         _ => true,
     }
@@ -700,6 +701,7 @@ fn hoist_may_write(instr: &Instruction, r: u8) -> bool {
         | OpCode::NewMap
         | OpCode::NewRecord
         | OpCode::NewUnion
+        | OpCode::NewNamedUnion
         | OpCode::Intrinsic => a == r,
         _ => true,
     }
@@ -3493,9 +3495,9 @@ impl<'a> Lowerer<'a> {
     /// Lower an enum (or built-in Result `ok`/`err`) variant constructor call.
     ///
     /// Named-field variants (`!variant.fields.is_empty()`) pack their fields into a
-    /// `Value::Record` payload (`NewRecord(variant_name)` + `SetIndex` per field) and
-    /// wrap it in `NewUnion(tag = variant_name, payload = record)`.
-    /// Unit and positional variants keep the existing Nil / raw value / NewTuple payload.
+    /// `Value::Record` payload (`NewRecord(variant_name)` + `SetField` per field) and
+    /// wrap it in `NewNamedUnion(tag = variant_name, payload = record)`.
+    /// Unit and positional variants keep `NewUnion` with Nil / raw value / NewTuple payload.
     fn lower_enum_variant_ctor(
         &mut self,
         enum_name: Option<&str>,
@@ -3519,6 +3521,7 @@ impl<'a> Lowerer<'a> {
                     }
                 })
         };
+        let is_named_fields = named_fields.is_some();
 
         let payload_reg = if let Some(field_names) = named_fields {
             let rec_reg = ra.alloc_temp();
@@ -3599,12 +3602,12 @@ impl<'a> Lowerer<'a> {
         consts.push(Constant::String(variant_name.to_string()));
         instrs.push(Instruction::abx(OpCode::LoadK, tag_reg, kidx));
 
-        instrs.push(Instruction::abc(
-            OpCode::NewUnion,
-            dest,
-            tag_reg,
-            payload_reg,
-        ));
+        let union_op = if is_named_fields {
+            OpCode::NewNamedUnion
+        } else {
+            OpCode::NewUnion
+        };
+        instrs.push(Instruction::abc(union_op, dest, tag_reg, payload_reg));
         dest
     }
 

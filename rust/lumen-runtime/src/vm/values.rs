@@ -64,15 +64,51 @@ pub struct UnionValue {
     /// Interned string ID for the variant tag (e.g., "Leaf", "Branch", "ok", "err").
     /// Resolved via `StringTable::resolve(tag)` when a human-readable name is needed.
     pub tag: u32,
+    /// Whether this union was constructed by a named-field enum variant
+    /// (`OpCode::NewNamedUnion`), whose `Value::Record` payload represents the
+    /// variant's own fields rather than a positional record argument.
+    pub is_named_fields: bool,
     pub payload: Arc<Value>,
 }
+
+impl UnionValue {
+    /// Construct a positional or unit enum/union variant (`is_named_fields = false`).
+    pub fn positional(tag: u32, payload: Value) -> Self {
+        Self {
+            tag,
+            is_named_fields: false,
+            payload: Arc::new(payload),
+        }
+    }
+
+    /// Construct a named-field enum variant (`is_named_fields = true`).
+    pub fn named(tag: u32, payload: Value) -> Self {
+        Self {
+            tag,
+            is_named_fields: true,
+            payload: Arc::new(payload),
+        }
+    }
+}
+
+/// Marks a named-field variant in the serialized tag of a [`UnionValue`].
+const NAMED_FIELDS_BIT: u32 = 1 << 31;
 
 impl Serialize for UnionValue {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        // Keep the 2-field wire format (`tag`, `payload`) for bincode `Value`
+        // compatibility across idempotency/versioning caches. `is_named_fields`
+        // travels in the tag's high bit, which interned IDs never reach, so
+        // older data decodes unchanged.
         let mut s = serializer.serialize_struct("UnionValue", 2)?;
         // Serialize the intern ID as-is; the deserializer will re-intern.
-        s.serialize_field("tag", &self.tag)?;
+        let flag = if self.is_named_fields {
+            NAMED_FIELDS_BIT
+        } else {
+            0
+        };
+        s.serialize_field("tag", &(self.tag | flag))?;
         s.serialize_field("payload", &self.payload)?;
         s.end()
     }
@@ -87,7 +123,8 @@ impl<'de> Deserialize<'de> for UnionValue {
         }
         let h = Helper::deserialize(deserializer)?;
         Ok(UnionValue {
-            tag: h.tag,
+            tag: h.tag & !NAMED_FIELDS_BIT,
+            is_named_fields: h.tag & NAMED_FIELDS_BIT != 0,
             payload: Arc::new(h.payload),
         })
     }
@@ -278,7 +315,12 @@ impl Value {
                 let tag_str = resolved_tag.unwrap_or("<unknown>");
                 match u.payload.as_ref() {
                     Value::Null => tag_str.to_string(),
-                    Value::Record(r) if resolved_tag == Some(r.type_name.as_str()) => {
+                    // `u.is_named_fields` is set exclusively by `OpCode::NewNamedUnion` for
+                    // named-field enum variants, distinguishing `Circle(radius: 5.0)` from
+                    // positional same-tag `SameWrap.Pt(Pt(x: 1, y: 2))` -> `Pt(Pt(x: 1, y: 2))`.
+                    Value::Record(r)
+                        if u.is_named_fields && resolved_tag == Some(r.type_name.as_str()) =>
+                    {
                         u.payload.as_string_resolved(strings)
                     }
                     payload => format!("{}({})", tag_str, payload.as_string_resolved(strings)),
@@ -490,6 +532,99 @@ impl Value {
             _ => self.display_pretty(),
         }
     }
+
+    /// Pretty display for user-facing output, resolving interned strings and
+    /// union tags using the provided `StringTable`.
+    ///
+    /// Matches [`Value::display_pretty`] verbatim on all non-union, non-interned
+    /// values while rendering enum/union variants with resolved names and quoting
+    /// strings inside containers and payloads.
+    pub fn display_pretty_resolved(&self, strings: &StringTable) -> String {
+        match self {
+            Value::String(StringRef::Owned(s)) => s.clone(),
+            Value::String(StringRef::Interned(id)) => {
+                strings.resolve(*id).unwrap_or("").to_string()
+            }
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::BigInt(n) => n.to_string(),
+            Value::Float(f) => format_float(*f),
+            Value::Bytes(b) => format!("<bytes:{}>", b.len()),
+            Value::List(l) => {
+                let items: Vec<String> = l
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
+            Value::Tuple(t) => {
+                let items: Vec<String> = t
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("({})", items.join(", "))
+            }
+            Value::Set(s) => {
+                let items: Vec<String> = s
+                    .iter()
+                    .map(|v| v.display_quoted_resolved(strings))
+                    .collect();
+                format!("set[{}]", items.join(", "))
+            }
+            Value::Map(m) => {
+                let entries: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| format!("\"{}\": {}", k, v.display_quoted_resolved(strings)))
+                    .collect();
+                format!("{{{}}}", entries.join(", "))
+            }
+            Value::Record(r) => {
+                if r.fields.is_empty() {
+                    format!("{}()", r.type_name)
+                } else {
+                    let fields: Vec<String> = r
+                        .fields
+                        .iter()
+                        .map(|(k, v)| format!("{}: {}", k, v.display_quoted_resolved(strings)))
+                        .collect();
+                    format!("{}({})", r.type_name, fields.join(", "))
+                }
+            }
+            Value::Union(u) => {
+                let resolved_tag = strings.resolve(u.tag);
+                let tag_str = resolved_tag.unwrap_or("<unknown>");
+                match u.payload.as_ref() {
+                    Value::Null => tag_str.to_string(),
+                    // `u.is_named_fields` is set exclusively by `OpCode::NewNamedUnion` for
+                    // named-field enum variants whose synthetic `Value::Record` payload holds the
+                    // variant's own fields, distinguishing `Circle(radius: 5.0)` from positional
+                    // same-tag `SameWrap.Pt(Pt(x: 1, y: 2))` -> `Pt(Pt(x: 1, y: 2))`.
+                    Value::Record(r)
+                        if u.is_named_fields && resolved_tag == Some(r.type_name.as_str()) =>
+                    {
+                        u.payload.display_pretty_resolved(strings)
+                    }
+                    payload => format!("{}({})", tag_str, payload.display_quoted_resolved(strings)),
+                }
+            }
+            Value::Closure(c) => format!("<closure:cell={}>", c.cell_idx),
+            Value::Future(f) => format!("<future:{}:{}>", f.id, future_status_name(f.state)),
+            Value::TraceRef(t) => format!("<trace:{}:{}>", t.trace_id, t.seq),
+        }
+    }
+
+    /// Display with quotes for strings (used inside containers and union payloads),
+    /// resolving interned strings and union tags using `StringTable`.
+    fn display_quoted_resolved(&self, strings: &StringTable) -> String {
+        match self {
+            Value::String(StringRef::Owned(s)) => format!("\"{}\"", s),
+            Value::String(StringRef::Interned(id)) => {
+                format!("\"{}\"", strings.resolve(*id).unwrap_or(""))
+            }
+            _ => self.display_pretty_resolved(strings),
+        }
+    }
 }
 
 /// Format a float nicely (avoid unnecessary trailing zeros but keep at least one decimal)
@@ -545,6 +680,8 @@ impl PartialEq for Value {
             (Value::Record(a), Value::Record(b)) => {
                 a.type_name == b.type_name && a.fields == b.fields
             }
+            // Compare `(tag, payload)` only — excluding `is_named_fields` keeps
+            // legacy v1 snapshots equal to live named-field variants.
             (Value::Union(a), Value::Union(b)) => a.tag == b.tag && a.payload == b.payload,
             (Value::Closure(a), Value::Closure(b)) => {
                 a.cell_idx == b.cell_idx && a.captures == b.captures
@@ -627,6 +764,7 @@ pub fn values_equal(a: &Value, b: &Value, strings: &StringTable) -> bool {
                         .is_some_and(|vb| values_equal(va, vb, strings))
                 })
         }
+        // Compare `(tag, payload)` only so legacy v1 snapshots compare equal to live variants.
         (Value::Union(x), Value::Union(y)) => {
             x.tag == y.tag && values_equal(&x.payload, &y.payload, strings)
         }
@@ -700,6 +838,7 @@ impl Ord for Value {
                     Ordering::Equal
                 })
             }),
+            // Order by `(tag, payload)` only to stay consistent with `PartialEq`.
             (Value::Union(a), Value::Union(b)) => {
                 a.tag.cmp(&b.tag).then_with(|| a.payload.cmp(&b.payload))
             }
@@ -1086,40 +1225,41 @@ mod tests {
 
     #[test]
     fn test_union_named_record_payload_formatting_and_equality() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<UnionValue>(), 16);
+
         let mut table = StringTable::new();
         let cons_tag = table.intern("Cons");
         let nil_tag = table.intern("Nil");
         let at_tag = table.intern("At");
         let msg_tag = table.intern("Msg");
+        let pt_tag = table.intern("Pt");
         let hi_id = table.intern("hi");
 
-        let nil = Value::Union(UnionValue {
-            tag: nil_tag,
-            payload: Arc::new(Value::Null),
-        });
+        let nil = Value::Union(UnionValue::positional(nil_tag, Value::Null));
 
         // Build identical Cons variants with fields inserted in opposite orders.
         let mut fields_a = BTreeMap::new();
         fields_a.insert("value".to_string(), Value::Int(1));
         fields_a.insert("next".to_string(), nil.clone());
-        let cons_a = Value::Union(UnionValue {
-            tag: cons_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let cons_a = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
                 type_name: "Cons".into(),
                 fields: fields_a,
-            })),
-        });
+            }),
+        ));
 
         let mut fields_b = BTreeMap::new();
         fields_b.insert("next".to_string(), nil.clone());
         fields_b.insert("value".to_string(), Value::Int(1));
-        let cons_b = Value::Union(UnionValue {
-            tag: cons_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let cons_b = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
                 type_name: "Cons".into(),
                 fields: fields_b,
-            })),
-        });
+            }),
+        ));
 
         // Clean formatting: no double-wrapping `Cons(Cons(...))`.
         assert_eq!(nil.as_string_resolved(&table), "Nil");
@@ -1136,13 +1276,13 @@ mod tests {
         let mut outer_fields = BTreeMap::new();
         outer_fields.insert("value".to_string(), Value::Int(2));
         outer_fields.insert("next".to_string(), cons_a.clone());
-        let cons_outer = Value::Union(UnionValue {
-            tag: cons_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let cons_outer = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
                 type_name: "Cons".into(),
                 fields: outer_fields,
-            })),
-        });
+            }),
+        ));
         assert_eq!(
             cons_outer.as_string_resolved(&table),
             "Cons(next: Cons(next: Nil, value: 1), value: 2)"
@@ -1152,14 +1292,36 @@ mod tests {
         let mut point_fields = BTreeMap::new();
         point_fields.insert("x".to_string(), Value::Int(3));
         point_fields.insert("y".to_string(), Value::Int(4));
-        let at_point = Value::Union(UnionValue {
-            tag: at_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let at_point = Value::Union(UnionValue::positional(
+            at_tag,
+            Value::new_record(RecordValue {
                 type_name: "Point".into(),
                 fields: point_fields,
-            })),
-        });
+            }),
+        ));
         assert_eq!(at_point.as_string_resolved(&table), "At(Point(x: 3, y: 4))");
+
+        // Positional variant whose tag matches the wrapped record's `type_name`
+        // (`SameWrap.Pt(Pt(x: 1, y: 2))`) keeps its outer tag, while a coexisting
+        // named-field `Pt(x: 1, y: 2)` elides the synthetic record wrapper.
+        let mut same_pt_fields = BTreeMap::new();
+        same_pt_fields.insert("x".to_string(), Value::Int(1));
+        same_pt_fields.insert("y".to_string(), Value::Int(2));
+        let pt_record = Value::new_record(RecordValue {
+            type_name: "Pt".into(),
+            fields: same_pt_fields,
+        });
+        let pos_same_tag = Value::Union(UnionValue::positional(pt_tag, pt_record.clone()));
+        let named_same_tag = Value::Union(UnionValue::named(pt_tag, pt_record));
+        assert_eq!(
+            pos_same_tag.as_string_resolved(&table),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+        assert_eq!(named_same_tag.as_string_resolved(&table), "Pt(x: 1, y: 2)");
+        // `PartialEq`, `values_equal`, and `Ord` compare `(tag, payload)` only.
+        assert_eq!(pos_same_tag, named_same_tag);
+        assert!(values_equal(&pos_same_tag, &named_same_tag, &table));
+        assert_eq!(pos_same_tag.cmp(&named_same_tag), Ordering::Equal);
 
         // Order-independent equality and ordering.
         assert_eq!(cons_a, cons_b);
@@ -1175,13 +1337,13 @@ mod tests {
             "text".to_string(),
             Value::String(StringRef::Interned(hi_id)),
         );
-        let msg_a = Value::Union(UnionValue {
-            tag: msg_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let msg_a = Value::Union(UnionValue::named(
+            msg_tag,
+            Value::new_record(RecordValue {
                 type_name: "Msg".into(),
                 fields: msg_a_fields,
-            })),
-        });
+            }),
+        ));
 
         let mut msg_b_fields = BTreeMap::new();
         msg_b_fields.insert(
@@ -1189,16 +1351,306 @@ mod tests {
             Value::String(StringRef::Owned("hi".into())),
         );
         msg_b_fields.insert("code".to_string(), Value::Int(200));
-        let msg_b = Value::Union(UnionValue {
-            tag: msg_tag,
-            payload: Arc::new(Value::new_record(RecordValue {
+        let msg_b = Value::Union(UnionValue::named(
+            msg_tag,
+            Value::new_record(RecordValue {
                 type_name: "Msg".into(),
                 fields: msg_b_fields,
-            })),
-        });
+            }),
+        ));
 
         assert!(values_equal(&msg_a, &msg_b, &table));
         assert_eq!(msg_a.as_string_resolved(&table), "Msg(code: 200, text: hi)");
         assert_eq!(msg_b.as_string_resolved(&table), "Msg(code: 200, text: hi)");
+    }
+
+    #[test]
+    fn test_display_pretty_resolved_control_types_and_unions() {
+        let mut table = StringTable::new();
+        let hi_id = table.intern("hi");
+        let hello_id = table.intern("hello");
+        let point_tag = table.intern("Point");
+        let circle_tag = table.intern("Circle");
+        let msg_tag = table.intern("Msg");
+        let cons_tag = table.intern("Cons");
+        let nil_tag = table.intern("Nil");
+        let wrap_tag = table.intern("Wrap");
+        let pt_tag = table.intern("Pt");
+        let on_tag = table.intern("On");
+        let ok_tag = table.intern("ok");
+
+        // Control types match display_pretty() verbatim.
+        let mut map = BTreeMap::new();
+        map.insert(
+            "a".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
+        map.insert("b".to_string(), Value::Int(2));
+        let mut rec_fields = BTreeMap::new();
+        rec_fields.insert("x".to_string(), Value::Int(1));
+        rec_fields.insert(
+            "label".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
+
+        let controls: Vec<(Value, &str)> = vec![
+            (Value::Null, "null"),
+            (Value::Bool(true), "true"),
+            (Value::Bool(false), "false"),
+            (Value::Int(-42), "-42"),
+            (
+                Value::BigInt(BigInt::from(999_999_999_999_i64)),
+                "999999999999",
+            ),
+            (Value::Float(5.0), "5.0"),
+            (Value::Float(1e20), "100000000000000000000"),
+            (Value::String(StringRef::Owned("plain".into())), "plain"),
+            (Value::Bytes(vec![1, 2, 3]), "<bytes:3>"),
+            (
+                Value::new_list(vec![
+                    Value::Int(1),
+                    Value::String(StringRef::Owned("hi".into())),
+                ]),
+                "[1, \"hi\"]",
+            ),
+            (
+                Value::new_tuple(vec![
+                    Value::Bool(true),
+                    Value::String(StringRef::Owned("hi".into())),
+                ]),
+                "(true, \"hi\")",
+            ),
+            (
+                Value::new_set_from_vec(vec![Value::Int(1), Value::Int(2)]),
+                "set[1, 2]",
+            ),
+            (Value::new_map(map), "{\"a\": \"hi\", \"b\": 2}"),
+            (
+                Value::new_record(RecordValue {
+                    type_name: "Empty".into(),
+                    fields: BTreeMap::new(),
+                }),
+                "Empty()",
+            ),
+            (
+                Value::new_record(RecordValue {
+                    type_name: "Pt".into(),
+                    fields: rec_fields,
+                }),
+                "Pt(label: \"hi\", x: 1)",
+            ),
+            (
+                Value::Closure(ClosureValue {
+                    cell_idx: 3,
+                    captures: vec![Value::Int(1)],
+                }),
+                "<closure:cell=3>",
+            ),
+            (
+                Value::Future(FutureValue {
+                    id: 7,
+                    state: FutureStatus::Pending,
+                }),
+                "<future:7:pending>",
+            ),
+            (
+                Value::TraceRef(TraceRefValue {
+                    trace_id: "tr1".into(),
+                    seq: 9,
+                }),
+                "<trace:tr1:9>",
+            ),
+        ];
+
+        for (val, expected) in &controls {
+            assert_eq!(val.display_pretty_resolved(&table), *expected);
+            assert_eq!(val.display_pretty_resolved(&table), val.display_pretty());
+        }
+
+        // Interned strings: unquoted at top level, quoted inside containers.
+        let interned_hi = Value::String(StringRef::Interned(hi_id));
+        assert_eq!(interned_hi.display_pretty_resolved(&table), "hi");
+        assert_eq!(
+            Value::new_list(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "[\"hi\"]"
+        );
+        assert_eq!(
+            Value::new_tuple(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "(\"hi\")"
+        );
+        assert_eq!(
+            Value::new_set_from_vec(vec![interned_hi.clone()]).display_pretty_resolved(&table),
+            "set[\"hi\"]"
+        );
+        let mut interned_map = BTreeMap::new();
+        interned_map.insert("k".to_string(), interned_hi);
+        assert_eq!(
+            Value::new_map(interned_map).display_pretty_resolved(&table),
+            "{\"k\": \"hi\"}"
+        );
+
+        // Unit variant.
+        let unit = Value::Union(UnionValue::positional(point_tag, Value::Null));
+        assert_eq!(unit.display_pretty_resolved(&table), "Point");
+
+        // Named-field single & multi-field with quoted strings (owned & interned).
+        let mut circle_fields = BTreeMap::new();
+        circle_fields.insert("radius".to_string(), Value::Float(5.0));
+        let circle = Value::Union(UnionValue::named(
+            circle_tag,
+            Value::new_record(RecordValue {
+                type_name: "Circle".into(),
+                fields: circle_fields,
+            }),
+        ));
+        assert_eq!(
+            circle.display_pretty_resolved(&table),
+            "Circle(radius: 5.0)"
+        );
+
+        let mut msg_fields = BTreeMap::new();
+        msg_fields.insert("code".to_string(), Value::Int(200));
+        msg_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Interned(hi_id)),
+        );
+        let msg = Value::Union(UnionValue::named(
+            msg_tag,
+            Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_fields,
+            }),
+        ));
+        assert_eq!(
+            msg.display_pretty_resolved(&table),
+            "Msg(code: 200, text: \"hi\")"
+        );
+
+        let mut msg_owned_fields = BTreeMap::new();
+        msg_owned_fields.insert("code".to_string(), Value::Int(200));
+        msg_owned_fields.insert(
+            "text".to_string(),
+            Value::String(StringRef::Owned("hi".into())),
+        );
+        let msg_owned = Value::Union(UnionValue::named(
+            msg_tag,
+            Value::new_record(RecordValue {
+                type_name: "Msg".into(),
+                fields: msg_owned_fields,
+            }),
+        ));
+        assert_eq!(
+            msg_owned.display_pretty_resolved(&table),
+            "Msg(code: 200, text: \"hi\")"
+        );
+
+        // Recursive named-field union.
+        let nil = Value::Union(UnionValue::positional(nil_tag, Value::Null));
+        let mut inner_cons_fields = BTreeMap::new();
+        inner_cons_fields.insert("value".to_string(), Value::Int(2));
+        inner_cons_fields.insert("next".to_string(), nil);
+        let inner_cons = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: inner_cons_fields,
+            }),
+        ));
+        let mut outer_cons_fields = BTreeMap::new();
+        outer_cons_fields.insert("value".to_string(), Value::Int(1));
+        outer_cons_fields.insert("next".to_string(), inner_cons);
+        let outer_cons = Value::Union(UnionValue::named(
+            cons_tag,
+            Value::new_record(RecordValue {
+                type_name: "Cons".into(),
+                fields: outer_cons_fields,
+            }),
+        ));
+        assert_eq!(
+            outer_cons.display_pretty_resolved(&table),
+            "Cons(next: Cons(next: Nil, value: 2), value: 1)"
+        );
+
+        // Positional variant wrapping a distinct record.
+        let mut pt_fields = BTreeMap::new();
+        pt_fields.insert("x".to_string(), Value::Int(1));
+        pt_fields.insert("y".to_string(), Value::Int(2));
+        let pt_rec = Value::new_record(RecordValue {
+            type_name: "Pt".into(),
+            fields: pt_fields,
+        });
+        let wrap_pt = Value::Union(UnionValue::positional(wrap_tag, pt_rec.clone()));
+        assert_eq!(
+            wrap_pt.display_pretty_resolved(&table),
+            "Wrap(Pt(x: 1, y: 2))"
+        );
+
+        // Same-tag positional `SameWrap.Pt(Pt(x: 1, y: 2))` vs named-field `Pt(x: 1, y: 2)`.
+        let same_tag_pos = Value::Union(UnionValue::positional(pt_tag, pt_rec.clone()));
+        let same_tag_named = Value::Union(UnionValue::named(pt_tag, pt_rec));
+        assert_eq!(
+            same_tag_pos.display_pretty_resolved(&table),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+        assert_eq!(
+            same_tag_named.display_pretty_resolved(&table),
+            "Pt(x: 1, y: 2)"
+        );
+        assert_eq!(
+            same_tag_pos.as_string_resolved(&table),
+            "Pt(Pt(x: 1, y: 2))"
+        );
+        assert_eq!(same_tag_named.as_string_resolved(&table), "Pt(x: 1, y: 2)");
+
+        // Scalar & string positional variants.
+        let on_seven = Value::Union(UnionValue::positional(on_tag, Value::Int(7)));
+        assert_eq!(on_seven.display_pretty_resolved(&table), "On(7)");
+
+        let ok_owned = Value::Union(UnionValue::positional(
+            ok_tag,
+            Value::String(StringRef::Owned("hello".into())),
+        ));
+        assert_eq!(ok_owned.display_pretty_resolved(&table), "ok(\"hello\")");
+
+        let ok_interned = Value::Union(UnionValue::positional(
+            ok_tag,
+            Value::String(StringRef::Interned(hello_id)),
+        ));
+        assert_eq!(ok_interned.display_pretty_resolved(&table), "ok(\"hello\")");
+
+        // Unresolved tag ID wrapping a record literally named "<unknown>" must NOT elide
+        // for either positional (`is_named_fields = false`) or named (`is_named_fields = true`).
+        let mut unknown_fields = BTreeMap::new();
+        unknown_fields.insert("x".to_string(), Value::Int(1));
+        let unknown_rec = Value::new_record(RecordValue {
+            type_name: "<unknown>".into(),
+            fields: unknown_fields,
+        });
+        let unresolved_pos = Value::Union(UnionValue::positional(9999, unknown_rec.clone()));
+        let unresolved_named = Value::Union(UnionValue::named(9999, unknown_rec));
+        for val in [&unresolved_pos, &unresolved_named] {
+            assert_eq!(
+                val.display_pretty_resolved(&table),
+                "<unknown>(<unknown>(x: 1))"
+            );
+            assert_eq!(val.as_string_resolved(&table), "<unknown>(<unknown>(x: 1))");
+        }
+
+        let unresolved_unit = Value::Union(UnionValue::positional(9999, Value::Null));
+        assert_eq!(unresolved_unit.display_pretty_resolved(&table), "<unknown>");
+    }
+
+    #[test]
+    fn test_union_serde_round_trip_keeps_named_fields_flag() {
+        for u in [
+            UnionValue::named(7, Value::Int(1)),
+            UnionValue::positional(7, Value::Int(1)),
+        ] {
+            let bytes = bincode::serde::encode_to_vec(&u, bincode::config::legacy()).unwrap();
+            let (back, _): (UnionValue, usize) =
+                bincode::serde::decode_from_slice(&bytes, bincode::config::legacy()).unwrap();
+            assert_eq!(back.tag, u.tag);
+            assert_eq!(back.is_named_fields, u.is_named_fields);
+        }
     }
 }

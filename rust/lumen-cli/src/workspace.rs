@@ -190,7 +190,13 @@ impl Workspace {
             WorkspaceError::NotAWorkspace("No [workspace] section found".to_string())
         })?;
 
-        let root = manifest_path.parent().unwrap().to_path_buf();
+        // Canonical, so member paths compare equal to canonicalized dependency
+        // paths (and stay absolute for a relative `manifest_path`).
+        let parent = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let root = canonicalize_or_clean(parent);
 
         // Expand member globs
         let members = Self::expand_members(
@@ -502,18 +508,24 @@ impl Workspace {
         let mut members = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
+        let exclude = exclude
+            .iter()
+            .map(|e| compile_pattern(normalize_pattern(e)))
+            .collect::<Result<Vec<_>, _>>()?;
+
         for pattern in patterns {
             let matches = glob_matches(root, pattern)?;
 
             for path in matches {
                 // Check exclusions
                 let relative = path.strip_prefix(root).unwrap_or(&path);
-                let rel_str = relative.display().to_string();
 
-                if exclude
-                    .iter()
-                    .any(|exc| glob_match(exc, &rel_str) || rel_str.starts_with(exc))
-                {
+                // A pattern excludes what it matches and everything below it.
+                if exclude.iter().any(|exc| {
+                    relative
+                        .ancestors()
+                        .any(|dir| exc.matches_path_with(dir, MATCH_OPTIONS))
+                }) {
                     continue;
                 }
 
@@ -523,10 +535,11 @@ impl Workspace {
                     continue;
                 }
 
-                if seen_paths.contains(&path) {
+                let abs_path = canonicalize_or_clean(&path);
+                if !seen_paths.insert(abs_path.clone()) {
                     continue;
                 }
-                seen_paths.insert(path.clone());
+                let manifest_path = abs_path.join("lumen.toml");
 
                 // Load member config with inheritance applied
                 let (package, mut config) = Self::load_member_config(&manifest_path)?;
@@ -536,7 +549,7 @@ impl Workspace {
 
                 members.push(WorkspaceMember {
                     path: relative.to_path_buf(),
-                    abs_path: path.clone(),
+                    abs_path,
                     manifest_path,
                     package,
                     config,
@@ -671,6 +684,11 @@ impl Workspace {
                 // Look up in workspace dependencies
                 if let Some(ws_spec) = workspace_deps.get(name) {
                     let mut resolved = ws_spec.clone();
+                    // Workspace-level paths are relative to the root; a member's
+                    // own paths stay relative to the member.
+                    if let DependencySpec::Path { path } = &mut resolved {
+                        *path = workspace_root.join(&*path).to_string_lossy().into_owned();
+                    }
                     // Merge features if specified in the member
                     if let Some(f) = features {
                         // This is a simplified merge - in production you'd handle this more carefully
@@ -688,16 +706,6 @@ impl Workspace {
                         "Workspace dependency '{}' not found in workspace.dependencies",
                         name
                     )))
-                }
-            }
-            DependencySpec::Path { path } => {
-                // Normalize relative paths to be absolute from workspace root
-                if !path.starts_with("/") {
-                    Ok(DependencySpec::Path {
-                        path: workspace_root.join(path).to_string_lossy().to_string(),
-                    })
-                } else {
-                    Ok(spec.clone())
                 }
             }
             _ => Ok(spec.clone()),
@@ -867,96 +875,42 @@ impl std::error::Error for WorkspaceError {}
 // Glob Helpers
 // =============================================================================
 
+/// `*` and `?` stay within one path segment and skip hidden directories.
+const MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: true,
+};
+
+fn normalize_pattern(pattern: &str) -> &str {
+    pattern.trim_start_matches("./").trim_end_matches('/')
+}
+
+fn compile_pattern(pattern: &str) -> Result<glob::Pattern, WorkspaceError> {
+    glob::Pattern::new(pattern)
+        .map_err(|e| WorkspaceError::GlobError(format!("invalid pattern '{pattern}': {e}")))
+}
+
+/// Directories under `root` matching a member pattern. Literal patterns are
+/// returned as is; wildcard matches never include the root itself.
 fn glob_matches(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, WorkspaceError> {
+    if !pattern.contains(['*', '?', '[']) {
+        return Ok(vec![root.join(pattern)]);
+    }
+
+    let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
+    let full = Path::new(&escaped_root).join(normalize_pattern(pattern));
+    let entries = glob::glob_with(&full.to_string_lossy(), MATCH_OPTIONS)
+        .map_err(|e| WorkspaceError::GlobError(format!("invalid pattern '{pattern}': {e}")))?;
+
     let mut results = Vec::new();
-
-    // Simple glob implementation for basic patterns
-    // Supports: * for single directory, ** for recursive
-
-    if pattern.contains("**") {
-        // Recursive glob
-        let parts: Vec<&str> = pattern.split("**").collect();
-        let prefix = parts.first().unwrap_or(&"");
-        let suffix = parts.get(1).unwrap_or(&"");
-
-        let search_root = if prefix.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(prefix.trim_end_matches('/'))
-        };
-
-        if search_root.exists() {
-            walk_dir_for_manifests(&search_root, suffix, &mut results)?;
-        }
-    } else if pattern.contains('*') {
-        // Single-level glob
-        let parts: Vec<&str> = pattern.split('*').collect();
-        let prefix = parts.first().unwrap_or(&"");
-        let suffix = parts.get(1).unwrap_or(&"");
-
-        let search_dir = root.join(prefix.trim_end_matches('/'));
-
-        if let Ok(entries) = std::fs::read_dir(&search_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-
-                if suffix.is_empty() || name_str.ends_with(suffix.trim_start_matches('/')) {
-                    let path = entry.path();
-                    if path.join("lumen.toml").exists() {
-                        results.push(path.clone());
-                    }
-                }
-            }
-        }
-    } else {
-        // No glob - direct path
-        let path = root.join(pattern);
-        if path.join("lumen.toml").exists() {
+    for entry in entries {
+        let path = entry.map_err(|e| WorkspaceError::GlobError(e.to_string()))?;
+        if path != root {
             results.push(path);
         }
     }
-
     Ok(results)
-}
-
-fn walk_dir_for_manifests(
-    dir: &Path,
-    suffix: &str,
-    results: &mut Vec<PathBuf>,
-) -> Result<(), WorkspaceError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| WorkspaceError::GlobError(e.to_string()))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| WorkspaceError::GlobError(e.to_string()))?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            // Check for manifest
-            if path.join("lumen.toml").exists()
-                && (suffix.is_empty() || path.ends_with(suffix.trim_start_matches('/')))
-            {
-                results.push(path.clone());
-            }
-
-            // Recurse into subdirectories
-            walk_dir_for_manifests(&path, suffix, results)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        if parts.len() == 2 {
-            let prefix = parts[0];
-            let suffix = parts[1];
-            return text.starts_with(prefix) && text.ends_with(suffix);
-        }
-    }
-    pattern == text
 }
 
 /// Best-effort canonicalize; falls back to lexical cleanup if path doesn't exist yet.
@@ -2092,15 +2046,6 @@ mod tests {
         graph.add_edge("a".to_string(), "b".to_string());
 
         assert!(!graph.has_cycles());
-    }
-
-    #[test]
-    fn test_glob_match() {
-        assert!(glob_match("foo", "foo"));
-        assert!(!glob_match("foo", "bar"));
-        assert!(glob_match("foo*", "foobar"));
-        assert!(glob_match("*bar", "foobar"));
-        assert!(glob_match("foo*bar", "foobar"));
     }
 
     #[test]

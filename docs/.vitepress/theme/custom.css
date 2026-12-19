@@ -398,3 +398,14 @@ html.dark .lumen-inline-output.error {
     transform: translateY(0);
   }
 }
+
+/* Honor the OS "reduce motion" setting across the whole site. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

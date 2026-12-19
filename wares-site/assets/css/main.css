@@ -63,3 +63,14 @@ body {
            bg-lumen-accentSubtle text-lumen-accent;
   }
 }
+
+/* Honor the OS "reduce motion" setting across the whole site. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

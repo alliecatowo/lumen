@@ -31,6 +31,19 @@ use thiserror::Error;
 /// Type alias for debug callback to simplify type signatures
 pub type DebugCallback = Option<Box<dyn FnMut(&DebugEvent)>>;
 
+/// Called before every instruction while set, with the VM stopped between
+/// instructions so its frames and registers can be inspected.
+pub type DebugHook = Box<dyn FnMut(&VM)>;
+
+/// One frame of a stopped VM, outermost first.
+#[derive(Debug, Clone, Copy)]
+pub struct DebugFrame<'a> {
+    pub cell_name: &'a str,
+    /// The instruction about to run (innermost frame) or the call in progress.
+    pub pc: usize,
+    base_register: usize,
+}
+
 /// Debug events emitted during VM execution.
 /// Used for step-through debugging and execution tracing.
 #[derive(Debug, Clone)]
@@ -344,6 +357,14 @@ pub struct VM {
     pub tool_dispatcher: Option<Box<dyn ToolDispatcher>>,
     /// Optional debug callback for step-through debugging
     pub debug_callback: DebugCallback,
+    /// Debugger hook; see [`VM::set_debug_hook`].
+    debug_hook: Option<DebugHook>,
+    /// Frames set aside by a nested execution, so call depth stays monotonic.
+    pub(crate) hidden_depth: usize,
+    /// Receives program output instead of the process's stdout and stderr.
+    output_sink: Option<OutputSink>,
+    /// Whether the program may read the process's stdin.
+    pub stdin_enabled: bool,
     pub(crate) next_future_id: u64,
     pub(crate) future_states: BTreeMap<u64, FutureState>,
     pub(crate) scheduled_futures: VecDeque<FutureTask>,
@@ -382,6 +403,9 @@ pub struct VM {
     pub tag_err: u32,
 }
 
+/// Receives program output; the flag is true for the error stream.
+pub type OutputSink = Box<dyn FnMut(bool, &str)>;
+
 const MAX_AWAIT_RETRIES: u32 = 10_000;
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 10_000_000_000;
 
@@ -399,6 +423,10 @@ impl VM {
             output: Vec::new(),
             tool_dispatcher: None,
             debug_callback: None,
+            debug_hook: None,
+            hidden_depth: 0,
+            output_sink: None,
+            stdin_enabled: true,
             next_future_id: 1,
             future_states: BTreeMap::new(),
             scheduled_futures: VecDeque::new(),
@@ -628,6 +656,90 @@ impl VM {
     fn emit_debug_event(&mut self, event: DebugEvent) {
         if let Some(ref mut cb) = self.debug_callback {
             cb(&event);
+        }
+    }
+
+    /// Install a hook that runs before every instruction. It disables the JIT
+    /// tier while installed and costs nothing when absent.
+    pub fn set_debug_hook(&mut self, hook: DebugHook) {
+        self.debug_hook = Some(hook);
+    }
+
+    /// Route program output to `sink` instead of stdout and stderr.
+    pub fn set_output_sink(&mut self, sink: OutputSink) {
+        self.output_sink = Some(sink);
+    }
+
+    pub(crate) fn write_stdout(&mut self, text: &str, newline: bool) {
+        self.write_stream(false, text, newline);
+    }
+
+    pub(crate) fn write_stderr(&mut self, text: &str, newline: bool) {
+        self.write_stream(true, text, newline);
+    }
+
+    fn write_stream(&mut self, error: bool, text: &str, newline: bool) {
+        let end = if newline { "\n" } else { "" };
+        match self.output_sink.as_mut() {
+            Some(sink) => sink(error, &format!("{text}{end}")),
+            None if error => eprint!("{text}{end}"),
+            None => print!("{text}{end}"),
+        }
+    }
+
+    pub(crate) fn check_stdin(&self) -> Result<(), VmError> {
+        if self.stdin_enabled {
+            Ok(())
+        } else {
+            Err(VmError::Runtime(
+                "stdin is not available in this session".into(),
+            ))
+        }
+    }
+
+    /// Number of active calls.
+    pub fn debug_depth(&self) -> usize {
+        self.hidden_depth + self.frames.len()
+    }
+
+    /// The cell and instruction of the innermost frame, without allocating.
+    pub fn debug_location(&self) -> Option<(&str, usize)> {
+        let frame = self.frames.last()?;
+        let cell = self.module.as_ref()?.cells.get(frame.cell_idx)?;
+        Some((&cell.name, frame.ip.saturating_sub(1)))
+    }
+
+    /// The call stack, outermost first.
+    pub fn debug_frames(&self) -> Vec<DebugFrame<'_>> {
+        let Some(module) = self.module.as_ref() else {
+            return Vec::new();
+        };
+        self.frames
+            .iter()
+            .filter_map(|frame| {
+                Some(DebugFrame {
+                    cell_name: &module.cells.get(frame.cell_idx)?.name,
+                    pc: frame.ip.saturating_sub(1),
+                    base_register: frame.base_register,
+                })
+            })
+            .collect()
+    }
+
+    /// The value of register `register` in `frame`.
+    pub fn debug_register(&self, frame: &DebugFrame<'_>, register: u8) -> Option<&Value> {
+        self.registers
+            .get(frame.base_register + usize::from(register))
+    }
+
+    #[cold]
+    fn run_debug_hook(&mut self, next_ip: usize) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.ip = next_ip;
+        }
+        if let Some(mut hook) = self.debug_hook.take() {
+            hook(self);
+            self.debug_hook = Some(hook);
         }
     }
 
@@ -1504,7 +1616,7 @@ impl VM {
         let mut cell = &module.cells[cell_idx];
 
         // Pre-check: do we have debug or fuel active? Branch once, not per-instruction.
-        let has_debug = self.debug_callback.is_some();
+        let has_debug = self.debug_callback.is_some() || self.debug_hook.is_some();
         let has_fuel = self.fuel.is_some();
 
         // Local instruction counter — only sync to self every batch to avoid cache-line writes
@@ -1559,14 +1671,19 @@ impl VM {
                 }
             }
 
-            // Debug step event — only if debug callback is set (rare)
+            // Debug step event and debugger hook — only when debugging (rare)
             if has_debug {
-                let cell_name = cell.name.clone();
-                self.emit_debug_event(DebugEvent::Step {
-                    cell_name,
-                    ip: ip.wrapping_sub(1),
-                    opcode: format!("{:?}", instr.op),
-                });
+                if self.debug_callback.is_some() {
+                    let cell_name = cell.name.clone();
+                    self.emit_debug_event(DebugEvent::Step {
+                        cell_name,
+                        ip: ip.wrapping_sub(1),
+                        opcode: format!("{:?}", instr.op),
+                    });
+                }
+                if self.debug_hook.is_some() {
+                    self.run_debug_hook(ip);
+                }
             }
 
             let a = instr.a as usize;
@@ -2946,7 +3063,7 @@ impl VM {
                 }
                 OpCode::Emit => {
                     let val = self.registers[base + a].display_pretty_resolved(&self.strings);
-                    println!("{}", val);
+                    self.write_stdout(&val, true);
                     self.output.push(val);
                 }
                 OpCode::TraceRef => {
@@ -3425,23 +3542,6 @@ impl VM {
                 }
             }
             _ => {
-                println!(
-                    "DEBUG: cannot call {:?} (type: {})",
-                    callee,
-                    callee.type_name()
-                );
-                println!("DEBUG: Current frame: {:?}", self.frames.last());
-                if let Some(frame) = self.frames.last() {
-                    if let Some(module) = self.module.as_ref() {
-                        if let Some(cell) = module.cells.get(frame.cell_idx) {
-                            println!("DEBUG: Instructions for cell '{}':", cell.name);
-                            println!("DEBUG: Constants: {:?}", cell.constants);
-                            for (i, instr) in cell.instructions.iter().enumerate() {
-                                println!("  {:03}: {:?}", i, instr);
-                            }
-                        }
-                    }
-                }
                 return Err(VmError::TypeError(format!(
                     "cannot call {}",
                     callee.display_pretty_resolved(&self.strings)

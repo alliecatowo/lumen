@@ -26,6 +26,10 @@ The Lumen CLI (`lumen`) is the unified interface for the entire Lumen ecosystem.
 
 > **Note:** `lumen wares` also exposes package management commands (`init`, `build`, etc.) as a convenience, but `lumen pkg` is the recommended interface for project-level workflows.
 
+## Debugging
+
+`lumen dap` serves the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) on stdin/stdout for editors. `launch` takes `program` (required), `cell` (default `main`), `stopOnEntry` and `cwd`. The VS Code extension starts it for you.
+
 ## Authentication
 Authentication is handled via the `lumen wares` command group using OIDC (GitHub).
 ```bash

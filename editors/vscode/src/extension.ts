@@ -3,6 +3,9 @@ import {
   workspace,
   ExtensionContext,
   commands,
+  debug,
+  DebugAdapterExecutable,
+  DebugConfiguration,
   window,
   tasks,
   Task,
@@ -88,6 +91,41 @@ function openRepl() {
     shellArgs: ["repl"],
   });
   terminal.show();
+}
+
+/**
+ * Debugging: `lumen dap` is the adapter. With no launch.json, F5 debugs the
+ * active Lumen file.
+ */
+function registerDebugger(context: ExtensionContext) {
+  context.subscriptions.push(
+    debug.registerDebugConfigurationProvider("lumen", {
+      resolveDebugConfiguration(_folder, config: DebugConfiguration) {
+        if (!workspace.isTrusted) {
+          window.showWarningMessage("Debugging runs code and is disabled in untrusted workspaces.");
+          return undefined;
+        }
+        if (!config.type && !config.request) {
+          const document = window.activeTextEditor?.document;
+          if (!document || !isLumenDocument(document)) {
+            window.showErrorMessage("Open a Lumen file to debug it.");
+            return undefined;
+          }
+          return {
+            type: "lumen",
+            request: "launch",
+            name: "Debug Lumen file",
+            program: document.uri.fsPath,
+          };
+        }
+        return { program: "${file}", ...config };
+      },
+    }),
+    debug.registerDebugAdapterDescriptorFactory("lumen", {
+      createDebugAdapterDescriptor: () =>
+        new DebugAdapterExecutable(getLumenPath(), ["dap"]),
+    })
+  );
 }
 
 /**
@@ -494,6 +532,8 @@ export function activate(context: ExtensionContext) {
       return commands.executeCommand("editor.action.formatDocument");
     })
   );
+
+  registerDebugger(context);
 
   const serverPath = resolveServerPath(context);
 

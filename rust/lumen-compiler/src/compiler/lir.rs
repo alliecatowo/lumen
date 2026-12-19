@@ -648,7 +648,9 @@ impl LirModule {
     /// bytecode instructions. Synthetic anonymous cells (`<lambda/...>`, `<compose/...>`) are
     /// always appended with fresh unique names on collision, and module tables (including
     /// addons) are deduplicated.
-    pub fn merge(&mut self, other: &LirModule) {
+    ///
+    /// Returns `(name in other, name in self)` for every cell that was added.
+    pub fn merge(&mut self, other: &LirModule) -> Vec<(String, String)> {
         use std::collections::{HashMap, HashSet};
 
         // Build a map from old string indices in `other` to new indices in `self`
@@ -721,6 +723,12 @@ impl LirModule {
                 self.cells.push(cell.clone());
             }
         }
+
+        let renames: Vec<(String, String)> = cell_remap
+            .iter()
+            .filter(|(_, new_idx)| added_cell_indices.contains(new_idx))
+            .map(|(&old, &new)| (other.cells[old].name.clone(), self.cells[new].name.clone()))
+            .collect();
 
         // Remap string, tool, and cell indices in instructions of newly merged cells
         for cell_idx in added_cell_indices {
@@ -831,6 +839,8 @@ impl LirModule {
                 self.handlers.push(handler.clone());
             }
         }
+
+        renames
     }
 }
 

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Debugging: breakpoints, stepping, call stack and variables through `lumen dap` (needs a `lumen` CLI that has the `dap` command).
 
 ## 0.7.1
 - First published build since 0.6.3 to include the changes below; bundles `lumen-lsp` from the 0.7.0 toolchain (0.7.0 of the extension was never published).

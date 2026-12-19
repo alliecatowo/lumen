@@ -191,6 +191,18 @@ impl RegAlloc {
         self.free_temps.len()
     }
 
+    /// Source-visible variables and their registers, ordered by register.
+    pub fn named_bindings(&self) -> Vec<(String, u8)> {
+        let mut vars: Vec<(String, u8)> = self
+            .bindings
+            .iter()
+            .filter(|(name, _)| !name.starts_with("__"))
+            .map(|(name, &reg)| (name.clone(), reg as u8))
+            .collect();
+        vars.sort_by_key(|(_, reg)| *reg);
+        vars
+    }
+
     /// Manually bind a name to an existing register (for temporary shadowing)
     pub fn bind(&mut self, name: &str, reg: u8) {
         self.bindings.insert(name.to_string(), reg as u16);

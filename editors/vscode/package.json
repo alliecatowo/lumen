@@ -16,7 +16,9 @@
   "categories": [
     "Programming Languages"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onDebugResolve:lumen"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [
@@ -131,7 +133,73 @@
           "scope": "machine"
         }
       }
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "lumen"
+      },
+      {
+        "language": "markdown"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "lumen",
+        "label": "Lumen",
+        "languages": [
+          "lumen"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Lumen source file to debug.",
+                "default": "${file}"
+              },
+              "cell": {
+                "type": "string",
+                "description": "Cell to run.",
+                "default": "main"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the first statement.",
+                "default": false
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory of the program.",
+                "default": "${workspaceFolder}"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "lumen",
+            "request": "launch",
+            "name": "Debug Lumen file",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Lumen: Launch",
+            "description": "Debug a Lumen file",
+            "body": {
+              "type": "lumen",
+              "request": "launch",
+              "name": "Debug Lumen file",
+              "program": "^\"\\${file}\""
+            }
+          }
+        ]
+      }
+    ]
   },
   "configurationDefaults": {
     "editor.tokenColorCustomizations": {
@@ -328,7 +396,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Running, checking and the REPL execute Lumen code and are disabled in untrusted workspaces. Language features still work.",
+      "description": "Running, checking, debugging and the REPL execute Lumen code and are disabled in untrusted workspaces. Language features still work.",
       "restrictedConfigurations": [
         "lumen.executablePath",
         "lumen.lspPath",

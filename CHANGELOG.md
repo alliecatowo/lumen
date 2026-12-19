@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `lumen dap`, a Debug Adapter Protocol server: line breakpoints, pause, stepping, call stack, variables and variable-path evaluation. The VS Code extension contributes it as the `lumen` debugger.
+
+### Removed
+
+- The unwired `lumen_lsp::dap` placeholder module.
+
+### Fixed
+
+- The VM no longer prints internal `DEBUG:` dumps to stdout from `partition` or when calling a non-callable value.
+
 ## [0.7.0] - 2026-12-18
 
 ### Changed (breaking)

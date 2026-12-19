@@ -62,7 +62,7 @@ impl VM {
                     parts.push(val.display_pretty_resolved(&self.strings));
                 }
                 let output = parts.join(" ");
-                println!("{}", output);
+                self.write_stdout(&output, true);
                 self.output.push(output);
                 Ok(Value::Null)
             }
@@ -993,14 +993,14 @@ impl VM {
             // Emit/debug
             "emit" => {
                 let val = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
-                println!("{}", val);
+                self.write_stdout(&val, true);
                 self.output.push(val);
                 Ok(Value::Null)
             }
             "debug" => {
                 let val = &self.registers[base + a + 1];
                 let output = format!("[debug] {:?}", val);
-                eprintln!("{}", output);
+                self.write_stderr(&output, true);
                 self.output.push(output);
                 Ok(Value::Null)
             }
@@ -1777,6 +1777,7 @@ impl VM {
 
             // ── Stdin reading ──
             "read_stdin" => {
+                self.check_stdin()?;
                 use std::io::Read;
                 let mut buf = String::new();
                 std::io::stdin()
@@ -1786,6 +1787,7 @@ impl VM {
                 Ok(Value::String(StringRef::Owned(buf)))
             }
             "read_line" => {
+                self.check_stdin()?;
                 use std::io::BufRead;
                 let mut line = String::new();
                 std::io::stdin()
@@ -1804,12 +1806,12 @@ impl VM {
             // ── Stderr output ──
             "eprint" => {
                 let msg = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
-                eprint!("{}", msg);
+                self.write_stderr(&msg, false);
                 Ok(Value::Null)
             }
             "eprintln" => {
                 let msg = self.registers[base + a + 1].display_pretty_resolved(&self.strings);
-                eprintln!("{}", msg);
+                self.write_stderr(&msg, true);
                 Ok(Value::Null)
             }
 
@@ -2357,7 +2359,7 @@ impl VM {
             9 => {
                 // PRINT
                 let output = arg.display_pretty_resolved(&self.strings);
-                println!("{}", output);
+                self.write_stdout(&output, true);
                 self.output.push(output);
                 Ok(Value::Null)
             }
@@ -3023,7 +3025,7 @@ impl VM {
             68 => {
                 // DEBUG
                 let output = format!("[debug] {:?}", arg);
-                eprintln!("{}", output);
+                self.write_stderr(&output, true);
                 self.output.push(output);
                 Ok(Value::Null)
             }
@@ -3161,10 +3163,6 @@ impl VM {
             78 => {
                 // PARTITION: split list by predicate into (matching, non_matching)
                 let closure_val = self.registers[base + arg_reg + 1].clone();
-                println!(
-                    "DEBUG: exec_intrinsic partition. arg_reg={}, closure_val={:?}",
-                    arg_reg, closure_val
-                );
 
                 let closure_opt = match closure_val {
                     Value::Closure(cv) => Some(cv),
@@ -3401,6 +3399,7 @@ impl VM {
             }
             95 => {
                 // READ_STDIN: read all of stdin to string
+                self.check_stdin()?;
                 use std::io::Read;
                 let mut buf = String::new();
                 std::io::stdin()
@@ -3411,12 +3410,14 @@ impl VM {
             }
             96 => {
                 // EPRINT
-                eprint!("{}", arg.display_pretty_resolved(&self.strings));
+                let text = arg.display_pretty_resolved(&self.strings);
+                self.write_stderr(&text, false);
                 Ok(Value::Null)
             }
             97 => {
                 // EPRINTLN
-                eprintln!("{}", arg.display_pretty_resolved(&self.strings));
+                let text = arg.display_pretty_resolved(&self.strings);
+                self.write_stderr(&text, true);
                 Ok(Value::Null)
             }
             98 => {
@@ -3504,6 +3505,7 @@ impl VM {
             }
             105 => {
                 // READ_LINE: read a single line from stdin
+                self.check_stdin()?;
                 use std::io::BufRead;
                 let mut line = String::new();
                 std::io::stdin()

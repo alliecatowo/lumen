@@ -88,6 +88,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Serve the Debug Adapter Protocol on stdin/stdout (used by editors)
+    Dap,
     /// Type-check a `.lm`, `.lumen`, `.lm.md`, or `.lumen.md` source file
     Check {
         /// Path to the source file
@@ -518,6 +520,11 @@ fn dispatch_command(command: Commands) {
         Commands::Cache { sub } => match sub {
             CacheCommands::Clear { cache_dir } => cmd_cache_clear(&cache_dir),
         },
+        Commands::Dap => lumen_cli::dap::run_stdio(|| {
+            let mut registry = lumen_runtime::tools::ProviderRegistry::new();
+            register_providers(&mut registry, &config::LumenConfig::load());
+            registry
+        }),
         Commands::Repl => repl::run_repl(),
         Commands::Fmt { files, check } => cmd_fmt(files, check),
         Commands::Doc {

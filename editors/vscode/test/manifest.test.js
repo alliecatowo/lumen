@@ -28,3 +28,11 @@ test("engines.vscode satisfies vscode-languageclient 10 (>= 1.91)", () => {
   assert.ok(min[0] > 1 || (min[0] === 1 && min[1] >= 91), pkg.engines.vscode);
   assert.ok(pkg.devDependencies["@types/vscode"].includes("1.91"), "types match engines");
 });
+
+test("the debugger is contributed and activates the extension", () => {
+  const [dbg] = pkg.contributes.debuggers;
+  assert.strictEqual(dbg.type, "lumen");
+  assert.deepStrictEqual(dbg.configurationAttributes.launch.required, ["program"]);
+  assert.ok(pkg.contributes.breakpoints.some((b) => b.language === "lumen"));
+  assert.ok(pkg.activationEvents.includes("onDebugResolve:lumen"));
+});
